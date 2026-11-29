@@ -774,11 +774,27 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   startPreview: async (mode, worktreePath) => {
-    const status = await ipc.previewStart(mode, worktreePath);
-    set({
-      previewStatus: status,
-      previewLightboxOpen: status.engine === 'web' && status.running,
-    });
+    try {
+      const status = await ipc.previewStart(mode, worktreePath);
+      set({
+        previewStatus: status,
+        previewLightboxOpen: status.engine === 'web' && status.running,
+      });
+    } catch (err) {
+      const errorMsg: ChatMessage = {
+        id: `preview-err-${Date.now()}`,
+        role: 'system',
+        text: translate(get().locale, 'preview.startError', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+        timestamp: new Date().toISOString(),
+      };
+      set((s) => ({
+        previewStatus: null,
+        previewLightboxOpen: false,
+        chatMessages: [...s.chatMessages, errorMsg],
+      }));
+    }
   },
 
   stopPreview: async () => {

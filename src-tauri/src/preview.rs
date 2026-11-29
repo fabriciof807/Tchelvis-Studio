@@ -13,6 +13,119 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 200;
+const SKIP_SCAN_DIRS: &[&str] = &["node_modules", "target", "dist", "build"];
+
+/// Resolves the Godot binary from `GODOT_BIN` or `$PATH` (`godot`, `godot4`, `godot-mono`).
+pub fn resolve_godot_binary() -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("GODOT_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+            if let Some(found) = find_binary_in_path(trimmed) {
+                return Some(found);
+            }
+        }
+    }
+    for candidate in ["godot", "godot4", "godot-mono"] {
+        if let Some(found) = find_binary_in_path(candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    name.starts_with('.') || SKIP_SCAN_DIRS.contains(&name)
+}
+
+fn sorted_visible_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = e.file_name();
+            let name_str = name.to_string_lossy();
+            if should_skip_scan_dir(&name_str) {
+                return None;
+            }
+            Some(path)
+        })
+        .collect();
+    subdirs.sort();
+    subdirs
+}
+
+fn shallow_find_project_dir(base: &Path, matches: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let depth1 = sorted_visible_subdirs(base);
+    for dir in &depth1 {
+        if matches(dir) {
+            return Some(dir.clone());
+        }
+    }
+    for dir in &depth1 {
+        for subdir in sorted_visible_subdirs(dir) {
+            if matches(&subdir) {
+                return Some(subdir);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a Godot project directory containing `project.godot`.
+pub fn resolve_godot_project_dir(base: &Path, configured_game_dir: &str) -> Option<PathBuf> {
+    if base.join("project.godot").is_file() {
+        return Some(base.to_path_buf());
+    }
+    if !configured_game_dir.is_empty() && configured_game_dir != "." {
+        let configured = base.join(configured_game_dir);
+        if configured.join("project.godot").is_file() {
+            return Some(configured);
+        }
+    }
+    shallow_find_project_dir(base, |dir| dir.join("project.godot").is_file())
+}
+
+fn has_web_dev_script(dir: &Path) -> bool {
+    let pkg_path = dir.join("package.json");
+    if !pkg_path.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&pkg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("scripts")
+        .and_then(|s| s.get("dev"))
+        .and_then(|d| d.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Resolves a Web/Vite project directory containing `package.json` with a `"dev"` script.
+pub fn resolve_web_project_dir(base: &Path, configured_game_dir: &str) -> Option<PathBuf> {
+    if !configured_game_dir.is_empty() && configured_game_dir != "." {
+        let configured = base.join(configured_game_dir);
+        if has_web_dev_script(&configured) {
+            return Some(configured);
+        }
+    }
+    if has_web_dev_script(base) {
+        return Some(base.to_path_buf());
+    }
+    shallow_find_project_dir(base, has_web_dev_script)
+}
 
 /// Allocates a free ephemeral TCP port on `127.0.0.1:0`.
 pub fn allocate_free_port() -> Result<u16, String> {
@@ -84,8 +197,11 @@ pub fn sync_godot_imported_cache(
 
 struct ActivePreview {
     mode: String,
+    engine: String,
     port: Option<u16>,
     url: Option<String>,
+    worktree_path: Option<String>,
+    project_dir: Option<String>,
     child: Child,
     log_tail: Arc<Mutex<VecDeque<String>>>,
 }
@@ -106,29 +222,56 @@ impl PreviewManager {
         Self::default()
     }
 
-    pub fn status(&self, compositor: &dyn CompositorAdapter) -> PreviewStatus {
+    pub fn status(&mut self, compositor: &dyn CompositorAdapter) -> PreviewStatus {
+        if let Some(ref mut p) = self.active {
+            if let Ok(Some(_)) = p.child.try_wait() {
+                self.active = None;
+            }
+        }
+        let degraded_reason = compositor.degraded_reason();
+        let compositor_available = degraded_reason.is_none();
         match &self.active {
-            Some(p) => PreviewStatus {
-                active: true,
-                mode: p.mode.clone(),
-                port: p.port,
-                url: p.url.clone(),
-                pid: Some(p.child.id()),
-                degraded_reason: compositor.degraded_reason(),
-            },
+            Some(p) => {
+                let logs = p
+                    .log_tail
+                    .lock()
+                    .map(|q| q.iter().cloned().collect())
+                    .unwrap_or_default();
+                PreviewStatus {
+                    running: true,
+                    mode: p.mode.clone(),
+                    engine: p.engine.clone(),
+                    port: p.port,
+                    url: p.url.clone(),
+                    pid: Some(p.child.id()),
+                    worktree_path: p.worktree_path.clone(),
+                    project_dir: p.project_dir.clone(),
+                    compositor_available,
+                    can_capture: compositor_available,
+                    degraded_reason,
+                    logs,
+                }
+            }
             None => PreviewStatus {
-                active: false,
+                running: false,
                 mode: "idle".to_string(),
+                engine: "none".to_string(),
                 port: None,
                 url: None,
                 pid: None,
-                degraded_reason: compositor.degraded_reason(),
+                worktree_path: None,
+                project_dir: None,
+                compositor_available,
+                can_capture: false,
+                degraded_reason,
+                logs: Vec::new(),
             },
         }
     }
 
     pub fn start_web(
         &mut self,
+        mode: &str,
         workspace_root: &Path,
         worktree_path: Option<&Path>,
         game_dir: &str,
@@ -137,13 +280,12 @@ impl PreviewManager {
     ) -> Result<PreviewStatus, String> {
         self.stop();
         let base = worktree_path.unwrap_or(workspace_root);
-        let project_dir = base.join(game_dir);
-        if !project_dir.exists() {
-            return Err(format!(
-                "game directory does not exist: {}",
-                project_dir.display()
-            ));
-        }
+        let project_dir = resolve_web_project_dir(base, game_dir).ok_or_else(|| {
+            format!(
+                "no web project (package.json with \"dev\" script) found in {}",
+                base.display()
+            )
+        })?;
 
         let port = allocate_free_port()?;
         let npm_bin = find_binary_in_path("npm").ok_or("`npm` not found in $PATH")?;
@@ -181,9 +323,12 @@ impl PreviewManager {
 
         let url = format!("http://127.0.0.1:{port}/");
         self.active = Some(ActivePreview {
-            mode: "web".to_string(),
+            mode: mode.to_string(),
+            engine: "web".to_string(),
             port: Some(port),
             url: Some(url),
+            worktree_path: worktree_path.map(|p| p.to_string_lossy().to_string()),
+            project_dir: Some(project_dir.to_string_lossy().to_string()),
             child,
             log_tail,
         });
@@ -192,6 +337,7 @@ impl PreviewManager {
 
     pub fn start_godot(
         &mut self,
+        mode: &str,
         workspace_root: &Path,
         worktree_path: Option<&Path>,
         game_dir: &str,
@@ -201,32 +347,38 @@ impl PreviewManager {
     ) -> Result<PreviewStatus, String> {
         self.stop();
         let base = worktree_path.unwrap_or(workspace_root);
-        let project_dir = base.join(game_dir);
-        if !project_dir.exists() {
-            return Err(format!(
-                "Godot game directory does not exist: {}",
-                project_dir.display()
-            ));
-        }
+        let project_dir = resolve_godot_project_dir(base, game_dir).ok_or_else(|| {
+            format!(
+                "no Godot project (project.godot) found in {}",
+                base.display()
+            )
+        })?;
+
+        let godot_bin = resolve_godot_binary().ok_or(
+            "`godot` binary not found in $PATH (checked GODOT_BIN, godot, godot4, godot-mono)",
+        )?;
 
         if let Some(wt) = worktree_path {
-            let copied = sync_godot_imported_cache(workspace_root, wt, game_dir)?;
+            let rel_game_dir = project_dir
+                .strip_prefix(wt)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let copied = sync_godot_imported_cache(workspace_root, wt, &rel_game_dir)?;
             if copied {
-                if let Some(godot_bin) = find_binary_in_path("godot") {
-                    let _ = Command::new(godot_bin)
-                        .arg("--headless")
-                        .arg("--path")
-                        .arg(&project_dir)
-                        .arg("--import")
-                        .status();
-                }
+                let _ = Command::new(&godot_bin)
+                    .current_dir(&project_dir)
+                    .arg("--headless")
+                    .arg("--path")
+                    .arg(&project_dir)
+                    .arg("--import")
+                    .status();
             }
         }
 
-        let godot_bin = find_binary_in_path("godot").ok_or("`godot` not found in $PATH")?;
         let res = format!("{width}x{height}");
-        let mut cmd = Command::new(godot_bin);
-        cmd.arg("--path")
+        let mut cmd = Command::new(&godot_bin);
+        cmd.current_dir(&project_dir)
+            .arg("--path")
             .arg(&project_dir)
             .arg("--windowed")
             .arg("--resolution")
@@ -247,12 +399,32 @@ impl PreviewManager {
             .map_err(|e| format!("failed to spawn Godot preview: {e}"))?;
         let pid = child.id();
         let log_tail = attach_log_readers(&mut child);
+
+        thread::sleep(Duration::from_millis(150));
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            if !exit_status.success() {
+                let tail: Vec<String> = log_tail
+                    .lock()
+                    .map(|q| q.iter().cloned().collect())
+                    .unwrap_or_default();
+                let detail = tail.join("\n");
+                return Err(if detail.is_empty() {
+                    format!("Godot preview exited immediately with {exit_status}")
+                } else {
+                    format!("Godot preview exited immediately with {exit_status}: {detail}")
+                });
+            }
+        }
+
         let _ = compositor.float_and_center_pid(pid, width, height);
 
         self.active = Some(ActivePreview {
-            mode: "godot".to_string(),
+            mode: mode.to_string(),
+            engine: "godot".to_string(),
             port: None,
             url: None,
+            worktree_path: worktree_path.map(|p| p.to_string_lossy().to_string()),
+            project_dir: Some(project_dir.to_string_lossy().to_string()),
             child,
             log_tail,
         });
@@ -399,5 +571,85 @@ mod tests {
         // Second call is a no-op because .godot already exists
         let copied_again = sync_godot_imported_cache(root.path(), wt.path(), "game").unwrap();
         assert!(!copied_again);
+    }
+
+    #[test]
+    fn resolve_godot_project_dir_handles_root_configured_nested_and_missing() {
+        // 1. Root project.godot
+        let root_ws = TempDir::new().unwrap();
+        fs::write(root_ws.path().join("project.godot"), "[application]\n").unwrap();
+        assert_eq!(
+            resolve_godot_project_dir(root_ws.path(), "game"),
+            Some(root_ws.path().to_path_buf())
+        );
+
+        // 2. Configured game_dir/project.godot
+        let cfg_ws = TempDir::new().unwrap();
+        fs::create_dir_all(cfg_ws.path().join("game")).unwrap();
+        fs::write(cfg_ws.path().join("game/project.godot"), "[application]\n").unwrap();
+        assert_eq!(
+            resolve_godot_project_dir(cfg_ws.path(), "game"),
+            Some(cfg_ws.path().join("game"))
+        );
+
+        // 3. Nested subdir (depth 2) and skips hidden/ignored dirs
+        let nested_ws = TempDir::new().unwrap();
+        fs::create_dir_all(nested_ws.path().join(".git")).unwrap();
+        fs::write(nested_ws.path().join(".git/project.godot"), "ignored").unwrap();
+        fs::create_dir_all(nested_ws.path().join("node_modules/pkg")).unwrap();
+        fs::write(
+            nested_ws.path().join("node_modules/pkg/project.godot"),
+            "ignored",
+        )
+        .unwrap();
+        fs::create_dir_all(nested_ws.path().join("client/godot")).unwrap();
+        fs::write(
+            nested_ws.path().join("client/godot/project.godot"),
+            "[application]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_godot_project_dir(nested_ws.path(), "game"),
+            Some(nested_ws.path().join("client/godot"))
+        );
+
+        // 4. Missing
+        let empty_ws = TempDir::new().unwrap();
+        assert_eq!(resolve_godot_project_dir(empty_ws.path(), "game"), None);
+    }
+
+    #[test]
+    fn resolve_web_project_dir_checks_dev_script() {
+        // Root without dev script, nested with dev script
+        let ws = TempDir::new().unwrap();
+        fs::write(ws.path().join("package.json"), r#"{"name":"root"}"#).unwrap();
+        fs::create_dir_all(ws.path().join("web")).unwrap();
+        fs::write(
+            ws.path().join("web/package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_web_project_dir(ws.path(), "game"),
+            Some(ws.path().join("web"))
+        );
+
+        // Configured dir preferred over root
+        let ws2 = TempDir::new().unwrap();
+        fs::write(
+            ws2.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(ws2.path().join("game")).unwrap();
+        fs::write(
+            ws2.path().join("game/package.json"),
+            r#"{"scripts":{"dev":"vite"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_web_project_dir(ws2.path(), "game"),
+            Some(ws2.path().join("game"))
+        );
     }
 }

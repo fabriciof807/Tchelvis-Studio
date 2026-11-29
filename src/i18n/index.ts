@@ -112,6 +112,10 @@ export const translations = {
     'chat.send': 'Enviar',
     'chat.sending': 'Enviando...',
     'chat.sendError': 'Erro ao enviar mensagem no Chat: {error}',
+    'chat.toolsSummary': '{count} ferramenta(s)',
+    'chat.toolsCompleted': '{count} concluída(s)',
+    'chat.toolsErrors': '{count} erro(s)',
+    'chat.toolsRunning': '{count} em execução',
 
     // Settings Modal
     'settings.title': 'Configurações',
@@ -210,6 +214,7 @@ export const translations = {
     'preview.close': 'Fechar',
     'preview.activeMode': 'Preview ativo em modo {mode}.',
     'preview.waitingUrl': 'Aguardando URL do servidor...',
+    'preview.startError': 'Erro ao iniciar Preview (F5): {error}',
 
     // Markdown / Loops / Lens
     'md.loading': 'Carregando {path}...',
@@ -357,6 +362,10 @@ export const translations = {
     'chat.send': 'Send',
     'chat.sending': 'Sending...',
     'chat.sendError': 'Failed to send Chat message: {error}',
+    'chat.toolsSummary': '{count} tool call(s)',
+    'chat.toolsCompleted': '{count} completed',
+    'chat.toolsErrors': '{count} error(s)',
+    'chat.toolsRunning': '{count} running',
 
     // Settings Modal
     'settings.title': 'Settings',
@@ -455,6 +464,7 @@ export const translations = {
     'preview.close': 'Close',
     'preview.activeMode': 'Preview active in {mode} mode.',
     'preview.waitingUrl': 'Waiting for server URL...',
+    'preview.startError': 'Failed to start Preview (F5): {error}',
 
     // Markdown / Loops / Lens
     'md.loading': 'Loading {path}...',
@@ -600,6 +610,10 @@ export const translations = {
     'chat.send': '发送',
     'chat.sending': '发送中...',
     'chat.sendError': '发送消息到 Chat 失败: {error}',
+    'chat.toolsSummary': '{count} 个工具调用',
+    'chat.toolsCompleted': '{count} 个已完成',
+    'chat.toolsErrors': '{count} 个错误',
+    'chat.toolsRunning': '{count} 个运行中',
 
     // Settings Modal
     'settings.title': '设置',
@@ -697,6 +711,7 @@ export const translations = {
     'preview.close': '关闭',
     'preview.activeMode': '预览正在以 {mode} 模式运行。',
     'preview.waitingUrl': '等待服务器 URL...',
+    'preview.startError': '启动预览 (F5) 失败: {error}',
 
     // Markdown / Loops / Lens
     'md.loading': '正在加载 {path}...',

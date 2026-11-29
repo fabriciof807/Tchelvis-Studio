@@ -41,7 +41,7 @@ export const App: React.FC = () => {
       if (e.key === 'F5') {
         e.preventDefault();
         const status = useWorkspaceStore.getState().previewStatus;
-        if (status?.running) {
+        if (status?.running && status.engine === 'web') {
           setPreviewLightboxOpen(true);
         } else {
           void startPreview('main');

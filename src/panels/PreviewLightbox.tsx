@@ -23,6 +23,7 @@ export const PreviewLightbox: React.FC = () => {
   if (!previewLightboxOpen || !previewStatus) return null;
 
   const previewUrl = previewStatus.url ?? 'about:blank';
+  const logs = previewStatus.logs ?? [];
 
   const handleOpenExternal = () => {
     if (previewUrl && previewUrl !== 'about:blank') {
@@ -91,7 +92,7 @@ export const PreviewLightbox: React.FC = () => {
             <div className="lightbox-placeholder">
               <p>{t('preview.activeMode', { mode: previewStatus.mode })}</p>
               <p className="muted-text">
-                {previewStatus.logs[previewStatus.logs.length - 1] ?? t('preview.waitingUrl')}
+                {logs[logs.length - 1] ?? t('preview.waitingUrl')}
               </p>
             </div>
           )}

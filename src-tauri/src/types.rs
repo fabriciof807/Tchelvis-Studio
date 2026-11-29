@@ -179,7 +179,8 @@ pub struct LatestLoopRef {
 /// Active UI context injected into each Pi Durable turn.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ActiveContext {
-    pub focused_panel: String,
+    #[serde(default)]
+    pub focused_panel: Option<String>,
     pub open_tabs: Vec<String>,
     pub dirty_files: Vec<String>,
     pub latest_loop: Option<LatestLoopRef>,
@@ -326,12 +327,18 @@ pub struct DispatchLoopOptions {
 /// Status of the active game/web preview process.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PreviewStatus {
-    pub active: bool,
+    pub running: bool,
     pub mode: String,
+    pub engine: String,
     pub port: Option<u16>,
     pub url: Option<String>,
     pub pid: Option<u32>,
+    pub worktree_path: Option<String>,
+    pub project_dir: Option<String>,
+    pub compositor_available: bool,
+    pub can_capture: bool,
     pub degraded_reason: Option<String>,
+    pub logs: Vec<String>,
 }
 
 /// Result of capturing a preview frame + log tail.

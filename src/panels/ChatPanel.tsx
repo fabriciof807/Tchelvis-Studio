@@ -1,5 +1,5 @@
-import React, { memo, useRef, useState } from 'react';
-import { ipc } from '../types/ipc';
+import React, { memo, useEffect, useRef, useState } from 'react';
+import { ipc, type PiToolCall } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
@@ -10,6 +10,7 @@ import {
   PaperclipIcon,
 } from '../components/Icons';
 import { PiSetupWizard } from '../components/PiSetupWizard';
+import { ChatMarkdown } from '../components/ChatMarkdown';
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -22,6 +23,41 @@ function fileToBase64(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('Falha ao ler imagem'));
     reader.readAsDataURL(file);
   });
+}
+
+function extractToolArgPreview(argumentsJson: string): string {
+  if (!argumentsJson) return '';
+  try {
+    const parsed = JSON.parse(argumentsJson) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const preferredKeys = ['command', 'path', 'file_path', 'rel_path', 'query', 'pattern', 'url', 'prompt'];
+      for (const key of preferredKeys) {
+        const val = parsed[key];
+        if (typeof val === 'string' && val.trim()) {
+          const singleLine = val.replace(/\s+/g, ' ').trim();
+          return singleLine.length > 60 ? `${singleLine.slice(0, 57)}...` : singleLine;
+        }
+      }
+      for (const val of Object.values(parsed)) {
+        if (typeof val === 'string' && val.trim()) {
+          const singleLine = val.replace(/\s+/g, ' ').trim();
+          return singleLine.length > 60 ? `${singleLine.slice(0, 57)}...` : singleLine;
+        }
+      }
+    }
+  } catch {
+    // Fallback to raw preview
+  }
+  const singleLine = argumentsJson.replace(/\s+/g, ' ').trim();
+  return singleLine.length > 60 ? `${singleLine.slice(0, 57)}...` : singleLine;
+}
+
+function formatJsonForDisplay(raw: string): string {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
 }
 
 export const ChatPanel: React.FC = memo(() => {
@@ -43,9 +79,18 @@ export const ChatPanel: React.FC = memo(() => {
   const setPiSetupOpen = useWorkspaceStore((s) => s.setPiSetupOpen);
 
   const [draft, setDraft] = useState('');
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [chatMessages]);
 
   const handleAttachImageFile = async (file: File, type: 'clipboard_image' | 'file_image') => {
     setUploadError(null);
@@ -103,8 +148,29 @@ export const ChatPanel: React.FC = memo(() => {
     }
   };
 
+  const toggleGroup = (msgId: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  };
+
   const toggleTool = (id: string) => {
     setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const buildToolsSummaryLabel = (toolCalls: PiToolCall[]) => {
+    let completed = 0;
+    let errors = 0;
+    let running = 0;
+    for (const tc of toolCalls) {
+      if (tc.status === 'completed') completed += 1;
+      else if (tc.status === 'error' || tc.status === 'failed') errors += 1;
+      else if (tc.status === 'running') running += 1;
+    }
+    const parts: string[] = [];
+    if (completed > 0) parts.push(t('chat.toolsCompleted', { count: completed }));
+    if (errors > 0) parts.push(t('chat.toolsErrors', { count: errors }));
+    if (running > 0) parts.push(t('chat.toolsRunning', { count: running }));
+    const base = t('chat.toolsSummary', { count: toolCalls.length });
+    return parts.length > 0 ? `${base} (${parts.join(', ')})` : base;
   };
 
   const subagentEntries = Object.entries(subagentStatuses);
@@ -160,65 +226,98 @@ export const ChatPanel: React.FC = memo(() => {
       )}
       {uploadError && <div className="banner-error">{uploadError}</div>}
 
-      <div className="chat-messages">
+      <div className="chat-messages" ref={messagesContainerRef}>
         {chatMessages.length === 0 && (
           <div className="chat-empty">{t('chat.empty')}</div>
         )}
-        {chatMessages.map((msg) => (
-          <div key={msg.id} className={`chat-msg role-${msg.role}`}>
-            <div className="chat-msg-meta">
-              <span className="chat-msg-author">
-                {msg.role === 'user'
-                  ? t('chat.roleUser')
-                  : msg.role === 'assistant'
-                    ? t('chat.roleAssistant')
-                    : t('chat.roleSystem')}
-              </span>
-              {msg.mode === 'offline_fallback' && (
-                <span className="mode-pill">{t('chat.offlineMode')}</span>
+        {chatMessages.map((msg) => {
+          const toolCalls = msg.tool_calls ?? [];
+          const isGroupOpen = Boolean(expandedGroups[msg.id]);
+          return (
+            <div key={msg.id} className={`chat-msg role-${msg.role}`}>
+              <div className="chat-msg-meta">
+                <span className="chat-msg-author">
+                  {msg.role === 'user'
+                    ? t('chat.roleUser')
+                    : msg.role === 'assistant'
+                      ? t('chat.roleAssistant')
+                      : t('chat.roleSystem')}
+                </span>
+                {msg.mode === 'offline_fallback' && (
+                  <span className="mode-pill">{t('chat.offlineMode')}</span>
+                )}
+              </div>
+              {msg.attachments && msg.attachments.length > 0 && (
+                <div className="msg-attachments">
+                  {msg.attachments.map((att, i) => (
+                    <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
+                      <PaperclipIcon size={12} />
+                      <span>{att.image_path}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {toolCalls.length > 0 && (
+                <div className="tool-calls-group">
+                  <button
+                    type="button"
+                    className="tool-calls-summary"
+                    onClick={() => toggleGroup(msg.id)}
+                    aria-expanded={isGroupOpen}
+                  >
+                    <span className="inline-icon-text">
+                      {isGroupOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                      <span>{buildToolsSummaryLabel(toolCalls)}</span>
+                    </span>
+                  </button>
+                  {isGroupOpen && (
+                    <div className="tool-calls-items">
+                      {toolCalls.map((tc, tcIdx) => {
+                        const toolKey = `${msg.id}-${tc.id}-${tcIdx}`;
+                        const isOpen = Boolean(expandedTools[toolKey]);
+                        const argPreview = extractToolArgPreview(tc.arguments_json);
+                        return (
+                          <div key={toolKey} className="tool-call-block">
+                            <button
+                              type="button"
+                              className="tool-call-toggle"
+                              onClick={() => toggleTool(toolKey)}
+                              aria-expanded={isOpen}
+                            >
+                              <span className="inline-icon-text tool-call-title">
+                                {isOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                                <span className="tool-call-name">{tc.name}</span>
+                                {argPreview && (
+                                  <span className="tool-arg-preview" title={argPreview}>
+                                    {argPreview}
+                                  </span>
+                                )}
+                              </span>
+                              <span className={`tool-status status-${tc.status}`}>{tc.status}</span>
+                            </button>
+                            {isOpen && (
+                              <div className="tool-call-body">
+                                <pre>{formatJsonForDisplay(tc.arguments_json)}</pre>
+                                {tc.result_json && (
+                                  <pre className="tool-result">{formatJsonForDisplay(tc.result_json)}</pre>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+              {msg.role === 'user' ? (
+                <div className="chat-msg-text">{msg.text}</div>
+              ) : (
+                <ChatMarkdown content={msg.text} />
               )}
             </div>
-            {msg.attachments && msg.attachments.length > 0 && (
-              <div className="msg-attachments">
-                {msg.attachments.map((att, i) => (
-                  <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
-                    <PaperclipIcon size={12} />
-                    <span>{att.image_path}</span>
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="chat-msg-text">{msg.text}</div>
-            {msg.tool_calls && msg.tool_calls.length > 0 && (
-              <div className="tool-calls-list">
-                {msg.tool_calls.map((tc) => {
-                  const isOpen = Boolean(expandedTools[tc.id]);
-                  return (
-                    <div key={tc.id} className="tool-call-block">
-                      <button
-                        type="button"
-                        className="tool-call-toggle"
-                        onClick={() => toggleTool(tc.id)}
-                      >
-                        <span className="inline-icon-text">
-                          {isOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                          <span>{tc.name}</span>
-                        </span>
-                        <span className={`tool-status status-${tc.status}`}>{tc.status}</span>
-                      </button>
-                      {isOpen && (
-                        <div className="tool-call-body">
-                          <pre>{tc.arguments_json}</pre>
-                          {tc.result_json && <pre className="tool-result">{tc.result_json}</pre>}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <form className="chat-composer" onSubmit={handleSubmit}>

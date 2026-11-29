@@ -906,7 +906,11 @@ impl PiSidecarAdapter for OfflinePiAdapter {
         let reply_text = format!(
             "[Chat offline fallback: `dpi-backend` not found in $PATH] Received message ({} chars) with focused_panel='{}', {} dirty file(s), {} one-shot attachment(s).",
             envelope.user_message.len(),
-            envelope.active_context.focused_panel,
+            envelope
+                .active_context
+                .focused_panel
+                .as_deref()
+                .unwrap_or("none"),
             envelope.active_context.dirty_files.len(),
             envelope.one_shot_attachments.len()
         );
@@ -928,6 +932,19 @@ pub struct ProcessPiAdapter {
     child: Option<Child>,
 }
 
+const MAX_TOOL_PAYLOAD_BYTES: usize = 16_384;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... [truncated]", &s[..end])
+}
+
 impl ProcessPiAdapter {
     pub fn new(bin_path: PathBuf) -> Self {
         Self {
@@ -947,7 +964,14 @@ impl ProcessPiAdapter {
 
     fn build_contextualized_prompt(envelope: &AmbientEnvelope) -> String {
         let mut ctx_lines = Vec::new();
-        ctx_lines.push(format!("focused_panel: {}", envelope.active_context.focused_panel));
+        ctx_lines.push(format!(
+            "focused_panel: {}",
+            envelope
+                .active_context
+                .focused_panel
+                .as_deref()
+                .unwrap_or("none")
+        ));
         if !envelope.active_context.open_tabs.is_empty() {
             ctx_lines.push(format!(
                 "open_tabs: {}",
@@ -1012,8 +1036,8 @@ impl ProcessPiAdapter {
                                 .get("id")
                                 .or_else(|| ame.get("toolCallId"))
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("tool-0")
-                                .to_string();
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
                             let name = ame
                                 .get("name")
                                 .or_else(|| ame.get("toolName"))
@@ -1037,19 +1061,21 @@ impl ProcessPiAdapter {
                         .get("toolCallId")
                         .or_else(|| val.get("id"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("tool-0")
-                        .to_string();
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
                     let name = val
                         .get("toolName")
                         .or_else(|| val.get("name"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("tool")
                         .to_string();
-                    let arguments_json = val
-                        .get("args")
-                        .or_else(|| val.get("arguments"))
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
-                        .unwrap_or_else(|| "{}".to_string());
+                    let arguments_json = truncate_utf8(
+                        &val.get("args")
+                            .or_else(|| val.get("arguments"))
+                            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
+                            .unwrap_or_else(|| "{}".to_string()),
+                        MAX_TOOL_PAYLOAD_BYTES,
+                    );
                     if let Some(existing) = tool_calls.iter_mut().find(|t| t.id == id) {
                         existing.name = name;
                         existing.arguments_json = arguments_json;
@@ -1069,15 +1095,15 @@ impl ProcessPiAdapter {
                         .get("toolCallId")
                         .or_else(|| val.get("id"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("tool-0")
-                        .to_string();
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
                     let is_error = val
                         .get("isError")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let result_json = val
                         .get("result")
-                        .map(|v| serde_json::to_string(v).unwrap_or_default());
+                        .map(|v| truncate_utf8(&serde_json::to_string(v).unwrap_or_default(), MAX_TOOL_PAYLOAD_BYTES));
                     let status = if is_error { "error" } else { "completed" }.to_string();
                     if let Some(existing) = tool_calls.iter_mut().find(|t| t.id == id) {
                         existing.result_json = result_json;
@@ -1230,13 +1256,13 @@ impl PiSidecarAdapter for ProcessPiAdapter {
             let mut buf = String::new();
             if let Some(r) = stdout_pipe {
                 let mut reader = BufReader::new(r);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line) {
+                let mut raw_line = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut raw_line) {
                     if n == 0 {
                         break;
                     }
-                    buf.push_str(&line);
-                    line.clear();
+                    buf.push_str(&String::from_utf8_lossy(&raw_line));
+                    raw_line.clear();
                 }
             }
             buf
@@ -1952,7 +1978,7 @@ mod tests {
         let env = AmbientEnvelope {
             user_message: "Test".to_string(),
             active_context: ActiveContext {
-                focused_panel: "markdown".to_string(),
+                focused_panel: Some("markdown".to_string()),
                 open_tabs: vec!["gdd/01.md".to_string()],
                 dirty_files: vec!["gdd/01.md".to_string()],
                 latest_loop: None,
@@ -2256,7 +2282,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         let env = AmbientEnvelope {
             user_message: "Oi Pi".to_string(),
             active_context: ActiveContext {
-                focused_panel: "markdown".to_string(),
+                focused_panel: Some("markdown".to_string()),
                 open_tabs: vec!["gdd/01.md".to_string()],
                 dirty_files: vec![],
                 latest_loop: None,
@@ -2285,5 +2311,74 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         assert!(lines[0].contains("--model deepseek-v4.1-flash"));
         assert!(!lines[0].contains("--continue"));
         assert!(lines[1].contains("--continue"));
+    }
+
+    #[test]
+    fn contextualized_prompt_handles_none_focused_panel() {
+        let env: AmbientEnvelope = serde_json::from_str(
+            r#"{
+                "user_message": "hello",
+                "active_context": {
+                    "focused_panel": null,
+                    "open_tabs": [],
+                    "dirty_files": [],
+                    "latest_loop": null
+                },
+                "one_shot_attachments": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(env.active_context.focused_panel, None);
+        let prompt = ProcessPiAdapter::build_contextualized_prompt(&env);
+        assert!(prompt.contains("focused_panel: none"));
+        assert!(prompt.ends_with("hello"));
+    }
+
+    #[test]
+    fn parse_pi_jsonl_output_truncates_large_payloads_on_utf8_boundary_and_uses_unique_fallback_ids()
+    {
+        // Construct a multi-byte UTF-8 string that straddles MAX_TOOL_PAYLOAD_BYTES (16384)
+        let prefix = "a".repeat(MAX_TOOL_PAYLOAD_BYTES - 2);
+        let big_text = format!("{prefix}🚀end");
+        let line1 = serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "read",
+            "args": { "content": big_text }
+        })
+        .to_string();
+        let line2 = serde_json::json!({
+            "type": "tool_execution_end",
+            "toolName": "read",
+            "result": { "output": big_text },
+            "isError": false
+        })
+        .to_string();
+        let line3 = serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "bash",
+            "args": { "cmd": "ls" }
+        })
+        .to_string();
+        let line4 = serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "Done" }]
+            }
+        })
+        .to_string();
+
+        let stdout = format!("{line1}\n{line2}\n{line3}\n{line4}\n");
+        let (reply, tools) = ProcessPiAdapter::parse_pi_jsonl_output(&stdout).unwrap();
+        assert_eq!(reply, "Done");
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0].id, "tool-0");
+        assert_eq!(tools[1].id, "tool-1");
+        assert_eq!(tools[2].id, "tool-2");
+        assert!(tools[0].arguments_json.ends_with("\n... [truncated]"));
+        assert!(tools[0].arguments_json.len() <= MAX_TOOL_PAYLOAD_BYTES + 20);
+        let res = tools[1].result_json.as_deref().unwrap();
+        assert!(res.ends_with("\n... [truncated]"));
+        assert!(res.len() <= MAX_TOOL_PAYLOAD_BYTES + 20);
     }
 }

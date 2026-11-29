@@ -41,10 +41,10 @@ pub struct AppState {
     pub echo_cache: Arc<Mutex<EchoSuppressionCache>>,
     pub loop_state_cache: Mutex<LoopStateCache>,
     pub pty_manager: PtyManager,
-    pub pi_adapter: Mutex<Box<dyn PiSidecarAdapter>>,
+    pub pi_adapter: Arc<Mutex<Box<dyn PiSidecarAdapter>>>,
     pub tchelvis: Box<dyn TchelvisAdapter>,
-    pub preview_manager: Mutex<PreviewManager>,
-    pub compositor: Box<dyn CompositorAdapter>,
+    pub preview_manager: Arc<Mutex<PreviewManager>>,
+    pub compositor: Arc<dyn CompositorAdapter>,
     pub watcher: Mutex<Option<WorkspaceWatcher>>,
     pub control_socket: Mutex<Option<ControlSocket>>,
     pub flow_bridge: Arc<flow_bridge::FlowBridgeManager>,
@@ -57,7 +57,7 @@ impl AppState {
         let tchelvis = Box::new(DefaultTchelvisAdapter {
             bin_name: global_config.sidecar.tchelvis_bin.clone(),
         });
-        let compositor = HyprlandCompositorAdapter::detect();
+        let compositor: Arc<dyn CompositorAdapter> = Arc::from(HyprlandCompositorAdapter::detect());
         let control_socket = ControlSocket::bind().ok();
         let echo_cache = Arc::new(Mutex::new(EchoSuppressionCache::default()));
         let flow_bridge = Arc::new(flow_bridge::FlowBridgeManager::new(Arc::clone(&echo_cache)));
@@ -70,9 +70,9 @@ impl AppState {
             echo_cache,
             loop_state_cache: Mutex::new(LoopStateCache::default()),
             pty_manager: PtyManager::new(),
-            pi_adapter: Mutex::new(pi_adapter),
+            pi_adapter: Arc::new(Mutex::new(pi_adapter)),
             tchelvis,
-            preview_manager: Mutex::new(PreviewManager::new()),
+            preview_manager: Arc::new(Mutex::new(PreviewManager::new())),
             compositor,
             watcher: Mutex::new(None),
             control_socket: Mutex::new(control_socket),
@@ -420,13 +420,25 @@ pub fn cmd_stop_loop(state: &AppState, run_id: String) -> Result<(), String> {
     state.tchelvis.stop_loop(&root, &run_id)
 }
 
-pub fn cmd_preview_start(
-    state: &AppState,
-    mode: String,
-    worktree_path: Option<String>,
-) -> Result<PreviewStatus, String> {
+struct PreviewStartParams {
+    root: PathBuf,
+    game_dir: String,
+    preferred_engine: Option<String>,
+    timeout_ms: u64,
+    width: u32,
+    height: u32,
+    pm: Arc<Mutex<PreviewManager>>,
+    compositor: Arc<dyn CompositorAdapter>,
+}
+
+fn collect_preview_start_params(state: &AppState) -> Result<PreviewStartParams, String> {
     let root = state.active_root()?;
     let game_dir = state.game_dir();
+    let preferred_engine = state
+        .project_config
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.engine.clone()));
     let (timeout_ms, width, height) = state
         .global_config
         .lock()
@@ -438,31 +450,105 @@ pub fn cmd_preview_start(
             )
         })
         .unwrap_or((10_000, 1280, 720));
+    Ok(PreviewStartParams {
+        root,
+        game_dir,
+        preferred_engine,
+        timeout_ms,
+        width,
+        height,
+        pm: Arc::clone(&state.preview_manager),
+        compositor: Arc::clone(&state.compositor),
+    })
+}
 
+fn run_preview_start(
+    params: PreviewStartParams,
+    mode: String,
+    worktree_path: Option<String>,
+) -> Result<PreviewStatus, String> {
     let wt_path = worktree_path.as_deref().map(Path::new);
-    let mut pm = state
-        .preview_manager
+    let base = wt_path.unwrap_or(params.root.as_path());
+    let mut pm = params
+        .pm
         .lock()
         .map_err(|_| "preview_manager mutex poisoned".to_string())?;
 
     match mode.as_str() {
-        "web" | "vite" => pm.start_web(
-            &root,
-            wt_path,
-            &game_dir,
-            Duration::from_millis(timeout_ms),
-            state.compositor.as_ref(),
-        ),
-        "godot" | "staging" => pm.start_godot(
-            &root,
-            wt_path,
-            &game_dir,
-            width,
-            height,
-            state.compositor.as_ref(),
-        ),
+        "main" | "staging" => {
+            let has_godot =
+                preview::resolve_godot_project_dir(base, &params.game_dir).is_some();
+            let has_web = preview::resolve_web_project_dir(base, &params.game_dir).is_some();
+            let pref = params.preferred_engine.as_deref();
+            let engine = if matches!(pref, Some("web" | "vite")) && has_web {
+                "web"
+            } else if matches!(pref, Some("godot")) && has_godot {
+                "godot"
+            } else if has_godot {
+                "godot"
+            } else if has_web {
+                "web"
+            } else {
+                return Err(format!(
+                    "No Godot (project.godot) or Web (package.json with \"dev\" script) project found in {}",
+                    base.display()
+                ));
+            };
+            if engine == "web" {
+                pm.start_web(
+                    &mode,
+                    &params.root,
+                    wt_path,
+                    &params.game_dir,
+                    Duration::from_millis(params.timeout_ms),
+                    params.compositor.as_ref(),
+                )
+            } else {
+                pm.start_godot(
+                    &mode,
+                    &params.root,
+                    wt_path,
+                    &params.game_dir,
+                    params.width,
+                    params.height,
+                    params.compositor.as_ref(),
+                )
+            }
+        }
+        "web" | "vite" => {
+            let logical_mode = if wt_path.is_some() { "staging" } else { "main" };
+            pm.start_web(
+                logical_mode,
+                &params.root,
+                wt_path,
+                &params.game_dir,
+                Duration::from_millis(params.timeout_ms),
+                params.compositor.as_ref(),
+            )
+        }
+        "godot" => {
+            let logical_mode = if wt_path.is_some() { "staging" } else { "main" };
+            pm.start_godot(
+                logical_mode,
+                &params.root,
+                wt_path,
+                &params.game_dir,
+                params.width,
+                params.height,
+                params.compositor.as_ref(),
+            )
+        }
         _ => Err(format!("unsupported preview mode: {mode}")),
     }
+}
+
+pub fn cmd_preview_start(
+    state: &AppState,
+    mode: String,
+    worktree_path: Option<String>,
+) -> Result<PreviewStatus, String> {
+    let params = collect_preview_start_params(state)?;
+    run_preview_start(params, mode, worktree_path)
 }
 
 pub fn cmd_preview_stop(state: &AppState) -> Result<(), String> {
@@ -784,24 +870,39 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
-    pub fn pi_send_message(
+    pub async fn pi_send_message(
         state: State<'_, AppState>,
         envelope: AmbientEnvelope,
     ) -> Result<PiTurnAck, String> {
-        cmd_pi_send_message(&state, envelope)
+        let root = state.active_root()?;
+        let pi_adapter = Arc::clone(&state.pi_adapter);
+        tokio::task::spawn_blocking(move || {
+            let mut pi = pi_adapter
+                .lock()
+                .map_err(|_| "pi_adapter mutex poisoned".to_string())?;
+            pi.send_message(&root, &envelope)
+        })
+        .await
+        .map_err(|e| format!("pi_send_message task failed: {e}"))?
     }
 
     #[tauri::command]
-    pub fn pi_get_setup_status(state: State<'_, AppState>) -> Result<PiSetupStatus, String> {
-        cmd_pi_get_setup_status(&state)
+    pub async fn pi_get_setup_status(state: State<'_, AppState>) -> Result<PiSetupStatus, String> {
+        let bin_name = configured_pi_bin_name(&state);
+        tokio::task::spawn_blocking(move || sidecar::get_pi_setup_status(&bin_name))
+            .await
+            .map_err(|e| format!("pi_get_setup_status task failed: {e}"))?
     }
 
     #[tauri::command]
-    pub fn pi_check_provider(
+    pub async fn pi_check_provider(
         state: State<'_, AppState>,
         provider: String,
     ) -> Result<PiAuthCheckResult, String> {
-        cmd_pi_check_provider(&state, provider)
+        let bin_name = configured_pi_bin_name(&state);
+        tokio::task::spawn_blocking(move || sidecar::check_pi_provider(&bin_name, &provider))
+            .await
+            .map_err(|e| format!("pi_check_provider task failed: {e}"))?
     }
 
     #[tauri::command]
@@ -899,17 +1000,29 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
-    pub fn preview_start(
+    pub async fn preview_start(
         state: State<'_, AppState>,
         mode: String,
         worktree_path: Option<String>,
     ) -> Result<PreviewStatus, String> {
-        cmd_preview_start(&state, mode, worktree_path)
+        let params = collect_preview_start_params(&state)?;
+        tokio::task::spawn_blocking(move || run_preview_start(params, mode, worktree_path))
+            .await
+            .map_err(|e| format!("preview_start task failed: {e}"))?
     }
 
     #[tauri::command]
-    pub fn preview_stop(state: State<'_, AppState>) -> Result<(), String> {
-        cmd_preview_stop(&state)
+    pub async fn preview_stop(state: State<'_, AppState>) -> Result<(), String> {
+        let pm = Arc::clone(&state.preview_manager);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = pm
+                .lock()
+                .map_err(|_| "preview_manager mutex poisoned".to_string())?;
+            guard.stop();
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("preview_stop task failed: {e}"))?
     }
 
     #[tauri::command]
@@ -1304,7 +1417,7 @@ mod tests {
             AmbientEnvelope {
                 user_message: "Brainstorm core loop".into(),
                 active_context: ActiveContext {
-                    focused_panel: "markdown".into(),
+                    focused_panel: Some("markdown".into()),
                     open_tabs: vec!["gdd/01-visao-geral.md".into()],
                     dirty_files: vec![],
                     latest_loop: None,
@@ -1356,6 +1469,14 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].run_id, dispatched.run_id);
         assert!(cmd_stop_loop(&custom_state, dispatched.run_id).is_err());
+
+        // Preview "main" mode should be accepted and report missing project rather than unsupported mode
+        let preview_err = cmd_preview_start(&custom_state, "main".into(), None).unwrap_err();
+        assert!(
+            preview_err.contains("No Godot") || preview_err.contains("project.godot"),
+            "unexpected error for preview_start('main'): {preview_err}"
+        );
+
         let _ = &mut custom_state;
     }
 }

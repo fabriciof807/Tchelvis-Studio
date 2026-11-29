@@ -264,6 +264,7 @@ export interface PreviewStatus {
   url?: string | null;
   pid?: number | null;
   worktree_path?: string | null;
+  project_dir?: string | null;
   compositor_available: boolean;
   can_capture: boolean;
   degraded_reason?: string | null;
