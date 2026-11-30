@@ -877,6 +877,48 @@ pub fn loop_tool_definition() -> serde_json::Value {
     })
 }
 
+/// Tool schema exposed to `dpi-backend` for creating Kanban cards in `.hub/kanban.json`.
+pub fn kanban_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "create_kanban_card",
+        "description": "Creates a task card on the workspace Kanban board (.hub/kanban.json).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short task title."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional task description in Markdown."
+                },
+                "column_id": {
+                    "type": "string",
+                    "enum": ["backlog", "todo", "in_progress", "review", "done"],
+                    "description": "Target Kanban column (default: todo)."
+                },
+                "priority": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "urgent"],
+                    "description": "Card priority (default: medium)."
+                },
+                "labels": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional labels."
+                },
+                "linked_files": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional workspace-relative file paths."
+                }
+            },
+            "required": ["title"]
+        }
+    })
+}
+
 /// Adapter boundary for `Pi Durable` (`dpi-backend`).
 pub trait PiSidecarAdapter: Send {
     fn mode(&self) -> &'static str;
@@ -990,6 +1032,17 @@ impl ProcessPiAdapter {
                 loop_ref.run_id, loop_ref.status
             ));
         }
+        if let Some(ref branch) = envelope.active_context.current_branch {
+            if !branch.trim().is_empty() {
+                ctx_lines.push(format!("current_branch: {}", branch.trim()));
+            }
+        }
+        if !envelope.active_context.available_workflows.is_empty() {
+            ctx_lines.push(format!(
+                "available_workflows: {}",
+                envelope.active_context.available_workflows.join(", ")
+            ));
+        }
         for att in &envelope.one_shot_attachments {
             let note = att.user_note.as_deref().unwrap_or("");
             if note.is_empty() {
@@ -1001,9 +1054,26 @@ impl ProcessPiAdapter {
                 ));
             }
         }
+
+        let branch_label = envelope
+            .active_context
+            .current_branch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unknown");
+        let workflows_label = if envelope.active_context.available_workflows.is_empty() {
+            "fast-worker-reviewer".to_string()
+        } else {
+            envelope.active_context.available_workflows.join(", ")
+        };
+        let capabilities_hint = format!(
+            "current_branch: {branch_label}\navailable_workflows: {workflows_label}\nkanban_columns: backlog, todo, in_progress, review, done\nTo create Kanban cards at the user's request, emit a fenced block:\n```hub-action\n{{\"action\":\"kanban_create_cards\",\"cards\":[{{\"title\":\"...\",\"description\":\"...\",\"column_id\":\"todo\",\"priority\":\"medium\",\"labels\":[]}}]}}\n```\nTo run/execute a Tchelvis loop at the user's request, emit:\n```hub-action\n{{\"action\":\"dispatch_loop\",\"workflow\":\"<name>\",\"title\":\"...\",\"spec_markdown\":\"...\",\"max_cycles\":3,\"from_head\":true}}\n```"
+        );
+
         format!(
-            "[Hub Context]\n{}\n\n{}",
+            "[Hub Context]\n{}\n\n[Hub Capabilities]\n{}\n\n{}",
             ctx_lines.join("\n"),
+            capabilities_hint,
             envelope.user_message
         )
     }
@@ -1196,9 +1266,12 @@ impl PiSidecarAdapter for ProcessPiAdapter {
         };
         let (default_provider, default_model) = read_pi_settings_defaults(&pi_agent_dir);
 
-        let tools_json =
-            serde_json::to_string(&vec![flow_tool_definition(), loop_tool_definition()])
-                .unwrap_or_default();
+        let tools_json = serde_json::to_string(&vec![
+            flow_tool_definition(),
+            loop_tool_definition(),
+            kanban_tool_definition(),
+        ])
+        .unwrap_or_default();
         let prompt = Self::build_contextualized_prompt(envelope);
 
         let mut attachment_args = Vec::new();
@@ -1382,6 +1455,50 @@ pub fn validate_workflow_name(workflow: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a newly created project-local workflow name against `^[a-z0-9-]+$` (1..=64 chars).
+pub fn validate_new_workflow_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(format!(
+            "invalid workflow name '{name}': must be 1..=64 chars matching ^[a-z0-9-]+$"
+        ));
+    }
+    Ok(())
+}
+
+const SUPPORTED_LOOP_STAGES: &[&str] = &[
+    "planner",
+    "designer",
+    "worker",
+    "reviewer",
+    "tester",
+    "critic",
+];
+
+/// Validates that `stages` is non-empty and each stage is a supported tchelvis role matching `^[a-z0-9_-]+$`.
+pub fn validate_workflow_stages(stages: &[String]) -> Result<(), String> {
+    if stages.is_empty() {
+        return Err("workflow must have at least one stage".to_string());
+    }
+    for stage in stages {
+        let valid_chars = !stage.is_empty()
+            && stage.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+            });
+        if !valid_chars || !SUPPORTED_LOOP_STAGES.contains(&stage.as_str()) {
+            return Err(format!(
+                "invalid workflow stage '{stage}': expected one of {}",
+                SUPPORTED_LOOP_STAGES.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates a `--use` override against `^[a-zA-Z0-9_-]+=[a-zA-Z0-9_./:-]+$`.
 pub fn validate_use_override(entry: &str) -> Result<(), String> {
     let Some((stage, target)) = entry.split_once('=') else {
@@ -1417,6 +1534,59 @@ pub fn validate_loop_run_id(run_id: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn scan_local_workflows(workspace_root: &Path) -> Vec<LoopWorkflowInfo> {
+    let dir = workspace_root.join(".loops/workflows");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut local = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if validate_workflow_name(stem).is_err() {
+            continue;
+        }
+        let mut name = stem.to_string();
+        let mut description = String::new();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+                if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
+                    if !n.trim().is_empty() {
+                        name = n.trim().to_string();
+                    }
+                }
+                if let Some(d) = val.get("description").and_then(|v| v.as_str()) {
+                    description = d.trim().to_string();
+                }
+            }
+        }
+        local.push(LoopWorkflowInfo {
+            name,
+            source: "local".to_string(),
+            description,
+        });
+    }
+    local.sort_by(|a, b| a.name.cmp(&b.name));
+    local
+}
+
+fn merge_workflows_with_local(
+    mut base: Vec<LoopWorkflowInfo>,
+    local: Vec<LoopWorkflowInfo>,
+) -> Vec<LoopWorkflowInfo> {
+    for lw in local {
+        if !base.iter().any(|w| w.name == lw.name) {
+            base.push(lw);
+        }
+    }
+    base
 }
 
 fn default_preset_workflows() -> Vec<LoopWorkflowInfo> {
@@ -1587,6 +1757,13 @@ fn try_detect_started_run(
 /// Adapter boundary for `tchelvis loop`.
 pub trait TchelvisAdapter: Send + Sync {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String>;
+    fn create_workflow(
+        &self,
+        workspace_root: &Path,
+        name: &str,
+        stages: &[String],
+        description: Option<&str>,
+    ) -> Result<LoopWorkflowInfo, String>;
     fn check_loop(
         &self,
         workspace_root: &Path,
@@ -1612,8 +1789,9 @@ pub struct DefaultTchelvisAdapter {
 
 impl TchelvisAdapter for DefaultTchelvisAdapter {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String> {
+        let local = scan_local_workflows(workspace_root);
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
-            return Ok(default_preset_workflows());
+            return Ok(merge_workflows_with_local(default_preset_workflows(), local));
         };
         let out = Command::new(bin_path)
             .current_dir(workspace_root)
@@ -1623,13 +1801,102 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             Ok(output) if output.status.success() => {
                 let parsed = parse_workflow_list_output(&String::from_utf8_lossy(&output.stdout));
                 if parsed.is_empty() {
-                    Ok(default_preset_workflows())
+                    Ok(merge_workflows_with_local(default_preset_workflows(), local))
                 } else {
-                    Ok(parsed)
+                    Ok(merge_workflows_with_local(parsed, local))
                 }
             }
-            _ => Ok(default_preset_workflows()),
+            _ => Ok(merge_workflows_with_local(default_preset_workflows(), local)),
         }
+    }
+
+    fn create_workflow(
+        &self,
+        workspace_root: &Path,
+        name: &str,
+        stages: &[String],
+        description: Option<&str>,
+    ) -> Result<LoopWorkflowInfo, String> {
+        validate_new_workflow_name(name)?;
+        validate_workflow_stages(stages)?;
+
+        let rel_path = format!(".loops/workflows/{name}.toml");
+        let abs_path = canonicalize_in_workspace(workspace_root, &rel_path)?;
+        if abs_path.exists() {
+            return Err(format!(
+                "workflow '{name}' already exists at {rel_path}"
+            ));
+        }
+
+        let trimmed_desc = description
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
+            let stages_arg = stages.join(",");
+            let out = Command::new(bin_path)
+                .current_dir(workspace_root)
+                .args(["loop", "new", "--stages", &stages_arg, name])
+                .output()
+                .map_err(|e| format!("failed to run tchelvis loop new: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    stderr.trim()
+                };
+                return Err(format!("tchelvis loop new failed: {detail}"));
+            }
+            if let Some(ref desc) = trimmed_desc {
+                if abs_path.exists() {
+                    if let Ok(raw) = fs::read_to_string(&abs_path) {
+                        if let Ok(mut doc) = toml::from_str::<toml::map::Map<String, toml::Value>>(&raw) {
+                            doc.insert(
+                                "description".to_string(),
+                                toml::Value::String(desc.clone()),
+                            );
+                            if let Ok(updated) = toml::to_string_pretty(&doc) {
+                                let _ = fs::write(&abs_path, updated);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(parent) = abs_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create .loops/workflows: {e}"))?;
+            }
+            let desc_value = trimmed_desc
+                .clone()
+                .unwrap_or_else(|| format!("Custom workflow ({})", stages.join(" -> ")));
+            let mut root_table = toml::map::Map::new();
+            root_table.insert("name".to_string(), toml::Value::String(name.to_string()));
+            root_table.insert("description".to_string(), toml::Value::String(desc_value));
+            let stage_tables: Vec<toml::Value> = stages
+                .iter()
+                .map(|s| {
+                    let mut tbl = toml::map::Map::new();
+                    tbl.insert("role".to_string(), toml::Value::String(s.clone()));
+                    toml::Value::Table(tbl)
+                })
+                .collect();
+            root_table.insert("stages".to_string(), toml::Value::Array(stage_tables));
+            let serialized = toml::to_string_pretty(&root_table)
+                .map_err(|e| format!("failed to serialize workflow TOML: {e}"))?;
+            fs::write(&abs_path, serialized)
+                .map_err(|e| format!("failed to write {rel_path}: {e}"))?;
+        }
+
+        let final_desc = trimmed_desc.unwrap_or_else(|| stages.join(" -> "));
+        Ok(LoopWorkflowInfo {
+            name: name.to_string(),
+            source: "local".to_string(),
+            description: final_desc,
+        })
     }
 
     fn check_loop(
@@ -1982,6 +2249,8 @@ mod tests {
                 open_tabs: vec!["gdd/01.md".to_string()],
                 dirty_files: vec!["gdd/01.md".to_string()],
                 latest_loop: None,
+                current_branch: None,
+                available_workflows: vec![],
             },
             one_shot_attachments: vec![],
         };
@@ -2286,6 +2555,8 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
                 open_tabs: vec!["gdd/01.md".to_string()],
                 dirty_files: vec![],
                 latest_loop: None,
+                current_branch: None,
+                available_workflows: vec![],
             },
             one_shot_attachments: vec![],
         };
@@ -2380,5 +2651,137 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
         let res = tools[1].result_json.as_deref().unwrap();
         assert!(res.ends_with("\n... [truncated]"));
         assert!(res.len() <= MAX_TOOL_PAYLOAD_BYTES + 20);
+    }
+
+    #[test]
+    fn create_workflow_offline_fallback_and_list_workflows_scans_local_toml() {
+        let dir = TempDir::new().unwrap();
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: "__nonexistent_tchelvis_bin__".to_string(),
+        };
+
+        // Invalid name / stage rejections
+        assert!(adapter
+            .create_workflow(dir.path(), "Bad_Name", &["worker".to_string()], None)
+            .is_err());
+        assert!(adapter
+            .create_workflow(dir.path(), "valid-name", &[], None)
+            .is_err());
+        assert!(adapter
+            .create_workflow(
+                dir.path(),
+                "valid-name",
+                &["unknown_role".to_string()],
+                None
+            )
+            .is_err());
+
+        let created = adapter
+            .create_workflow(
+                dir.path(),
+                "combat-loop",
+                &["designer".to_string(), "worker".to_string(), "tester".to_string()],
+                Some("Design, implement, and test combat mechanics"),
+            )
+            .unwrap();
+        assert_eq!(created.name, "combat-loop");
+        assert_eq!(created.source, "local");
+        assert_eq!(
+            created.description,
+            "Design, implement, and test combat mechanics"
+        );
+
+        let toml_path = dir.path().join(".loops/workflows/combat-loop.toml");
+        assert!(toml_path.exists());
+        let raw_toml = fs::read_to_string(&toml_path).unwrap();
+        assert!(raw_toml.contains("combat-loop"));
+        assert!(raw_toml.contains("designer"));
+
+        // Duplicate workflow rejection
+        let dup_err = adapter
+            .create_workflow(dir.path(), "combat-loop", &["worker".to_string()], None)
+            .unwrap_err();
+        assert!(dup_err.contains("already exists"));
+
+        // Offline list_workflows includes local .loops/workflows/*.toml
+        let workflows = adapter.list_workflows(dir.path()).unwrap();
+        let found = workflows.iter().find(|w| w.name == "combat-loop").unwrap();
+        assert_eq!(found.source, "local");
+        assert_eq!(
+            found.description,
+            "Design, implement, and test combat mechanics"
+        );
+    }
+
+    #[test]
+    fn create_workflow_with_fake_binary_runs_loop_new() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let args_log = dir.path().join("tchelvis-args.log");
+        let fake_bin = dir.path().join("fake-tchelvis-new");
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "{log}"
+if [[ "${{1:-}}" == "loop" && "${{2:-}}" == "new" ]]; then
+  mkdir -p .loops/workflows
+  name="${{5}}"
+  printf 'name = "%s"\n[[stages]]\nrole = "worker"\n' "$name" > ".loops/workflows/$name.toml"
+  exit 0
+fi
+exit 1
+"#,
+            log = args_log.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: fake_bin.to_string_lossy().to_string(),
+        };
+        let created = adapter
+            .create_workflow(
+                &ws,
+                "boss-fight",
+                &["worker".to_string(), "reviewer".to_string()],
+                Some("Boss AI loop"),
+            )
+            .unwrap();
+        assert_eq!(created.name, "boss-fight");
+        assert_eq!(created.source, "local");
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains("loop new --stages worker,reviewer boss-fight"));
+
+        let generated = fs::read_to_string(ws.join(".loops/workflows/boss-fight.toml")).unwrap();
+        assert!(generated.contains("Boss AI loop"));
+    }
+
+    #[test]
+    fn contextualized_prompt_includes_branch_workflows_and_hub_capabilities() {
+        let env = AmbientEnvelope {
+            user_message: "Create a card for jump physics".to_string(),
+            active_context: ActiveContext {
+                focused_panel: Some("kanban".to_string()),
+                open_tabs: vec![],
+                dirty_files: vec![],
+                latest_loop: None,
+                current_branch: Some("feat/combat".to_string()),
+                available_workflows: vec![
+                    "fast-worker-reviewer".to_string(),
+                    "combat-loop".to_string(),
+                ],
+            },
+            one_shot_attachments: vec![],
+        };
+        let prompt = ProcessPiAdapter::build_contextualized_prompt(&env);
+        assert!(prompt.contains("current_branch: feat/combat"));
+        assert!(prompt.contains("available_workflows: fast-worker-reviewer, combat-loop"));
+        assert!(prompt.contains("[Hub Capabilities]"));
+        assert!(prompt.contains("kanban_create_cards"));
+        assert!(prompt.contains("dispatch_loop"));
+        assert!(prompt.ends_with("Create a card for jump physics"));
     }
 }

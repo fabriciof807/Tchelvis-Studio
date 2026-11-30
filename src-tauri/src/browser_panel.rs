@@ -364,6 +364,13 @@ fn sanitize_bounds(bounds: BrowserBounds) -> BrowserBounds {
     }
 }
 
+fn bounds_approx_eq(a: BrowserBounds, b: BrowserBounds) -> bool {
+    (a.x - b.x).abs() < 0.5
+        && (a.y - b.y).abs() < 0.5
+        && (a.width - b.width).abs() < 0.5
+        && (a.height - b.height).abs() < 0.5
+}
+
 pub struct BrowserPanelManager {
     state: Mutex<BrowserInternalState>,
 }
@@ -397,24 +404,49 @@ impl BrowserPanelManager {
     ) -> Result<BrowserPanelState, String> {
         let valid_url = normalize_and_validate_browser_url(raw_url)?;
 
-        let (current_bounds, current_visible) = {
+        enum NavAction {
+            Navigate(BrowserBounds, bool),
+            SyncBounds(BrowserBounds),
+            None,
+        }
+
+        let action = {
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| "browser_panel mutex poisoned".to_string())?;
+
+            let prev_bounds = guard.bounds;
             if let Some(b) = bounds {
                 guard.bounds = sanitize_bounds(b);
             }
+
             if !guard.initialized {
                 guard.initialized = true;
-                guard.visible = true;
+                guard.visible = bounds
+                    .map(|b| b.width >= 2.0 && b.height >= 2.0)
+                    .unwrap_or(false);
+                guard.url = valid_url.clone();
+                guard.push_history(valid_url.clone());
+                NavAction::Navigate(guard.bounds, guard.visible)
+            } else if guard.url == valid_url {
+                if bounds.is_some() && !bounds_approx_eq(prev_bounds, guard.bounds) {
+                    NavAction::SyncBounds(guard.bounds)
+                } else {
+                    NavAction::None
+                }
+            } else {
+                guard.url = valid_url.clone();
+                guard.push_history(valid_url.clone());
+                NavAction::Navigate(guard.bounds, guard.visible)
             }
-            guard.url = valid_url.clone();
-            guard.push_history(valid_url.clone());
-            (guard.bounds, guard.visible)
         };
 
-        driver.ensure_and_navigate(&valid_url, current_bounds, current_visible)?;
+        match action {
+            NavAction::Navigate(b, v) => driver.ensure_and_navigate(&valid_url, b, v)?,
+            NavAction::SyncBounds(b) => driver.sync_bounds(b)?,
+            NavAction::None => {}
+        }
         self.get_state()
     }
 
@@ -424,16 +456,20 @@ impl BrowserPanelManager {
         bounds: BrowserBounds,
     ) -> Result<BrowserPanelState, String> {
         let sanitized = sanitize_bounds(bounds);
-        let initialized = {
+        let should_sync = {
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| "browser_panel mutex poisoned".to_string())?;
-            guard.bounds = sanitized;
-            guard.initialized
+            if guard.initialized && bounds_approx_eq(guard.bounds, sanitized) {
+                false
+            } else {
+                guard.bounds = sanitized;
+                guard.initialized
+            }
         };
 
-        if initialized {
+        if should_sync {
             driver.sync_bounds(sanitized)?;
         }
         self.get_state()
@@ -444,16 +480,20 @@ impl BrowserPanelManager {
         driver: &D,
         visible: bool,
     ) -> Result<BrowserPanelState, String> {
-        let initialized = {
+        let should_call = {
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| "browser_panel mutex poisoned".to_string())?;
-            guard.visible = visible;
-            guard.initialized
+            if guard.initialized && guard.visible == visible {
+                false
+            } else {
+                guard.visible = visible;
+                guard.initialized
+            }
         };
 
-        if initialized {
+        if should_call {
             driver.set_visible(visible)?;
         }
         self.get_state()
@@ -880,5 +920,116 @@ mod tests {
         let closed = mgr.close(&driver).unwrap();
         assert!(!closed.initialized);
         assert!(!closed.visible);
+    }
+
+    #[derive(Default)]
+    struct CountingBrowserDriver {
+        nav_calls: std::sync::atomic::AtomicUsize,
+        bounds_calls: std::sync::atomic::AtomicUsize,
+        visible_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BrowserChildDriver for CountingBrowserDriver {
+        fn ensure_and_navigate(
+            &self,
+            _url: &str,
+            _bounds: BrowserBounds,
+            _visible: bool,
+        ) -> Result<(), String> {
+            self.nav_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn sync_bounds(&self, _bounds: BrowserBounds) -> Result<(), String> {
+            self.bounds_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn set_visible(&self, _visible: bool) -> Result<(), String> {
+            self.visible_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn reload(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deduplicates_bounds_visibility_same_url_and_zero_sized_init() {
+        use std::sync::atomic::Ordering;
+        let mgr = BrowserPanelManager::new();
+        let driver = CountingBrowserDriver::default();
+
+        // Initial navigate with zero-sized bounds stays hidden until valid bounds arrive
+        let st = mgr
+            .navigate(
+                &driver,
+                "https://labs.google/fx/tools/flow",
+                Some(BrowserBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                }),
+            )
+            .unwrap();
+        assert!(st.initialized);
+        assert!(!st.visible);
+        assert_eq!(driver.nav_calls.load(Ordering::Relaxed), 1);
+
+        // Same-URL navigate with unchanged bounds -> no driver call at all
+        mgr.navigate(
+            &driver,
+            "https://labs.google/fx/tools/flow",
+            Some(BrowserBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(driver.nav_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(driver.bounds_calls.load(Ordering::Relaxed), 0);
+
+        // Same-URL navigate with new bounds -> sync_bounds only, no re-navigate
+        mgr.navigate(
+            &driver,
+            "https://labs.google/fx/tools/flow",
+            Some(BrowserBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 800.0,
+                height: 600.0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(driver.nav_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(driver.bounds_calls.load(Ordering::Relaxed), 1);
+
+        // Sub-0.5px sync_bounds jitter is ignored
+        mgr.sync_bounds(
+            &driver,
+            BrowserBounds {
+                x: 10.2,
+                y: 20.3,
+                width: 800.1,
+                height: 599.8,
+            },
+        )
+        .unwrap();
+        assert_eq!(driver.bounds_calls.load(Ordering::Relaxed), 1);
+
+        // Duplicate set_visible is ignored; actual change calls driver
+        mgr.set_visible(&driver, false).unwrap();
+        assert_eq!(driver.visible_calls.load(Ordering::Relaxed), 0);
+        mgr.set_visible(&driver, true).unwrap();
+        assert_eq!(driver.visible_calls.load(Ordering::Relaxed), 1);
+        mgr.set_visible(&driver, true).unwrap();
+        assert_eq!(driver.visible_calls.load(Ordering::Relaxed), 1);
     }
 }

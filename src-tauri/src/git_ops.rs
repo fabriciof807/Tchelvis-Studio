@@ -1,5 +1,8 @@
 use crate::fs_watcher::parse_loop_run_state;
-use crate::types::{LoopRunState, MergeCheckResult, MergeResult};
+use crate::types::{
+    GitBranchInfo, GitBranchListResult, GitSwitchBranchResult, LoopRunState, MergeCheckResult,
+    MergeResult,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -301,6 +304,207 @@ pub fn cleanup_worktree(workspace_root: &Path, run_id: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Validates a Git branch name against standard git-check-ref-format rules.
+pub fn validate_branch_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 200 || name.trim() != name {
+        return Err("branch name cannot be empty or have leading/trailing whitespace".to_string());
+    }
+    if name == "HEAD" || name == "@" {
+        return Err(format!("invalid branch name '{name}'"));
+    }
+    if name.starts_with('-') || name.starts_with('.') || name.starts_with('/') {
+        return Err(format!("invalid branch name '{name}': cannot start with '-', '.' or '/'"));
+    }
+    if name.ends_with('/') || name.ends_with('.') || name.ends_with(".lock") {
+        return Err(format!("invalid branch name '{name}': invalid suffix"));
+    }
+    if name.contains("..") || name.contains("//") || name.contains("@{") || name.contains('\\') {
+        return Err(format!("invalid branch name '{name}': contains forbidden sequence"));
+    }
+    if name.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[')
+    }) {
+        return Err(format!("invalid branch name '{name}': contains forbidden character"));
+    }
+    Ok(())
+}
+
+/// Returns the currently checked-out branch name, or `None` if not a git repo or HEAD is detached.
+pub fn current_branch(workspace_root: &Path) -> Result<Option<String>, String> {
+    if run_git(workspace_root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Ok(None);
+    }
+    match run_git(workspace_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        Ok(out) => {
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Lists local and remote branches along with current branch and dirty file count.
+pub fn list_branches(workspace_root: &Path) -> Result<GitBranchListResult, String> {
+    if run_git(workspace_root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Ok(GitBranchListResult {
+            is_git_repo: false,
+            current_branch: None,
+            is_detached: false,
+            dirty_files_count: 0,
+            branches: Vec::new(),
+        });
+    }
+
+    let cur = current_branch(workspace_root)?;
+    let is_detached =
+        cur.is_none() && run_git(workspace_root, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let dirty_files_count = list_dirty_files(workspace_root)
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    let mut branches = Vec::new();
+
+    if let Ok(local_out) = run_git(
+        workspace_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(objectname:short)",
+            "refs/heads",
+        ],
+    ) {
+        for line in local_out.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (name, commit) = trimmed
+                .split_once('\t')
+                .map(|(n, c)| (n.trim().to_string(), Some(c.trim().to_string())))
+                .unwrap_or_else(|| (trimmed.to_string(), None));
+            let is_current = cur.as_deref() == Some(name.as_str());
+            branches.push(GitBranchInfo {
+                name,
+                is_current,
+                is_remote: false,
+                last_commit_short: commit.filter(|c| !c.is_empty()),
+            });
+        }
+    }
+
+    if let Ok(remote_out) = run_git(
+        workspace_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(objectname:short)",
+            "refs/remotes",
+        ],
+    ) {
+        for line in remote_out.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (name, commit) = trimmed
+                .split_once('\t')
+                .map(|(n, c)| (n.trim().to_string(), Some(c.trim().to_string())))
+                .unwrap_or_else(|| (trimmed.to_string(), None));
+            if name.ends_with("/HEAD") {
+                continue;
+            }
+            branches.push(GitBranchInfo {
+                name,
+                is_current: false,
+                is_remote: true,
+                last_commit_short: commit.filter(|c| !c.is_empty()),
+            });
+        }
+    }
+
+    // Put current branch first, then local branches, then remote branches.
+    branches.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then(a.is_remote.cmp(&b.is_remote))
+            .then(a.name.cmp(&b.name))
+    });
+
+    Ok(GitBranchListResult {
+        is_git_repo: true,
+        current_branch: cur,
+        is_detached,
+        dirty_files_count,
+        branches,
+    })
+}
+
+/// Switches to an existing local branch (fails cleanly if working tree has uncommitted changes).
+pub fn switch_branch(
+    workspace_root: &Path,
+    branch_name: &str,
+) -> Result<GitSwitchBranchResult, String> {
+    validate_branch_name(branch_name)?;
+    if !branch_exists(workspace_root, branch_name) {
+        return Err(format!("branch '{branch_name}' does not exist"));
+    }
+
+    let previous_branch = current_branch(workspace_root)?;
+    if previous_branch.as_deref() == Some(branch_name) {
+        return Ok(GitSwitchBranchResult {
+            previous_branch,
+            current_branch: branch_name.to_string(),
+            created: false,
+            message: format!("Already on branch '{branch_name}'"),
+        });
+    }
+
+    let dirty = list_dirty_files(workspace_root)?;
+    if !dirty.is_empty() {
+        return Err(format!(
+            "working tree has {} uncommitted change(s); commit or stash before switching branches",
+            dirty.len()
+        ));
+    }
+
+    run_git(workspace_root, &["checkout", branch_name])?;
+    Ok(GitSwitchBranchResult {
+        previous_branch,
+        current_branch: branch_name.to_string(),
+        created: false,
+        message: format!("Switched to branch '{branch_name}'"),
+    })
+}
+
+/// Creates a new local branch (optionally from `from_ref`) and checks it out.
+pub fn create_branch(
+    workspace_root: &Path,
+    branch_name: &str,
+    from_ref: Option<&str>,
+) -> Result<GitSwitchBranchResult, String> {
+    validate_branch_name(branch_name)?;
+    if branch_exists(workspace_root, branch_name) {
+        return Err(format!("branch '{branch_name}' already exists"));
+    }
+
+    let previous_branch = current_branch(workspace_root)?;
+    let mut args = vec!["checkout", "-b", branch_name];
+    let trimmed_ref = from_ref.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = trimmed_ref {
+        args.push(r);
+    }
+
+    run_git(workspace_root, &args)?;
+    Ok(GitSwitchBranchResult {
+        previous_branch,
+        current_branch: branch_name.to_string(),
+        created: true,
+        message: format!("Created and switched to branch '{branch_name}'"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +633,67 @@ mod tests {
         assert!(merged.stashed);
         assert!(!merged.cleaned_worktree);
         assert!(merged.message.contains("into 'master'"));
+    }
+
+    #[test]
+    fn validate_branch_name_accepts_valid_and_rejects_invalid() {
+        assert!(validate_branch_name("main").is_ok());
+        assert!(validate_branch_name("feat/combat-v2").is_ok());
+        assert!(validate_branch_name("fix_123").is_ok());
+
+        assert!(validate_branch_name("").is_err());
+        assert!(validate_branch_name("HEAD").is_err());
+        assert!(validate_branch_name("-leading-dash").is_err());
+        assert!(validate_branch_name("feat..bar").is_err());
+        assert!(validate_branch_name("feat//bar").is_err());
+        assert!(validate_branch_name("feat bar").is_err());
+        assert!(validate_branch_name("feat.lock").is_err());
+        assert!(validate_branch_name("feat@{0}").is_err());
+    }
+
+    #[test]
+    fn list_create_switch_branch_and_dirty_tree_handling() {
+        let dir = TempDir::new().unwrap();
+        // Non-git directory returns is_git_repo = false
+        let non_git = list_branches(dir.path()).unwrap();
+        assert!(!non_git.is_git_repo);
+        assert!(non_git.branches.is_empty());
+
+        run_git(dir.path(), &["init", "-b", "main"]).unwrap();
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir.path(), &["config", "user.name", "Test User"]).unwrap();
+        fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        run_git(dir.path(), &["add", "README.md"]).unwrap();
+        run_git(dir.path(), &["commit", "-m", "init"]).unwrap();
+
+        let initial = list_branches(dir.path()).unwrap();
+        assert!(initial.is_git_repo);
+        assert_eq!(initial.current_branch.as_deref(), Some("main"));
+        assert!(!initial.is_detached);
+        assert_eq!(initial.dirty_files_count, 0);
+        assert_eq!(initial.branches.len(), 1);
+        assert!(initial.branches[0].is_current);
+
+        let created = create_branch(dir.path(), "feat/kanban", None).unwrap();
+        assert!(created.created);
+        assert_eq!(created.previous_branch.as_deref(), Some("main"));
+        assert_eq!(created.current_branch, "feat/kanban");
+        assert_eq!(current_branch(dir.path()).unwrap().as_deref(), Some("feat/kanban"));
+
+        // Duplicate create fails
+        assert!(create_branch(dir.path(), "feat/kanban", None).is_err());
+
+        // Dirty working tree blocks switch_branch
+        fs::write(dir.path().join("README.md"), "dirty\n").unwrap();
+        let dirty_err = switch_branch(dir.path(), "main").unwrap_err();
+        assert!(dirty_err.contains("uncommitted"));
+
+        // Clean up dirty file, then switch back to main
+        run_git(dir.path(), &["checkout", "--", "README.md"]).unwrap();
+        let switched = switch_branch(dir.path(), "main").unwrap();
+        assert!(!switched.created);
+        assert_eq!(switched.previous_branch.as_deref(), Some("feat/kanban"));
+        assert_eq!(switched.current_branch, "main");
+        assert_eq!(current_branch(dir.path()).unwrap().as_deref(), Some("main"));
     }
 }

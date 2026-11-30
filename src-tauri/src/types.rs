@@ -184,6 +184,10 @@ pub struct ActiveContext {
     pub open_tabs: Vec<String>,
     pub dirty_files: Vec<String>,
     pub latest_loop: Option<LatestLoopRef>,
+    #[serde(default)]
+    pub current_branch: Option<String>,
+    #[serde(default)]
+    pub available_workflows: Vec<String>,
 }
 
 /// One-shot attachment consumed when sending a Pi Durable message.
@@ -530,4 +534,93 @@ pub struct PiAuthCheckResult {
     pub provider: String,
     pub auth_type: Option<String>,
     pub reason: Option<String>,
+}
+
+/// Column definition on the workspace Kanban board (`.hub/kanban.json`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KanbanColumn {
+    pub id: String,
+    pub title: String,
+}
+
+/// Card item on the workspace Kanban board.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KanbanCard {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub column_id: String,
+    pub priority: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub linked_files: Vec<String>,
+    #[serde(default)]
+    pub loop_run_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Persisted Kanban board stored at `<workspace_root>/.hub/kanban.json`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KanbanBoard {
+    pub schema_version: u32,
+    pub columns: Vec<KanbanColumn>,
+    #[serde(default)]
+    pub cards: Vec<KanbanCard>,
+}
+
+/// Request payload for `kanban_create_card`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct CreateKanbanCardRequest {
+    pub title: String,
+    pub description: Option<String>,
+    pub column_id: Option<String>,
+    pub priority: Option<String>,
+    pub labels: Vec<String>,
+    pub linked_files: Vec<String>,
+}
+
+/// Request payload for `kanban_update_card`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct UpdateKanbanCardRequest {
+    pub id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub column_id: Option<String>,
+    pub priority: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub linked_files: Option<Vec<String>>,
+    pub loop_run_id: Option<String>,
+}
+
+/// Metadata for a Git branch in the workspace repository.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub last_commit_short: Option<String>,
+}
+
+/// Result returned by `git_list_branches`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitBranchListResult {
+    pub is_git_repo: bool,
+    pub current_branch: Option<String>,
+    pub is_detached: bool,
+    pub dirty_files_count: usize,
+    pub branches: Vec<GitBranchInfo>,
+}
+
+/// Result returned by `git_switch_branch` and `git_create_branch`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitSwitchBranchResult {
+    pub previous_branch: Option<String>,
+    pub current_branch: String,
+    pub created: bool,
+    pub message: String,
 }

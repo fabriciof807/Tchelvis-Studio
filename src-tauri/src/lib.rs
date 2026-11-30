@@ -3,6 +3,7 @@ pub mod compositor;
 pub mod flow_bridge;
 pub mod fs_watcher;
 pub mod git_ops;
+pub mod kanban;
 pub mod preview;
 pub mod pty;
 pub mod sidecar;
@@ -26,11 +27,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
-    CaptureSaved, DispatchLoopOptions, FileTreeNode, FlowBridgeCallbackPayload,
-    FlowGenerationResult, GlobalConfig, LensInfo, LoopCheckResult, LoopRunState, LoopWorkflowInfo,
-    MarkdownFilePayload, MergeCheckResult, MergeResult, PiAuthCheckResult,
+    CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
+    FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchListResult, GitSwitchBranchResult,
+    GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopRunState,
+    LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult, PiAuthCheckResult,
     PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
-    RecentWorkspace, UpdateApplyResult, UpdateCheckResult, WorkspaceInfo, WriteMarkdownResult,
+    RecentWorkspace, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
+    WorkspaceInfo, WriteMarkdownResult,
 };
 
 /// Shared microkernel state used by both headless tests and Tauri desktop IPC.
@@ -373,6 +376,57 @@ pub fn cmd_list_loop_workflows(state: &AppState) -> Result<Vec<LoopWorkflowInfo>
     state.tchelvis.list_workflows(&root)
 }
 
+pub fn cmd_create_loop_workflow(
+    state: &AppState,
+    name: String,
+    stages: Vec<String>,
+    description: Option<String>,
+) -> Result<LoopWorkflowInfo, String> {
+    let root = state.active_root()?;
+    state
+        .tchelvis
+        .create_workflow(&root, &name, &stages, description.as_deref())
+}
+
+pub fn cmd_kanban_get_board(state: &AppState) -> Result<KanbanBoard, String> {
+    let root = state.active_root()?;
+    kanban::load_kanban_board(&root)
+}
+
+pub fn cmd_kanban_create_card(
+    state: &AppState,
+    req: CreateKanbanCardRequest,
+) -> Result<KanbanCard, String> {
+    let root = state.active_root()?;
+    kanban::create_kanban_card(&root, req, &state.echo_cache)
+}
+
+pub fn cmd_kanban_update_card(
+    state: &AppState,
+    req: UpdateKanbanCardRequest,
+) -> Result<KanbanCard, String> {
+    let root = state.active_root()?;
+    kanban::update_kanban_card(&root, req, &state.echo_cache)
+}
+
+pub fn cmd_kanban_move_card(
+    state: &AppState,
+    card_id: String,
+    target_column_id: String,
+    target_index: Option<usize>,
+) -> Result<KanbanBoard, String> {
+    let root = state.active_root()?;
+    kanban::move_kanban_card(&root, &card_id, &target_column_id, target_index, &state.echo_cache)
+}
+
+pub fn cmd_kanban_delete_card(
+    state: &AppState,
+    card_id: String,
+) -> Result<KanbanBoard, String> {
+    let root = state.active_root()?;
+    kanban::delete_kanban_card(&root, &card_id, &state.echo_cache)
+}
+
 pub fn cmd_check_loop(
     state: &AppState,
     workflow: String,
@@ -574,7 +628,11 @@ pub fn cmd_git_check_worktree_merge(
     run_id: String,
 ) -> Result<MergeCheckResult, String> {
     let root = state.active_root()?;
-    git_ops::check_worktree_merge(&root, &run_id, &state.default_branch())
+    let target_branch = git_ops::current_branch(&root)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| state.default_branch());
+    git_ops::check_worktree_merge(&root, &run_id, &target_branch)
 }
 
 pub fn cmd_git_merge_worktree(
@@ -586,7 +644,39 @@ pub fn cmd_git_merge_worktree(
     if let Ok(mut pm) = state.preview_manager.lock() {
         pm.stop();
     }
-    git_ops::merge_worktree(&root, &run_id, &state.default_branch(), stash_dirty)
+    let target_branch = git_ops::current_branch(&root)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| state.default_branch());
+    git_ops::merge_worktree(&root, &run_id, &target_branch, stash_dirty)
+}
+
+pub fn cmd_git_list_branches(state: &AppState) -> Result<GitBranchListResult, String> {
+    let root = state.active_root()?;
+    git_ops::list_branches(&root)
+}
+
+pub fn cmd_git_switch_branch(
+    state: &AppState,
+    branch_name: String,
+) -> Result<GitSwitchBranchResult, String> {
+    let root = state.active_root()?;
+    if let Ok(mut pm) = state.preview_manager.lock() {
+        pm.stop();
+    }
+    git_ops::switch_branch(&root, &branch_name)
+}
+
+pub fn cmd_git_create_branch(
+    state: &AppState,
+    branch_name: String,
+    from_ref: Option<String>,
+) -> Result<GitSwitchBranchResult, String> {
+    let root = state.active_root()?;
+    if let Ok(mut pm) = state.preview_manager.lock() {
+        pm.stop();
+    }
+    git_ops::create_branch(&root, &branch_name, from_ref.as_deref())
 }
 
 pub fn cmd_git_list_orphan_worktrees(state: &AppState) -> Result<Vec<String>, String> {
@@ -748,9 +838,13 @@ mod desktop_ipc {
         let app_handle = app.clone();
         let watcher = WorkspaceWatcher::start(root, Arc::clone(&state.echo_cache), move |paths| {
             let mut loops_updated = false;
+            let mut kanban_updated = false;
             for rel_path in paths {
                 if rel_path.starts_with(".loops/") {
                     loops_updated = true;
+                }
+                if rel_path == ".hub/kanban.json" {
+                    kanban_updated = true;
                 }
                 let kind = if root_for_emit.join(&rel_path).exists() {
                     "modify"
@@ -767,6 +861,9 @@ mod desktop_ipc {
             }
             if loops_updated {
                 let _ = app_handle.emit("loops://updated", ());
+            }
+            if kanban_updated {
+                let _ = app_handle.emit("kanban://updated", ());
             }
         })?;
         if let Ok(mut w) = state.watcher.lock() {
@@ -1222,9 +1319,7 @@ mod desktop_ipc {
             app: app.clone(),
             manager: Arc::clone(&state.browser_panel),
         };
-        let res = cmd_browser_sync_bounds(&state, &driver, bounds)?;
-        let _ = app.emit("browser://state", &res);
-        Ok(res)
+        cmd_browser_sync_bounds(&state, &driver, bounds)
     }
 
     #[tauri::command]
@@ -1237,9 +1332,7 @@ mod desktop_ipc {
             app: app.clone(),
             manager: Arc::clone(&state.browser_panel),
         };
-        let res = cmd_browser_set_visible(&state, &driver, visible)?;
-        let _ = app.emit("browser://state", &res);
-        Ok(res)
+        cmd_browser_set_visible(&state, &driver, visible)
     }
 
     #[tauri::command]
@@ -1320,6 +1413,98 @@ mod desktop_ipc {
         Ok(res)
     }
 
+    #[tauri::command]
+    pub fn kanban_get_board(state: State<'_, AppState>) -> Result<KanbanBoard, String> {
+        cmd_kanban_get_board(&state)
+    }
+
+    #[tauri::command]
+    pub fn kanban_create_card(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        req: CreateKanbanCardRequest,
+    ) -> Result<KanbanCard, String> {
+        let card = cmd_kanban_create_card(&state, req)?;
+        let _ = app.emit("kanban://updated", ());
+        Ok(card)
+    }
+
+    #[tauri::command]
+    pub fn kanban_update_card(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        req: UpdateKanbanCardRequest,
+    ) -> Result<KanbanCard, String> {
+        let card = cmd_kanban_update_card(&state, req)?;
+        let _ = app.emit("kanban://updated", ());
+        Ok(card)
+    }
+
+    #[tauri::command]
+    pub fn kanban_move_card(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        card_id: String,
+        target_column_id: String,
+        target_index: Option<usize>,
+    ) -> Result<KanbanBoard, String> {
+        let board = cmd_kanban_move_card(&state, card_id, target_column_id, target_index)?;
+        let _ = app.emit("kanban://updated", ());
+        Ok(board)
+    }
+
+    #[tauri::command]
+    pub fn kanban_delete_card(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        card_id: String,
+    ) -> Result<KanbanBoard, String> {
+        let board = cmd_kanban_delete_card(&state, card_id)?;
+        let _ = app.emit("kanban://updated", ());
+        Ok(board)
+    }
+
+    #[tauri::command]
+    pub fn create_loop_workflow(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        name: String,
+        stages: Vec<String>,
+        description: Option<String>,
+    ) -> Result<LoopWorkflowInfo, String> {
+        let wf = cmd_create_loop_workflow(&state, name, stages, description)?;
+        let _ = app.emit("loops://updated", ());
+        Ok(wf)
+    }
+
+    #[tauri::command]
+    pub fn git_list_branches(state: State<'_, AppState>) -> Result<GitBranchListResult, String> {
+        cmd_git_list_branches(&state)
+    }
+
+    #[tauri::command]
+    pub fn git_switch_branch(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        branch_name: String,
+    ) -> Result<GitSwitchBranchResult, String> {
+        let res = cmd_git_switch_branch(&state, branch_name)?;
+        let _ = app.emit("git://branch-changed", &res.current_branch);
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn git_create_branch(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        branch_name: String,
+        from_ref: Option<String>,
+    ) -> Result<GitSwitchBranchResult, String> {
+        let res = cmd_git_create_branch(&state, branch_name, from_ref)?;
+        let _ = app.emit("git://branch-changed", &res.current_branch);
+        Ok(res)
+    }
+
     pub fn run_desktop(global_config: GlobalConfig) {
         tauri::Builder::default()
             .plugin(tauri_plugin_fs::init())
@@ -1379,6 +1564,15 @@ mod desktop_ipc {
                 browser_close,
                 browser_get_state,
                 browser_capture_snapshot,
+                kanban_get_board,
+                kanban_create_card,
+                kanban_update_card,
+                kanban_move_card,
+                kanban_delete_card,
+                create_loop_workflow,
+                git_list_branches,
+                git_switch_branch,
+                git_create_branch,
             ])
             .run(tauri::generate_context!())
             .expect("error while running Game Dev Hub");
@@ -1421,6 +1615,8 @@ mod tests {
                     open_tabs: vec!["gdd/01-visao-geral.md".into()],
                     dirty_files: vec![],
                     latest_loop: None,
+                    current_branch: None,
+                    available_workflows: vec![],
                 },
                 one_shot_attachments: vec![],
             },

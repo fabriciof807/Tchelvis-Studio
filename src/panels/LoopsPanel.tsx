@@ -13,7 +13,11 @@ import { injectLensCsp } from './CustomLensPanel';
 
 export interface LoopsPanelParams {
   runId?: string;
+  draftTitle?: string;
+  draftSpec?: string;
 }
+
+const TCHELVIS_ROLES = ['planner', 'designer', 'worker', 'reviewer', 'tester', 'critic'] as const;
 
 const DEFAULT_WORKFLOW = 'fast-worker-reviewer';
 const DEFAULT_IMPLEMENT_MODEL = 'pi:opencode-go/deepseek-v4.1-flash';
@@ -30,6 +34,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
+  const refreshLoopWorkflows = useWorkspaceStore((s) => s.refreshLoopWorkflows);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const capturePreviewFrame = useWorkspaceStore((s) => s.capturePreviewFrame);
@@ -54,6 +59,13 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   const [checkResult, setCheckResult] = useState<LoopCheckResult | null>(null);
   const [checking, setChecking] = useState<boolean>(false);
   const [dispatching, setDispatching] = useState<boolean>(false);
+
+  // Create project-local workflow state
+  const [createWorkflowOpen, setCreateWorkflowOpen] = useState<boolean>(false);
+  const [wfName, setWfName] = useState<string>('');
+  const [wfStages, setWfStages] = useState<string[]>(['worker', 'reviewer']);
+  const [wfDescription, setWfDescription] = useState<string>('');
+  const [creatingWf, setCreatingWf] = useState<boolean>(false);
 
   useEffect(() => {
     let mounted = true;
@@ -82,6 +94,14 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     }
   }, [params?.runId, loopRuns, selectedRunId]);
 
+  useEffect(() => {
+    if (params?.draftTitle || params?.draftSpec) {
+      if (params.draftTitle) setTitle(params.draftTitle);
+      if (params.draftSpec) setSpecMarkdown(params.draftSpec);
+      setLauncherOpen(true);
+    }
+  }, [params?.draftTitle, params?.draftSpec]);
+
   const activeRun: LoopRunState | undefined = useMemo(
     () => loopRuns.find((r) => r.run_id === selectedRunId) ?? loopRuns[0],
     [loopRuns, selectedRunId]
@@ -94,6 +114,38 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     if (impl) overrides.push(`implement=${impl}`);
     if (rev) overrides.push(`review=${rev}`);
     return overrides;
+  };
+
+  const wfNameValid = /^[a-z0-9-]{1,64}$/.test(wfName.trim());
+
+  const handleCreateWorkflow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = wfName.trim();
+    if (!wfNameValid || wfStages.length === 0 || creatingWf) return;
+    setCreatingWf(true);
+    setActionError(null);
+    setActionMessage(null);
+    try {
+      const created = await ipc.createLoopWorkflow(
+        cleanName,
+        wfStages,
+        wfDescription.trim() || null
+      );
+      const list = await ipc.listLoopWorkflows();
+      setWorkflows(list);
+      await refreshLoopWorkflows().catch(() => {});
+      setWorkflow(created.name);
+      setCreateWorkflowOpen(false);
+      setLauncherOpen(true);
+      setWfName('');
+      setWfStages(['worker', 'reviewer']);
+      setWfDescription('');
+      setActionMessage(t('loops.workflowCreated', { name: created.name }));
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingWf(false);
+    }
   };
 
   const handleCheckLoop = async () => {
@@ -294,6 +346,13 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
         <div className="panel-toolbar-right">
           <button
             type="button"
+            className={createWorkflowOpen ? 'btn-primary-sm' : 'btn-ghost-sm'}
+            onClick={() => setCreateWorkflowOpen((v) => !v)}
+          >
+            + {t('loops.newWorkflow')}
+          </button>
+          <button
+            type="button"
             className={launcherOpen ? 'btn-primary-sm' : 'btn-ghost-sm'}
             onClick={() => setLauncherOpen((v) => !v)}
           >
@@ -353,6 +412,125 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
       )}
 
       <div className="loops-content">
+        {createWorkflowOpen && (
+          <form className="loop-launcher-card" onSubmit={(e) => void handleCreateWorkflow(e)}>
+            <div className="loop-launcher-header">
+              <strong>+ {t('loops.newWorkflow')}</strong>
+              <span className="loop-local-badge">
+                {t('loops.localWorkflowBadge', { name: wfName.trim() || '<name>' })}
+              </span>
+            </div>
+
+            <div className="loop-launcher-grid">
+              <label className="loop-field">
+                <span>{t('loops.workflowName')}</span>
+                <input
+                  type="text"
+                  className="loop-input-sm"
+                  value={wfName}
+                  onChange={(e) => setWfName(e.target.value.toLowerCase())}
+                  placeholder="fast-gameplay-loop"
+                  required
+                />
+                {wfName.length > 0 && !wfNameValid && (
+                  <span className="field-error-text">{t('loops.workflowNameInvalid')}</span>
+                )}
+              </label>
+
+              <label className="loop-field">
+                <span>{t('loops.workflowDescription')}</span>
+                <input
+                  type="text"
+                  className="loop-input-sm"
+                  value={wfDescription}
+                  onChange={(e) => setWfDescription(e.target.value)}
+                  placeholder={t('loops.workflowDescriptionPlaceholder')}
+                />
+              </label>
+            </div>
+
+            <div className="loop-field">
+              <span>{t('loops.workflowStages')}</span>
+              <div className="workflow-stages-builder">
+                {wfStages.map((stage, idx) => (
+                  <div key={`${stage}-${idx}`} className="workflow-stage-chip">
+                    <span>
+                      {idx + 1}. {stage}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      disabled={idx === 0}
+                      onClick={() => {
+                        const next = [...wfStages];
+                        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                        setWfStages(next);
+                      }}
+                      title="Move up"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      disabled={idx === wfStages.length - 1}
+                      onClick={() => {
+                        const next = [...wfStages];
+                        [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                        setWfStages(next);
+                      }}
+                      title="Move down"
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      disabled={wfStages.length <= 1}
+                      onClick={() => setWfStages((prev) => prev.filter((_, i) => i !== idx))}
+                      title="Remove"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <div className="workflow-role-palette">
+                {TCHELVIS_ROLES.map((role) => (
+                  <button
+                    key={role}
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={() => setWfStages((prev) => [...prev, role])}
+                  >
+                    + {role}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="loop-launcher-footer">
+              <span />
+              <div className="loop-launcher-actions">
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => setCreateWorkflowOpen(false)}
+                >
+                  {t('kanban.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  className="btn-primary-sm"
+                  disabled={creatingWf || !wfNameValid || wfStages.length === 0}
+                >
+                  {creatingWf ? t('loops.creatingWorkflow') : t('loops.createWorkflowSubmit')}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
         {launcherOpen && (
           <form className="loop-launcher-card" onSubmit={(e) => void handleDispatchLoop(e)}>
             <div className="loop-launcher-header">

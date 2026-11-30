@@ -26,6 +26,7 @@ import {
   FolderIcon,
   GlobeIcon,
   ImageIcon,
+  KanbanIcon,
   LayersIcon,
   MessageSquareIcon,
   PlayIcon,
@@ -335,6 +336,8 @@ export const DockManager: React.FC = () => {
       panelId = 'loops:main';
     } else if (panelType === 'terminal') {
       panelId = 'terminal:main';
+    } else if (panelType === 'kanban') {
+      panelId = 'kanban:main';
     } else if ((panelType as string) === 'browser') {
       panelId = 'browser:main';
     }
@@ -342,7 +345,7 @@ export const DockManager: React.FC = () => {
     const existing = api.getPanel(panelId);
     if (existing) {
       existing.api.setActive();
-      if (panelType === 'loops' && params.runId) {
+      if (panelType === 'loops' && (params.runId || params.draftTitle || params.draftSpec)) {
         existing.api.updateParameters(params);
       }
     } else {
@@ -356,6 +359,23 @@ export const DockManager: React.FC = () => {
 
     clearPendingPanelRequest();
   }, [pendingPanelRequest, clearPendingPanelRequest]);
+
+  const handleOpenKanbanPanel = useCallback(() => {
+    const api = dockApiRef.current;
+    if (!api) return;
+    const panelId = 'kanban:main';
+    const existing = api.getPanel(panelId);
+    if (existing) {
+      existing.api.setActive();
+    } else {
+      api.addPanel({
+        id: panelId,
+        component: 'kanban',
+        title: t('kanban.tabTitle'),
+        params: {},
+      });
+    }
+  }, [t]);
 
   const handleOpenBrowserPanel = useCallback(() => {
     const api = dockApiRef.current;
@@ -447,6 +467,14 @@ export const DockManager: React.FC = () => {
 
           <div className="activity-spacer" />
 
+          <button
+            type="button"
+            className="activity-btn"
+            onClick={handleOpenKanbanPanel}
+            title={t('activity.kanban')}
+          >
+            <KanbanIcon size={16} />
+          </button>
           <button
             type="button"
             className="activity-btn"

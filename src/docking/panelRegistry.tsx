@@ -5,6 +5,7 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { CustomLensPanel, type CustomLensPanelParams } from '../panels/CustomLensPanel';
 import { MediaViewerPanel, type MediaViewerPanelParams } from '../panels/MediaViewerPanel';
 import { BrowserPanel, type BrowserPanelParams } from '../panels/BrowserPanel';
+import { KanbanPanel } from '../panels/KanbanPanel';
 
 export const PANEL_COMPONENTS: Record<string, React.FC<IDockviewPanelProps<any>>> = {
   markdown: MarkdownPanel as React.FC<IDockviewPanelProps<MarkdownPanelParams>>,
@@ -13,4 +14,5 @@ export const PANEL_COMPONENTS: Record<string, React.FC<IDockviewPanelProps<any>>
   lens: CustomLensPanel as React.FC<IDockviewPanelProps<CustomLensPanelParams>>,
   media: MediaViewerPanel as React.FC<IDockviewPanelProps<MediaViewerPanelParams>>,
   browser: BrowserPanel as React.FC<IDockviewPanelProps<BrowserPanelParams>>,
+  kanban: KanbanPanel as React.FC<IDockviewPanelProps>,
 };

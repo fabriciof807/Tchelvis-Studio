@@ -40,6 +40,16 @@ export function computeBrowserChildVisibility(input: BrowserVisibilityInput): bo
   return true;
 }
 
+export function areBoundsEqual(a: BrowserBounds | null, b: BrowserBounds | null): boolean {
+  if (!a || !b) return false;
+  return (
+    Math.round(a.x) === Math.round(b.x) &&
+    Math.round(a.y) === Math.round(b.y) &&
+    Math.round(a.width) === Math.round(b.width) &&
+    Math.round(a.height) === Math.round(b.height)
+  );
+}
+
 const DEFAULT_URL = 'https://labs.google/fx/tools/flow';
 
 const QUICK_BOOKMARKS = [
@@ -51,6 +61,11 @@ const QUICK_BOOKMARKS = [
 export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (props) => {
   const { t } = useI18n();
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const lastSentBoundsRef = useRef<BrowserBounds | null>(null);
+  const lastSentVisibleRef = useRef<boolean | null>(null);
+  const initialMountReadyRef = useRef<boolean>(false);
+  const pendingRafRef = useRef<number | null>(null);
 
   const activeModalCount = useWorkspaceStore((s) => s.activeModalCount);
   const zenMode = useWorkspaceStore((s) => s.zenMode);
@@ -71,35 +86,51 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
   const [viewportBounds, setViewportBounds] = useState<BrowserBounds>({
     x: 0,
     y: 0,
-    width: 800,
-    height: 600,
+    width: 0,
+    height: 0,
   });
 
   const [annotating, setAnnotating] = useState<boolean>(false);
   const [snapshotDataUrl, setSnapshotDataUrl] = useState<string | null>(null);
 
   const applyBrowserState = useCallback((state: BrowserPanelState) => {
-    setCurrentUrl(state.url);
-    setUrlInput(state.url);
-    setCanGoBack(state.can_go_back);
-    setCanGoForward(state.can_go_forward);
-    setLoading(state.loading);
+    setCurrentUrl((prev) => (prev === state.url ? prev : state.url));
+    const isUrlFocused =
+      typeof document !== 'undefined' &&
+      urlInputRef.current !== null &&
+      document.activeElement === urlInputRef.current;
+    if (!isUrlFocused) {
+      setUrlInput((prev) => (prev === state.url ? prev : state.url));
+    }
+    setCanGoBack((prev) => (prev === state.can_go_back ? prev : state.can_go_back));
+    setCanGoForward((prev) => (prev === state.can_go_forward ? prev : state.can_go_forward));
+    setLoading((prev) => (prev === state.loading ? prev : state.loading));
   }, []);
 
-  const measureAndSyncBounds = useCallback((): BrowserBounds | null => {
-    const el = viewportRef.current;
-    if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    const nextBounds: BrowserBounds = {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.max(1, Math.round(rect.width)),
-      height: Math.max(1, Math.round(rect.height)),
-    };
-    setViewportBounds(nextBounds);
-    void ipc.browserSyncBounds(nextBounds);
-    return nextBounds;
-  }, []);
+  const measureAndSyncBounds = useCallback(
+    (forceSync = false): BrowserBounds | null => {
+      const el = viewportRef.current;
+      if (!el) return null;
+      const rect = el.getBoundingClientRect();
+      const nextBounds: BrowserBounds = {
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        width: Math.max(0, Math.round(rect.width)),
+        height: Math.max(0, Math.round(rect.height)),
+      };
+      if (nextBounds.width < 2 || nextBounds.height < 2) {
+        return null;
+      }
+      if (!forceSync && areBoundsEqual(lastSentBoundsRef.current, nextBounds)) {
+        return nextBounds;
+      }
+      lastSentBoundsRef.current = nextBounds;
+      setViewportBounds((prev) => (areBoundsEqual(prev, nextBounds) ? prev : nextBounds));
+      void ipc.browserSyncBounds(nextBounds);
+      return nextBounds;
+    },
+    []
+  );
 
   // 1. Monitor Dockview tab active state
   useEffect(() => {
@@ -116,20 +147,45 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
   // 2. Initial navigation + Rust browser://state event subscription
   useEffect(() => {
     let mounted = true;
-    const measured = measureAndSyncBounds() ?? undefined;
-    void ipc
-      .browserNavigate(initialUrl, measured)
-      .then((state) => {
+    let initRafId: number | null = null;
+
+    const runInitialSetup = async () => {
+      const measured = measureAndSyncBounds();
+      if (!measured) {
+        initRafId = window.requestAnimationFrame(() => {
+          if (mounted) void runInitialSetup();
+        });
+        return;
+      }
+      initialMountReadyRef.current = true;
+      try {
+        const existing = await ipc.browserGetState();
+        if (!mounted) return;
+        if (existing.initialized && existing.url === initialUrl) {
+          applyBrowserState(existing);
+          setUrlError(null);
+          return;
+        }
+      } catch {
+        // Proceed to navigate if state check fails
+      }
+
+      try {
+        const state = await ipc.browserNavigate(initialUrl, measured);
         if (mounted) {
           applyBrowserState(state);
           setUrlError(null);
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (mounted) {
           setUrlError(err instanceof Error ? err.message : String(err));
         }
-      });
+      }
+    };
+
+    initRafId = window.requestAnimationFrame(() => {
+      if (mounted) void runInitialSetup();
+    });
 
     let unlisten: (() => void) | null = null;
     void listenEvent<BrowserPanelState>('browser://state', (nextState) => {
@@ -146,41 +202,47 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
 
     return () => {
       mounted = false;
+      if (initRafId !== null) window.cancelAnimationFrame(initRafId);
       if (unlisten) unlisten();
+      lastSentVisibleRef.current = false;
       void ipc.browserSetVisible(false);
     };
   }, [initialUrl, applyBrowserState, measureAndSyncBounds]);
 
-  // 3. ResizeObserver + window.resize + drawer collapses
+  // 3. ResizeObserver + window.resize + drawer collapses (coalesced via single rAF)
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
 
-    const rafId = window.requestAnimationFrame(() => {
-      measureAndSyncBounds();
-    });
+    const scheduleMeasure = () => {
+      if (pendingRafRef.current !== null) return;
+      pendingRafRef.current = window.requestAnimationFrame(() => {
+        pendingRafRef.current = null;
+        measureAndSyncBounds();
+      });
+    };
+
+    scheduleMeasure();
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => {
-        measureAndSyncBounds();
-      });
+      observer = new ResizeObserver(scheduleMeasure);
       observer.observe(el);
     }
 
-    const onWindowResize = () => {
-      measureAndSyncBounds();
-    };
-    window.addEventListener('resize', onWindowResize);
+    window.addEventListener('resize', scheduleMeasure);
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (pendingRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingRafRef.current);
+        pendingRafRef.current = null;
+      }
       observer?.disconnect();
-      window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('resize', scheduleMeasure);
     };
   }, [leftCollapsed, rightCollapsed, bottomCollapsed, measureAndSyncBounds]);
 
-  // 4. Airspace / Z-Order visibility management
+  // 4. Airspace / Z-Order visibility management (deduplicated)
   const shouldBeVisible = computeBrowserChildVisibility({
     isTabActive,
     activeModalCount,
@@ -191,6 +253,9 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
   });
 
   useEffect(() => {
+    if (!initialMountReadyRef.current) return;
+    if (lastSentVisibleRef.current === shouldBeVisible) return;
+    lastSentVisibleRef.current = shouldBeVisible;
     void ipc.browserSetVisible(shouldBeVisible);
   }, [shouldBeVisible]);
 
@@ -314,6 +379,7 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
         >
           <GlobeIcon size={13} className="browser-url-icon" />
           <input
+            ref={urlInputRef}
             type="text"
             className="browser-url-bar"
             value={urlInput}

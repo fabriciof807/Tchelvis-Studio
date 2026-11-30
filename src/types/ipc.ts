@@ -129,6 +129,8 @@ export interface ActiveContext {
     status: string;
     title: string;
   } | null;
+  current_branch?: string | null;
+  available_workflows?: string[];
 }
 
 export interface AmbientEnvelope {
@@ -317,6 +319,74 @@ export interface GitMergeResult {
   merged: boolean;
   stashed: boolean;
   message: string;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  is_current: boolean;
+  is_remote: boolean;
+  last_commit_short?: string | null;
+}
+
+export interface GitBranchListResult {
+  is_git_repo: boolean;
+  current_branch?: string | null;
+  is_detached: boolean;
+  dirty_files_count: number;
+  branches: GitBranchInfo[];
+}
+
+export interface GitSwitchBranchResult {
+  previous_branch?: string | null;
+  current_branch: string;
+  created: boolean;
+  message: string;
+}
+
+export type KanbanPriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export interface KanbanColumn {
+  id: string;
+  title: string;
+}
+
+export interface KanbanCard {
+  id: string;
+  title: string;
+  description: string;
+  column_id: string;
+  priority: KanbanPriority | string;
+  labels: string[];
+  linked_files: string[];
+  loop_run_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KanbanBoard {
+  schema_version: number;
+  columns: KanbanColumn[];
+  cards: KanbanCard[];
+}
+
+export interface CreateKanbanCardRequest {
+  title: string;
+  description?: string | null;
+  column_id?: string | null;
+  priority?: string | null;
+  labels?: string[];
+  linked_files?: string[];
+}
+
+export interface UpdateKanbanCardRequest {
+  id: string;
+  title?: string | null;
+  description?: string | null;
+  column_id?: string | null;
+  priority?: string | null;
+  labels?: string[] | null;
+  linked_files?: string[] | null;
+  loop_run_id?: string | null;
 }
 
 // ============================================================================
@@ -518,6 +588,56 @@ let mockLayoutJson: string | null = null;
 const mockPresets = new Map<string, string>();
 let mockPreviewRunning = false;
 let mockPtyCounter = 0;
+
+const DEFAULT_KANBAN_COLUMNS: KanbanColumn[] = [
+  { id: 'backlog', title: 'Backlog' },
+  { id: 'todo', title: 'To Do' },
+  { id: 'in_progress', title: 'In Progress' },
+  { id: 'review', title: 'Review' },
+  { id: 'done', title: 'Done' },
+];
+
+const VALID_KANBAN_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
+
+let mockKanbanBoard: KanbanBoard = {
+  schema_version: 1,
+  columns: DEFAULT_KANBAN_COLUMNS.map((c) => ({ ...c })),
+  cards: [
+    {
+      id: 'card-1',
+      title: 'Definir curva de calor do núcleo',
+      description: 'Ajustar limiar laranja acima de 80% no HUD.',
+      column_id: 'todo',
+      priority: 'high',
+      labels: ['hud', 'gameplay'],
+      linked_files: ['gdd/02-core-loop.md'],
+      loop_run_id: null,
+      created_at: '2026-11-23T18:00:00Z',
+      updated_at: '2026-11-23T18:00:00Z',
+    },
+  ],
+};
+
+let mockBranches: GitBranchInfo[] = [
+  { name: 'main', is_current: true, is_remote: false, last_commit_short: 'a1b2c3d' },
+  { name: 'feat/heat-bar', is_current: false, is_remote: false, last_commit_short: 'd4e5f6a' },
+];
+let mockCurrentBranch: string | null = 'main';
+
+function validateMockBranchName(name: string): string {
+  const trimmed = name.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('-') ||
+    trimmed.includes('..') ||
+    trimmed.endsWith('/') ||
+    trimmed.endsWith('.lock') ||
+    /[\s~^:?*\[\\]/.test(trimmed)
+  ) {
+    throw new Error(`Invalid git branch name: '${name}'`);
+  }
+  return trimmed;
+}
 
 const FORBIDDEN_BROWSER_SCHEMES = [
   'file:',
@@ -864,6 +984,43 @@ export const ipc = {
     return [...mockWorkflows];
   },
 
+  async createLoopWorkflow(
+    name: string,
+    stages: string[],
+    description?: string | null
+  ): Promise<LoopWorkflowInfo> {
+    if (isTauriEnv()) {
+      return invoke<LoopWorkflowInfo>('create_loop_workflow', {
+        name,
+        stages,
+        description: description ?? null,
+      });
+    }
+    const cleanName = name.trim();
+    if (!/^[a-z0-9-]{1,64}$/.test(cleanName)) {
+      throw new Error(`Invalid workflow name '${name}': must match ^[a-z0-9-]+$ (1..64 chars)`);
+    }
+    if (!stages || stages.length === 0) {
+      throw new Error('At least one stage is required');
+    }
+    for (const st of stages) {
+      if (!/^[a-z0-9_-]+$/.test(st)) {
+        throw new Error(`Invalid stage name '${st}'`);
+      }
+    }
+    if (mockWorkflows.some((w) => w.name === cleanName)) {
+      throw new Error(`Workflow '${cleanName}' already exists`);
+    }
+    const info: LoopWorkflowInfo = {
+      name: cleanName,
+      source: 'local',
+      description: description?.trim() || `Project-local workflow (${stages.join(' -> ')})`,
+    };
+    mockWorkflows.push(info);
+    emitMockEvent('loops://updated', null);
+    return info;
+  },
+
   async checkLoop(workflow: string, useOverrides: string[] = []): Promise<LoopCheckResult> {
     if (isTauriEnv()) {
       return invoke<LoopCheckResult>('check_loop', {
@@ -1030,6 +1187,208 @@ export const ipc = {
       return invoke<void>('git_cleanup_worktree', { runId });
     }
     void runId;
+  },
+
+  async gitListBranches(): Promise<GitBranchListResult> {
+    if (isTauriEnv()) {
+      return invoke<GitBranchListResult>('git_list_branches');
+    }
+    return {
+      is_git_repo: true,
+      current_branch: mockCurrentBranch,
+      is_detached: false,
+      dirty_files_count: 0,
+      branches: mockBranches.map((b) => ({ ...b, is_current: b.name === mockCurrentBranch })),
+    };
+  },
+
+  async gitSwitchBranch(branchName: string): Promise<GitSwitchBranchResult> {
+    if (isTauriEnv()) {
+      return invoke<GitSwitchBranchResult>('git_switch_branch', { branchName });
+    }
+    const clean = validateMockBranchName(branchName);
+    const exists = mockBranches.some((b) => b.name === clean);
+    if (!exists) {
+      throw new Error(`Branch '${clean}' not found`);
+    }
+    const prev = mockCurrentBranch;
+    mockCurrentBranch = clean;
+    mockBranches = mockBranches.map((b) => ({ ...b, is_current: b.name === clean }));
+    emitMockEvent('git://branch-changed', clean);
+    return {
+      previous_branch: prev,
+      current_branch: clean,
+      created: false,
+      message: `Switched to branch '${clean}' (mock).`,
+    };
+  },
+
+  async gitCreateBranch(branchName: string, fromRef?: string | null): Promise<GitSwitchBranchResult> {
+    if (isTauriEnv()) {
+      return invoke<GitSwitchBranchResult>('git_create_branch', {
+        branchName,
+        fromRef: fromRef ?? null,
+      });
+    }
+    const clean = validateMockBranchName(branchName);
+    if (mockBranches.some((b) => b.name === clean)) {
+      throw new Error(`Branch '${clean}' already exists`);
+    }
+    const prev = mockCurrentBranch;
+    mockCurrentBranch = clean;
+    mockBranches = [
+      ...mockBranches.map((b) => ({ ...b, is_current: false })),
+      {
+        name: clean,
+        is_current: true,
+        is_remote: false,
+        last_commit_short: fromRef?.trim() ? fromRef.trim().slice(0, 7) : 'a1b2c3d',
+      },
+    ];
+    emitMockEvent('git://branch-changed', clean);
+    return {
+      previous_branch: prev,
+      current_branch: clean,
+      created: true,
+      message: `Created and switched to branch '${clean}' (mock).`,
+    };
+  },
+
+  async kanbanGetBoard(): Promise<KanbanBoard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanBoard>('kanban_get_board');
+    }
+    return structuredClone(mockKanbanBoard);
+  },
+
+  async kanbanCreateCard(req: CreateKanbanCardRequest): Promise<KanbanCard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanCard>('kanban_create_card', { req });
+    }
+    const title = req.title.trim();
+    if (!title) {
+      throw new Error('Kanban card title must not be empty');
+    }
+    const columnId = req.column_id?.trim() || 'todo';
+    if (!mockKanbanBoard.columns.some((c) => c.id === columnId)) {
+      throw new Error(`Unknown Kanban column '${columnId}'`);
+    }
+    const priority = req.priority?.trim() || 'medium';
+    if (!VALID_KANBAN_PRIORITIES.has(priority)) {
+      throw new Error(`Invalid Kanban priority '${priority}'`);
+    }
+    const now = new Date().toISOString();
+    const card: KanbanCard = {
+      id: `card-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      description: req.description?.trim() ?? '',
+      column_id: columnId,
+      priority,
+      labels: req.labels ? [...req.labels] : [],
+      linked_files: req.linked_files ? [...req.linked_files] : [],
+      loop_run_id: null,
+      created_at: now,
+      updated_at: now,
+    };
+    mockKanbanBoard.cards.push(card);
+    emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
+    return structuredClone(card);
+  },
+
+  async kanbanUpdateCard(req: UpdateKanbanCardRequest): Promise<KanbanCard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanCard>('kanban_update_card', { req });
+    }
+    const card = mockKanbanBoard.cards.find((c) => c.id === req.id);
+    if (!card) {
+      throw new Error(`Kanban card '${req.id}' not found`);
+    }
+    if (req.title !== undefined && req.title !== null) {
+      const cleanTitle = req.title.trim();
+      if (!cleanTitle) throw new Error('Kanban card title must not be empty');
+      card.title = cleanTitle;
+    }
+    if (req.description !== undefined && req.description !== null) {
+      card.description = req.description;
+    }
+    if (req.column_id !== undefined && req.column_id !== null) {
+      if (!mockKanbanBoard.columns.some((c) => c.id === req.column_id)) {
+        throw new Error(`Unknown Kanban column '${req.column_id}'`);
+      }
+      card.column_id = req.column_id;
+    }
+    if (req.priority !== undefined && req.priority !== null) {
+      if (!VALID_KANBAN_PRIORITIES.has(req.priority)) {
+        throw new Error(`Invalid Kanban priority '${req.priority}'`);
+      }
+      card.priority = req.priority;
+    }
+    if (req.labels !== undefined && req.labels !== null) {
+      card.labels = [...req.labels];
+    }
+    if (req.linked_files !== undefined && req.linked_files !== null) {
+      card.linked_files = [...req.linked_files];
+    }
+    if (req.loop_run_id !== undefined) {
+      card.loop_run_id = req.loop_run_id;
+    }
+    card.updated_at = new Date().toISOString();
+    emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
+    return structuredClone(card);
+  },
+
+  async kanbanMoveCard(
+    cardId: string,
+    targetColumnId: string,
+    targetIndex?: number | null
+  ): Promise<KanbanBoard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanBoard>('kanban_move_card', {
+        cardId,
+        targetColumnId,
+        targetIndex: targetIndex ?? null,
+      });
+    }
+    if (!mockKanbanBoard.columns.some((c) => c.id === targetColumnId)) {
+      throw new Error(`Unknown Kanban column '${targetColumnId}'`);
+    }
+    const idx = mockKanbanBoard.cards.findIndex((c) => c.id === cardId);
+    if (idx < 0) {
+      throw new Error(`Kanban card '${cardId}' not found`);
+    }
+    const [card] = mockKanbanBoard.cards.splice(idx, 1);
+    card.column_id = targetColumnId;
+    card.updated_at = new Date().toISOString();
+
+    if (typeof targetIndex === 'number' && targetIndex >= 0) {
+      const targetIndices: number[] = [];
+      mockKanbanBoard.cards.forEach((c, i) => {
+        if (c.column_id === targetColumnId) targetIndices.push(i);
+      });
+      if (targetIndex >= targetIndices.length) {
+        mockKanbanBoard.cards.push(card);
+      } else {
+        mockKanbanBoard.cards.splice(targetIndices[targetIndex], 0, card);
+      }
+    } else {
+      mockKanbanBoard.cards.push(card);
+    }
+
+    emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
+    return structuredClone(mockKanbanBoard);
+  },
+
+  async kanbanDeleteCard(cardId: string): Promise<KanbanBoard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanBoard>('kanban_delete_card', { cardId });
+    }
+    const before = mockKanbanBoard.cards.length;
+    mockKanbanBoard.cards = mockKanbanBoard.cards.filter((c) => c.id !== cardId);
+    if (mockKanbanBoard.cards.length === before) {
+      throw new Error(`Kanban card '${cardId}' not found`);
+    }
+    emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
+    return structuredClone(mockKanbanBoard);
   },
 
   async pickWorkspaceDirectory(): Promise<string | null> {

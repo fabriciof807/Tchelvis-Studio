@@ -1,0 +1,185 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useWorkspaceStore } from '../store/workspaceStore';
+import { useI18n } from '../i18n/useI18n';
+import { GitBranchIcon, PlusIcon } from './Icons';
+
+export const BranchSelector: React.FC = () => {
+  const { t } = useI18n();
+  const gitBranches = useWorkspaceStore((s) => s.gitBranches);
+  const switchGitBranch = useWorkspaceStore((s) => s.switchGitBranch);
+  const createGitBranch = useWorkspaceStore((s) => s.createGitBranch);
+  const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
+  const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
+
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState('');
+  const [newBranchName, setNewBranchName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Keep BrowserPanel child WebView hidden while dropdown is open
+  useEffect(() => {
+    if (!open) return;
+    incrementModalCount();
+    return () => {
+      decrementModalCount();
+    };
+  }, [open, incrementModalCount, decrementModalCount]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const localBranches = useMemo(() => {
+    const list = gitBranches?.branches ?? [];
+    const q = filter.trim().toLowerCase();
+    return list.filter((b) => !b.is_remote && (!q || b.name.toLowerCase().includes(q)));
+  }, [gitBranches, filter]);
+
+  if (!gitBranches || !gitBranches.is_git_repo) {
+    return null;
+  }
+
+  const currentLabel = gitBranches.current_branch || (gitBranches.is_detached ? 'HEAD (detached)' : 'git');
+
+  const handleSwitch = async (branchName: string) => {
+    if (busy || branchName === gitBranches.current_branch) {
+      setOpen(false);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await switchGitBranch(branchName);
+      setOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newBranchName.trim();
+    if (!clean || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await createGitBranch(clean);
+      setNewBranchName('');
+      setCreating(false);
+      setOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="branch-selector">
+      <button
+        type="button"
+        className="btn-ghost-sm inline-icon-btn branch-trigger-btn"
+        onClick={() => {
+          setError(null);
+          setOpen((v) => !v);
+        }}
+        title={t('git.branchTooltip')}
+      >
+        <GitBranchIcon size={13} />
+        <span className="branch-trigger-name">{currentLabel}</span>
+        {gitBranches.dirty_files_count > 0 && (
+          <span className="branch-dirty-badge" title={t('git.dirtyFiles', { count: gitBranches.dirty_files_count })}>
+            {gitBranches.dirty_files_count}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div className="branch-popover" role="dialog" aria-label={t('git.branchesTitle')}>
+          <div className="branch-popover-header">
+            <input
+              type="text"
+              className="loop-input-sm"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder={t('git.filterBranches')}
+              autoFocus
+            />
+          </div>
+
+          {error && <div className="branch-popover-error">{error}</div>}
+
+          <div className="branch-list">
+            {localBranches.length === 0 ? (
+              <div className="branch-empty">{t('git.noBranches')}</div>
+            ) : (
+              localBranches.map((b) => (
+                <button
+                  key={b.name}
+                  type="button"
+                  className={`branch-item ${b.is_current ? 'active' : ''}`}
+                  disabled={busy}
+                  onClick={() => void handleSwitch(b.name)}
+                >
+                  <span className="branch-item-name">{b.name}</span>
+                  {b.last_commit_short && (
+                    <code className="branch-item-sha">{b.last_commit_short}</code>
+                  )}
+                </button>
+              ))
+            )}
+          </div>
+
+          <div className="branch-popover-footer">
+            {creating ? (
+              <form className="branch-create-form" onSubmit={(e) => void handleCreate(e)}>
+                <input
+                  type="text"
+                  className="loop-input-sm"
+                  value={newBranchName}
+                  onChange={(e) => setNewBranchName(e.target.value)}
+                  placeholder={t('git.newBranchPlaceholder')}
+                  disabled={busy}
+                  autoFocus
+                />
+                <button type="submit" className="btn-primary-sm" disabled={busy || !newBranchName.trim()}>
+                  {t('git.create')}
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                className="btn-ghost-sm inline-icon-btn branch-new-btn"
+                onClick={() => setCreating(true)}
+              >
+                <PlusIcon size={12} />
+                <span>{t('git.newBranch')}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -4,7 +4,7 @@ import {
   isAllowedBrowserUrl,
   normalizeAndValidateBrowserUrl,
 } from '../types/ipc';
-import { computeBrowserChildVisibility } from '../panels/BrowserPanel';
+import { areBoundsEqual, computeBrowserChildVisibility } from '../panels/BrowserPanel';
 import {
   FALLBACK_PNG_BASE64,
   extractPngBase64FromCanvas,
@@ -91,6 +91,16 @@ describe('computeBrowserChildVisibility (Airspace / Z-Order)', () => {
     expect(computeBrowserChildVisibility({ ...baseInput, annotating: true })).toBe(false);
     expect(computeBrowserChildVisibility({ ...baseInput, viewportWidth: 1 })).toBe(false);
     expect(computeBrowserChildVisibility({ ...baseInput, viewportHeight: 0 })).toBe(false);
+  });
+
+  it('deduplicates rounded bounds via areBoundsEqual to avoid redundant syncs', () => {
+    expect(
+      areBoundsEqual({ x: 10.2, y: 20.4, width: 800.1, height: 600.4 }, { x: 10, y: 20, width: 800, height: 600 })
+    ).toBe(true);
+    expect(
+      areBoundsEqual({ x: 10, y: 20, width: 800, height: 600 }, { x: 11, y: 20, width: 800, height: 600 })
+    ).toBe(false);
+    expect(areBoundsEqual(null, { x: 0, y: 0, width: 0, height: 0 })).toBe(false);
   });
 });
 

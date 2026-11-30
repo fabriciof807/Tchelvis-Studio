@@ -22,6 +22,8 @@ export const App: React.FC = () => {
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
   const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
   const refreshLenses = useWorkspaceStore((s) => s.refreshLenses);
+  const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
+  const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
 
   const [manualPath, setManualPath] = useState('');
@@ -82,6 +84,20 @@ export const App: React.FC = () => {
       void refreshLoopRuns();
     }).then((fn) => unlisteners.push(fn));
 
+    void listenEvent('kanban://updated', () => {
+      void refreshKanbanBoard();
+    }).then((fn) => unlisteners.push(fn));
+
+    void listenEvent('git://branch-changed', () => {
+      void Promise.all([
+        refreshGitBranches(),
+        refreshFileTree(),
+        refreshKanbanBoard(),
+        refreshLoopRuns(),
+        refreshLenses(),
+      ]);
+    }).then((fn) => unlisteners.push(fn));
+
     void listenEvent<FsChangedPayload>('fs://changed', (payload) => {
       if (payload.kind === 'create' || payload.kind === 'remove') {
         void refreshFileTree();
@@ -92,13 +108,17 @@ export const App: React.FC = () => {
       if (payload.rel_path?.startsWith('.loops/')) {
         void refreshLoopRuns();
       }
+      if (payload.rel_path === '.hub/kanban.json') {
+        void refreshKanbanBoard();
+      }
     }).then((fn) => unlisteners.push(fn));
 
     void listenEvent<{ path: string; panel_type?: string }>('hub://ui_open', (payload) => {
       const pType =
         payload.panel_type === 'loops' ||
         payload.panel_type === 'terminal' ||
-        payload.panel_type === 'lens'
+        payload.panel_type === 'lens' ||
+        payload.panel_type === 'kanban'
           ? payload.panel_type
           : 'markdown';
       const title = payload.path.split('/').pop() ?? payload.path;
@@ -108,6 +128,8 @@ export const App: React.FC = () => {
         requestOpenPanel('loops', 'Loops', { runId: payload.path });
       } else if (pType === 'terminal') {
         requestOpenPanel('terminal', 'Terminal', {});
+      } else if (pType === 'kanban') {
+        requestOpenPanel('kanban', 'Kanban', {});
       } else {
         const mediaKind = getMediaKind(payload.path);
         if (mediaKind) {
@@ -127,6 +149,8 @@ export const App: React.FC = () => {
     refreshLoopRuns,
     refreshFileTree,
     refreshLenses,
+    refreshKanbanBoard,
+    refreshGitBranches,
     requestOpenPanel,
   ]);
 

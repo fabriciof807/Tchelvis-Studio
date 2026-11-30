@@ -3,6 +3,7 @@ import { ipc } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { MaximizeIcon, MinimizeIcon, PlayIcon, SettingsIcon } from '../components/Icons';
+import { BranchSelector } from '../components/BranchSelector';
 
 interface PresetsBarProps {
   onApplyPresetLayout: (layoutJson: string) => void;
@@ -63,6 +64,7 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
             {workspace.project_config && (
               <span className="engine-pill">{workspace.project_config.engine}</span>
             )}
+            <BranchSelector />
           </>
         )}
       </div>

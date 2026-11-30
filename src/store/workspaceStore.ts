@@ -10,8 +10,12 @@ import {
   ipc,
   type AmbientEnvelope,
   type FileTreeNode,
+  type GitBranchListResult,
+  type GitSwitchBranchResult,
+  type KanbanBoard,
   type LensInfo,
   type LoopRunState,
+  type LoopWorkflowInfo,
   type OneShotAttachment,
   type PiConfigureProviderRequest,
   type PiEventPayload,
@@ -35,7 +39,7 @@ export interface ChatMessage {
 
 export interface PanelOpenRequest {
   requestId: string;
-  panelType: 'markdown' | 'loops' | 'terminal' | 'lens' | 'media';
+  panelType: 'markdown' | 'loops' | 'terminal' | 'lens' | 'media' | 'kanban' | 'browser';
   title: string;
   params: Record<string, unknown>;
 }
@@ -64,9 +68,12 @@ interface WorkspaceState {
   zenMode: boolean;
   activeLeftSection: LeftSection;
 
-  // Loops, Lenses, Preview
+  // Loops, Lenses, Kanban, Git, Preview
   loopRuns: LoopRunState[];
+  loopWorkflows: LoopWorkflowInfo[];
   lenses: LensInfo[];
+  kanbanBoard: KanbanBoard | null;
+  gitBranches: GitBranchListResult | null;
   previewStatus: PreviewStatus | null;
   previewLightboxOpen: boolean;
 
@@ -99,6 +106,11 @@ interface WorkspaceState {
   refreshFileTree: () => Promise<void>;
   refreshLenses: () => Promise<void>;
   refreshLoopRuns: () => Promise<void>;
+  refreshLoopWorkflows: () => Promise<void>;
+  refreshKanbanBoard: () => Promise<void>;
+  refreshGitBranches: () => Promise<void>;
+  switchGitBranch: (branchName: string) => Promise<GitSwitchBranchResult>;
+  createGitBranch: (branchName: string, fromRef?: string | null) => Promise<GitSwitchBranchResult>;
 
   setFocusedPanel: (panelId: string | null) => void;
   registerOpenTab: (relPath: string) => void;
@@ -180,13 +192,81 @@ function parseFlowSlashCommand(
   };
 }
 
-function parseLoopSlashCommand(trimmed: string): { title: string; prompt: string } | null {
+const KANBAN_COLUMN_IDS = new Set(['backlog', 'todo', 'in_progress', 'review', 'done']);
+
+export function parseKanbanSlashCommand(
+  trimmed: string
+): { column_id: string; title: string; description: string } | null {
+  if (!trimmed.startsWith('/kanban ')) return null;
+  let rest = trimmed.slice(8).trim();
+  if (!rest) return null;
+
+  let column_id = 'todo';
+  const firstSpace = rest.indexOf(' ');
+  if (firstSpace > 0) {
+    const firstToken = rest.slice(0, firstSpace).trim();
+    if (KANBAN_COLUMN_IDS.has(firstToken)) {
+      column_id = firstToken;
+      rest = rest.slice(firstSpace + 1).trim();
+    }
+  }
+
+  const pipeIdx = rest.indexOf('|');
+  const title = (pipeIdx >= 0 ? rest.slice(0, pipeIdx) : rest).trim();
+  const description = (pipeIdx >= 0 ? rest.slice(pipeIdx + 1) : '').trim();
+  if (!title) return null;
+
+  return { column_id, title, description };
+}
+
+export function parseLoopSlashCommand(
+  trimmed: string
+): { workflow: string; title: string; prompt: string } | null {
   if (!trimmed.startsWith('/loop ')) return null;
   const rest = trimmed.slice(6).trim();
   if (!rest) return null;
-  const firstLine = rest.split('\n')[0]?.trim() ?? rest;
+
+  let workflow = 'fast-worker-reviewer';
+  let prompt = rest;
+
+  if (rest.startsWith('--workflow ')) {
+    const afterFlag = rest.slice('--workflow '.length).trim();
+    const spaceIdx = afterFlag.search(/\s/);
+    if (spaceIdx > 0) {
+      workflow = afterFlag.slice(0, spaceIdx).trim();
+      prompt = afterFlag.slice(spaceIdx + 1).trim();
+    }
+  } else {
+    const colonMatch = /^([a-z0-9-]+):\s+([\s\S]+)$/.exec(rest);
+    if (colonMatch) {
+      workflow = colonMatch[1];
+      prompt = colonMatch[2].trim();
+    }
+  }
+
+  if (!prompt) return null;
+  const firstLine = prompt.split('\n')[0]?.trim() ?? prompt;
   const title = firstLine.length > 64 ? `${firstLine.slice(0, 61)}...` : firstLine;
-  return { title, prompt: rest };
+  return { workflow, title, prompt };
+}
+
+export function parseHubActionBlocks(text: string): Array<Record<string, unknown>> {
+  const results: Array<Record<string, unknown>> = [];
+  const regex = /```hub-action\s*([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        results.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // Ignore malformed hub-action JSON block
+    }
+  }
+  return results;
 }
 
 function computeZenMode(left: boolean, right: boolean, bottom: boolean): boolean {
@@ -213,7 +293,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   activeLeftSection: 'explorer',
 
   loopRuns: [],
+  loopWorkflows: [],
   lenses: [],
+  kanbanBoard: null,
+  gitBranches: null,
   previewStatus: null,
   previewLightboxOpen: false,
 
@@ -276,10 +359,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       previewLightboxOpen: false,
     });
 
-    const [tree, lenses, runs, piSetup] = await Promise.all([
+    const [tree, lenses, runs, workflows, kanbanBoard, gitBranches, piSetup] = await Promise.all([
       ipc.getWorkspaceTree().catch(() => []),
       ipc.listLenses().catch(() => []),
       ipc.listLoopRuns().catch(() => []),
+      ipc.listLoopWorkflows().catch(() => []),
+      ipc.kanbanGetBoard().catch(() => null),
+      ipc.gitListBranches().catch(() => null),
       ipc.piGetSetupStatus().catch(() => null),
     ]);
 
@@ -307,6 +393,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       fileTree: tree,
       lenses,
       loopRuns: runs,
+      loopWorkflows: workflows,
+      kanbanBoard,
+      gitBranches,
       chatMessages: systemNotes,
       piSetupStatus: piSetup,
       piSetupOpen: piSetup?.needs_setup === true,
@@ -323,6 +412,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       chatMessages: [],
       lenses: [],
       loopRuns: [],
+      loopWorkflows: [],
+      kanbanBoard: null,
+      gitBranches: null,
       previewStatus: null,
       previewLightboxOpen: false,
     });
@@ -341,6 +433,45 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   refreshLoopRuns: async () => {
     const loopRuns = await ipc.listLoopRuns();
     set({ loopRuns });
+  },
+
+  refreshLoopWorkflows: async () => {
+    const loopWorkflows = await ipc.listLoopWorkflows();
+    set({ loopWorkflows });
+  },
+
+  refreshKanbanBoard: async () => {
+    const kanbanBoard = await ipc.kanbanGetBoard();
+    set({ kanbanBoard });
+  },
+
+  refreshGitBranches: async () => {
+    const gitBranches = await ipc.gitListBranches();
+    set({ gitBranches });
+  },
+
+  switchGitBranch: async (branchName: string) => {
+    const res = await ipc.gitSwitchBranch(branchName);
+    await Promise.all([
+      get().refreshGitBranches().catch(() => {}),
+      get().refreshFileTree().catch(() => {}),
+      get().refreshKanbanBoard().catch(() => {}),
+      get().refreshLoopRuns().catch(() => {}),
+      get().refreshLenses().catch(() => {}),
+    ]);
+    return res;
+  },
+
+  createGitBranch: async (branchName: string, fromRef?: string | null) => {
+    const res = await ipc.gitCreateBranch(branchName, fromRef);
+    await Promise.all([
+      get().refreshGitBranches().catch(() => {}),
+      get().refreshFileTree().catch(() => {}),
+      get().refreshKanbanBoard().catch(() => {}),
+      get().refreshLoopRuns().catch(() => {}),
+      get().refreshLenses().catch(() => {}),
+    ]);
+    return res;
   },
 
   setFocusedPanel: (panelId) => set({ focusedPanel: panelId }),
@@ -466,6 +597,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         open_tabs: [...state.openTabs],
         dirty_files: [...state.dirtyFiles],
         latest_loop: latestRun,
+        current_branch: state.gitBranches?.current_branch ?? null,
+        available_workflows: state.loopWorkflows.map((w) => w.name),
       },
       one_shot_attachments: attachmentsToSend,
     };
@@ -552,12 +685,88 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       return;
     }
 
+    const kanbanCmd = parseKanbanSlashCommand(trimmed);
+    if (kanbanCmd) {
+      const turnId = `kanban-turn-${Date.now()}`;
+      const toolId = `kanban-tool-${Date.now()}`;
+      const runningTool: PiToolCall = {
+        id: toolId,
+        name: 'create_kanban_card',
+        arguments_json: JSON.stringify(kanbanCmd, null, 2),
+        status: 'running',
+      };
+      set((s) => ({
+        chatMessages: [
+          ...s.chatMessages,
+          {
+            id: turnId,
+            role: 'assistant',
+            text: `Criando card no Kanban (${kanbanCmd.column_id})...`,
+            timestamp: new Date().toISOString(),
+            tool_calls: [runningTool],
+          },
+        ],
+      }));
+
+      try {
+        const card = await ipc.kanbanCreateCard({
+          title: kanbanCmd.title,
+          description: kanbanCmd.description,
+          column_id: kanbanCmd.column_id,
+          priority: 'medium',
+          labels: [],
+          linked_files: [],
+        });
+        await get().refreshKanbanBoard().catch(() => {});
+        get().requestOpenPanel('kanban', 'Kanban', {});
+        set((s) => ({
+          isSendingChat: false,
+          chatMessages: s.chatMessages.map((m) =>
+            m.id === turnId
+              ? {
+                  ...m,
+                  text: `Card \`${card.title}\` criado na coluna \`${card.column_id}\`.`,
+                  tool_calls: [
+                    {
+                      ...runningTool,
+                      status: 'completed',
+                      result_json: JSON.stringify(card, null, 2),
+                    },
+                  ],
+                }
+              : m
+          ),
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set((s) => ({
+          isSendingChat: false,
+          chatMessages: s.chatMessages.map((m) =>
+            m.id === turnId
+              ? {
+                  ...m,
+                  text: `Falha ao criar card no Kanban: ${msg}`,
+                  tool_calls: [
+                    {
+                      ...runningTool,
+                      status: 'error',
+                      result_json: msg,
+                    },
+                  ],
+                }
+              : m
+          ),
+        }));
+      }
+      return;
+    }
+
     const loopCmd = parseLoopSlashCommand(trimmed);
     if (loopCmd) {
       const turnId = `loop-turn-${Date.now()}`;
       const toolId = `loop-tool-${Date.now()}`;
       const dispatchArgs = {
-        workflow: 'fast-worker-reviewer',
+        workflow: loopCmd.workflow,
         title: loopCmd.title,
         spec_markdown: loopCmd.prompt,
         options: {
@@ -659,25 +868,130 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
     try {
       const ack = await ipc.piSendMessage(envelope);
+      const hubActions = parseHubActionBlocks(ack.reply_text || '');
+      const extraToolCalls: PiToolCall[] = [];
+      let createdAnyKanban = false;
+
+      for (const act of hubActions) {
+        const actionType = typeof act.action === 'string' ? act.action : '';
+        if (actionType === 'kanban_create_card' || actionType === 'kanban_create_cards') {
+          const rawCards =
+            actionType === 'kanban_create_cards' && Array.isArray(act.cards)
+              ? (act.cards as Array<Record<string, unknown>>)
+              : [
+                  (act.card && typeof act.card === 'object'
+                    ? act.card
+                    : act) as Record<string, unknown>,
+                ];
+          for (const rawCard of rawCards) {
+            const cardTitle = typeof rawCard.title === 'string' ? rawCard.title.trim() : '';
+            if (!cardTitle) continue;
+            const reqPayload = {
+              title: cardTitle,
+              description: typeof rawCard.description === 'string' ? rawCard.description : '',
+              column_id: typeof rawCard.column_id === 'string' ? rawCard.column_id : 'todo',
+              priority: typeof rawCard.priority === 'string' ? rawCard.priority : 'medium',
+              labels: Array.isArray(rawCard.labels)
+                ? rawCard.labels.filter((l): l is string => typeof l === 'string')
+                : [],
+              linked_files: Array.isArray(rawCard.linked_files)
+                ? rawCard.linked_files.filter((f): f is string => typeof f === 'string')
+                : [],
+            };
+            const callId = `hub-kanban-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const created = await ipc.kanbanCreateCard(reqPayload);
+              createdAnyKanban = true;
+              extraToolCalls.push({
+                id: callId,
+                name: 'create_kanban_card',
+                arguments_json: JSON.stringify(reqPayload, null, 2),
+                result_json: JSON.stringify(created, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'create_kanban_card',
+                arguments_json: JSON.stringify(reqPayload, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'dispatch_loop') {
+          const wf =
+            typeof act.workflow === 'string' && act.workflow.trim()
+              ? act.workflow.trim()
+              : 'fast-worker-reviewer';
+          const spec =
+            typeof act.spec_markdown === 'string' && act.spec_markdown.trim()
+              ? act.spec_markdown.trim()
+              : typeof act.prompt === 'string'
+                ? act.prompt.trim()
+                : '';
+          const loopTitle =
+            typeof act.title === 'string' && act.title.trim()
+              ? act.title.trim()
+              : spec.split('\n')[0]?.slice(0, 60) || wf;
+          const maxCycles = typeof act.max_cycles === 'number' ? act.max_cycles : 3;
+          const fromHead = typeof act.from_head === 'boolean' ? act.from_head : true;
+          const callId = `hub-loop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const argsPayload = { workflow: wf, title: loopTitle, spec_markdown: spec, max_cycles: maxCycles, from_head: fromHead };
+          if (spec) {
+            try {
+              const run = await ipc.dispatchLoop(wf, loopTitle, spec, {
+                max_cycles: maxCycles,
+                from_head: fromHead,
+              });
+              await get().refreshLoopRuns().catch(() => {});
+              get().requestOpenPanel('loops', 'Loops', { runId: run.run_id });
+              extraToolCalls.push({
+                id: callId,
+                name: 'dispatch_tchelvis_loop',
+                arguments_json: JSON.stringify(argsPayload, null, 2),
+                result_json: JSON.stringify(run, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'dispatch_tchelvis_loop',
+                arguments_json: JSON.stringify(argsPayload, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        }
+      }
+
+      if (createdAnyKanban) {
+        await get().refreshKanbanBoard().catch(() => {});
+        get().requestOpenPanel('kanban', 'Kanban', {});
+      }
+
+      const combinedToolCalls = [...(ack.tool_calls ?? []), ...extraToolCalls];
       const assistantMsg: ChatMessage = {
         id: ack.turn_id,
         role: 'assistant',
         text: ack.reply_text,
         timestamp: new Date().toISOString(),
         mode: ack.mode,
-        tool_calls: ack.tool_calls,
+        tool_calls: combinedToolCalls,
       };
       set((s) => {
         // Avoid duplicating if streaming already created this turn_id
         const existingIdx = s.chatMessages.findIndex((m) => m.id === ack.turn_id);
         if (existingIdx >= 0) {
           const updated = [...s.chatMessages];
+          const existingTools = updated[existingIdx].tool_calls ?? [];
           updated[existingIdx] = {
             ...updated[existingIdx],
             text: ack.reply_text || updated[existingIdx].text,
             mode: ack.mode,
             tool_calls:
-              ack.tool_calls.length > 0 ? ack.tool_calls : updated[existingIdx].tool_calls,
+              combinedToolCalls.length > 0 ? combinedToolCalls : existingTools,
           };
           return { chatMessages: updated, isSendingChat: false, activeTurnId: null };
         }

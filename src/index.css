@@ -2878,3 +2878,382 @@ button:disabled {
 }
 
 
+
+/* ============================================================================
+   Kanban Panel
+   ============================================================================ */
+
+.kanban-panel .kanban-search-input {
+  width: 180px;
+}
+
+.kanban-board {
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  align-items: stretch;
+}
+
+.kanban-column {
+  flex: 1 0 230px;
+  max-width: 320px;
+  display: flex;
+  flex-direction: column;
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  border-radius: 6px;
+  padding: 8px;
+  gap: 8px;
+  min-height: 0;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.kanban-column.drop-target {
+  border-color: var(--hub-accent);
+  background: var(--hub-surface-2);
+}
+
+.kanban-column-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px;
+}
+
+.kanban-column-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hub-text-bright);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.kanban-count-badge {
+  font-size: 11px;
+  color: var(--hub-muted);
+  background: var(--hub-surface-2);
+  border: 1px solid var(--hub-border);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.kanban-quick-add {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.kanban-quick-add .loop-input-sm {
+  flex: 1;
+  min-width: 0;
+}
+
+.kanban-cards-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kanban-card {
+  background: var(--hub-surface-2);
+  border: 1px solid var(--hub-border);
+  border-radius: 5px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color 0.12s ease;
+}
+
+.kanban-card:hover {
+  border-color: var(--hub-accent);
+}
+
+.kanban-card-editing {
+  cursor: default;
+  border-color: var(--hub-accent);
+}
+
+.kanban-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kanban-card-move {
+  display: flex;
+  gap: 2px;
+}
+
+.kanban-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hub-text-bright);
+  line-height: 1.3;
+}
+
+.kanban-card-desc {
+  font-size: 11.5px;
+  color: var(--hub-muted);
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.kanban-card-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.kanban-label-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--hub-surface-3);
+  color: var(--hub-text);
+  border: 1px solid var(--hub-border);
+}
+
+.kanban-priority-badge {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.kanban-priority-badge.priority-low {
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--hub-muted);
+}
+
+.kanban-priority-badge.priority-medium {
+  background: rgba(122, 162, 247, 0.16);
+  color: var(--hub-accent);
+}
+
+.kanban-priority-badge.priority-high {
+  background: rgba(224, 175, 104, 0.2);
+  color: var(--hub-warn);
+}
+
+.kanban-priority-badge.priority-urgent {
+  background: rgba(247, 118, 142, 0.2);
+  color: var(--hub-danger);
+}
+
+.kanban-edit-row {
+  display: flex;
+  gap: 6px;
+}
+
+.kanban-edit-row .loop-input-sm {
+  flex: 1;
+  min-width: 0;
+}
+
+.kanban-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.btn-danger-sm {
+  background: rgba(247, 118, 142, 0.16);
+  color: var(--hub-danger);
+  border: 1px solid rgba(247, 118, 142, 0.35);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+/* ============================================================================
+   Branch Selector (PresetsBar)
+   ============================================================================ */
+
+.branch-selector {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.branch-trigger-btn {
+  max-width: 210px;
+}
+
+.branch-trigger-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--hub-font-mono);
+  font-size: 11.5px;
+}
+
+.branch-dirty-badge {
+  background: rgba(224, 175, 104, 0.22);
+  color: var(--hub-warn);
+  border-radius: 999px;
+  font-size: 10px;
+  padding: 0 5px;
+  font-weight: 600;
+}
+
+.branch-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 270px;
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  border-radius: 6px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  gap: 6px;
+}
+
+.branch-popover-header .loop-input-sm {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.branch-popover-error {
+  font-size: 11px;
+  color: var(--hub-danger);
+  background: rgba(247, 118, 142, 0.12);
+  border: 1px solid rgba(247, 118, 142, 0.3);
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+.branch-list {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.branch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--hub-text);
+  padding: 5px 7px;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.branch-item:hover {
+  background: var(--hub-surface-2);
+}
+
+.branch-item.active {
+  background: var(--hub-surface-3);
+  border-color: var(--hub-accent);
+  color: var(--hub-text-bright);
+}
+
+.branch-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--hub-font-mono);
+}
+
+.branch-item-sha {
+  font-size: 10.5px;
+  color: var(--hub-muted);
+}
+
+.branch-empty {
+  font-size: 11.5px;
+  color: var(--hub-muted);
+  padding: 8px 4px;
+  text-align: center;
+}
+
+.branch-popover-footer {
+  border-top: 1px solid var(--hub-border);
+  padding-top: 6px;
+}
+
+.branch-create-form {
+  display: flex;
+  gap: 4px;
+}
+
+.branch-create-form .loop-input-sm {
+  flex: 1;
+  min-width: 0;
+}
+
+.branch-new-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+/* ============================================================================
+   Create Project-Local Loop Workflow Builder
+   ============================================================================ */
+
+.loop-local-badge {
+  font-size: 11px;
+  color: var(--hub-accent);
+  background: rgba(122, 162, 247, 0.14);
+  border: 1px solid rgba(122, 162, 247, 0.3);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-family: var(--hub-font-mono);
+}
+
+.field-error-text {
+  font-size: 11px;
+  color: var(--hub-danger);
+}
+
+.workflow-stages-builder {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.workflow-stage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--hub-surface-3);
+  border: 1px solid var(--hub-border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  color: var(--hub-text-bright);
+}
+
+.workflow-role-palette {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
