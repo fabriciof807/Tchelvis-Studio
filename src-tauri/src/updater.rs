@@ -890,11 +890,11 @@ fn apply_github_release_update(check: &UpdateCheckResult) -> Result<UpdateApplyR
         && tmp.path().join("SHA256SUMS.txt").exists()
     {
         let verify = Command::new("sha256sum")
-            .args(["-c", "SHA256SUMS.txt"])
+            .args(["-c", "--ignore-missing", "SHA256SUMS.txt"])
             .current_dir(tmp.path())
             .output();
         if let Ok(v) = verify {
-            log.push_str("\n$ sha256sum -c SHA256SUMS.txt\n");
+            log.push_str("\n$ sha256sum -c --ignore-missing SHA256SUMS.txt\n");
             log.push_str(&String::from_utf8_lossy(&v.stdout));
             log.push_str(&String::from_utf8_lossy(&v.stderr));
             if !v.status.success() {
