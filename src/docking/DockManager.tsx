@@ -79,7 +79,7 @@ const FileTreeItem: React.FC<{
   onOpenFile: (relPath: string, name: string) => void;
 }> = memo(({ node, depth, unsavedLabel, expandSignal, onOpenFile }) => {
   const [expanded, setExpanded] = useState(depth < 1);
-  const isDirty = useWorkspaceStore((s) => !node.is_dir && s.dirtyFiles.includes(node.rel_path));
+  const isDirty = useWorkspaceStore((s) => !node.is_dir && s.dirtyFilesSet.has(node.rel_path));
 
   useEffect(() => {
     if (expandSignal && expandSignal.version > 0) {
@@ -260,9 +260,22 @@ export const DockManager: React.FC = () => {
   );
 
   const openDefaultPanels = useCallback((api: DockviewApi) => {
-    const firstMd = fileTree
-      .flatMap((n) => (n.is_dir ? n.children ?? [] : [n]))
-      .find((n) => !n.is_dir && n.rel_path.endsWith('.md'));
+    let firstMd: FileTreeNode | undefined;
+    for (const n of fileTree) {
+      if (!n.is_dir && n.rel_path.endsWith('.md')) {
+        firstMd = n;
+        break;
+      }
+      if (n.is_dir && n.children) {
+        for (const c of n.children) {
+          if (!c.is_dir && c.rel_path.endsWith('.md')) {
+            firstMd = c;
+            break;
+          }
+        }
+        if (firstMd) break;
+      }
+    }
 
     if (firstMd) {
       api.addPanel({

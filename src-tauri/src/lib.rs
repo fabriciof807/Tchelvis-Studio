@@ -11,20 +11,24 @@ pub mod types;
 pub mod updater;
 pub mod workspace;
 
+use base64::Engine as _;
 use compositor::{CompositorAdapter, HyprlandCompositorAdapter};
 use fs_watcher::{
     list_loop_runs, read_loop_report, reconcile_offline_completed_runs, EchoSuppressionCache,
     LoopStateCache, WorkspaceWatcher,
 };
+use kanban::KanbanBoardCache;
 use preview::PreviewManager;
 use pty::PtyManager;
 use sidecar::{
     create_pi_adapter, list_lenses, publish_lens, read_lens_html, ControlSocket,
     DefaultTchelvisAdapter, PiSidecarAdapter, TchelvisAdapter,
 };
+use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
@@ -36,8 +40,97 @@ use types::{
     WorkspaceInfo, WriteMarkdownResult,
 };
 
-/// Shared microkernel state used by both headless tests and Tauri desktop IPC.
-pub struct AppState {
+const MAX_BINARY_ASSET_CACHE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+const MAX_BINARY_ASSET_ENTRY_BYTES: usize = 3 * 1024 * 1024; // 3 MiB
+const MAX_BINARY_READ_BYTES: u64 = 50 * 1024 * 1024; // 50 MiB
+
+#[derive(Debug, Clone)]
+struct BinaryAssetEntry {
+    modified: Option<SystemTime>,
+    len: u64,
+    base64: String,
+    last_used: u64,
+}
+
+/// Bounded LRU cache (max 8 MiB total, 3 MiB per entry) for base64-encoded binary workspace assets.
+#[derive(Debug, Default)]
+pub struct BinaryAssetCache {
+    entries: HashMap<(PathBuf, String), BinaryAssetEntry>,
+    total_bytes: usize,
+    access_seq: u64,
+}
+
+impl BinaryAssetCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn get(
+        &mut self,
+        root: &Path,
+        rel_path: &str,
+        modified: Option<SystemTime>,
+        len: u64,
+    ) -> Option<String> {
+        modified?;
+        let key = (root.to_path_buf(), rel_path.to_string());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.modified == modified && entry.len == len {
+                self.access_seq += 1;
+                entry.last_used = self.access_seq;
+                return Some(entry.base64.clone());
+            }
+        }
+        None
+    }
+
+    pub fn insert(
+        &mut self,
+        root: PathBuf,
+        rel_path: String,
+        modified: Option<SystemTime>,
+        len: u64,
+        base64: String,
+    ) {
+        let entry_bytes = base64.len();
+        if entry_bytes > MAX_BINARY_ASSET_ENTRY_BYTES {
+            return;
+        }
+        let key = (root, rel_path);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.base64.len());
+        }
+        while self.total_bytes + entry_bytes > MAX_BINARY_ASSET_CACHE_BYTES {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.base64.len());
+            }
+        }
+        self.access_seq += 1;
+        self.total_bytes += entry_bytes;
+        self.entries.insert(
+            key,
+            BinaryAssetEntry {
+                modified,
+                len,
+                base64,
+                last_used: self.access_seq,
+            },
+        );
+    }
+}
+
+/// Inner shared state so `desktop_ipc` can clone `Arc<AppStateInner>` into `spawn_blocking`
+/// without triggering `Drop for AppState` when blocking tasks complete.
+pub struct AppStateInner {
     pub workspace_root: Mutex<Option<PathBuf>>,
     pub project_config: Mutex<Option<ProjectConfig>>,
     pub global_config: Mutex<GlobalConfig>,
@@ -52,6 +145,21 @@ pub struct AppState {
     pub control_socket: Mutex<Option<ControlSocket>>,
     pub flow_bridge: Arc<flow_bridge::FlowBridgeManager>,
     pub browser_panel: Arc<browser_panel::BrowserPanelManager>,
+    pub binary_asset_cache: Mutex<BinaryAssetCache>,
+    pub kanban_cache: Mutex<KanbanBoardCache>,
+}
+
+/// Shared microkernel state used by both headless tests and Tauri desktop IPC.
+pub struct AppState {
+    inner: Arc<AppStateInner>,
+}
+
+impl Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl AppState {
@@ -67,23 +175,29 @@ impl AppState {
         let browser_panel = Arc::new(browser_panel::BrowserPanelManager::new());
 
         Self {
-            workspace_root: Mutex::new(None),
-            project_config: Mutex::new(None),
-            global_config: Mutex::new(global_config),
-            echo_cache,
-            loop_state_cache: Mutex::new(LoopStateCache::default()),
-            pty_manager: PtyManager::new(),
-            pi_adapter: Arc::new(Mutex::new(pi_adapter)),
-            tchelvis,
-            preview_manager: Arc::new(Mutex::new(PreviewManager::new())),
-            compositor,
-            watcher: Mutex::new(None),
-            control_socket: Mutex::new(control_socket),
-            flow_bridge,
-            browser_panel,
+            inner: Arc::new(AppStateInner {
+                workspace_root: Mutex::new(None),
+                project_config: Mutex::new(None),
+                global_config: Mutex::new(global_config),
+                echo_cache,
+                loop_state_cache: Mutex::new(LoopStateCache::default()),
+                pty_manager: PtyManager::new(),
+                pi_adapter: Arc::new(Mutex::new(pi_adapter)),
+                tchelvis,
+                preview_manager: Arc::new(Mutex::new(PreviewManager::new())),
+                compositor,
+                watcher: Mutex::new(None),
+                control_socket: Mutex::new(control_socket),
+                flow_bridge,
+                browser_panel,
+                binary_asset_cache: Mutex::new(BinaryAssetCache::default()),
+                kanban_cache: Mutex::new(KanbanBoardCache::default()),
+            }),
         }
     }
+}
 
+impl AppStateInner {
     pub fn active_root(&self) -> Result<PathBuf, String> {
         self.workspace_root
             .lock()
@@ -126,7 +240,7 @@ impl Drop for AppState {
     }
 }
 
-pub fn cmd_open_workspace(state: &AppState, path: String) -> Result<WorkspaceInfo, String> {
+pub fn cmd_open_workspace(state: &AppStateInner, path: String) -> Result<WorkspaceInfo, String> {
     let target = PathBuf::from(&path);
     if !target.is_dir() {
         return Err(format!("workspace path is not a directory: {path}"));
@@ -144,6 +258,12 @@ pub fn cmd_open_workspace(state: &AppState, path: String) -> Result<WorkspaceInf
     }
     if let Ok(mut w) = state.watcher.lock() {
         *w = None;
+    }
+    if let Ok(mut cache) = state.binary_asset_cache.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = state.kanban_cache.lock() {
+        cache.clear();
     }
     if let Ok(prev) = state.workspace_root.lock() {
         if let Some(prev_root) = prev.as_ref() {
@@ -205,26 +325,46 @@ pub fn cmd_list_recent_workspaces() -> Result<Vec<RecentWorkspace>, String> {
     workspace::list_recent_workspaces_in(&cfg_dir)
 }
 
-pub fn cmd_get_workspace_tree(state: &AppState) -> Result<Vec<FileTreeNode>, String> {
+pub fn cmd_get_workspace_tree(state: &AppStateInner) -> Result<Vec<FileTreeNode>, String> {
     let root = state.active_root()?;
     workspace::build_workspace_tree(&root)
 }
 
 pub fn cmd_read_markdown_file(
-    state: &AppState,
+    state: &AppStateInner,
     rel_path: String,
 ) -> Result<MarkdownFilePayload, String> {
     let root = state.active_root()?;
     workspace::read_markdown_file(&root, &rel_path)
 }
 
-pub fn cmd_read_binary_file(state: &AppState, rel_path: String) -> Result<String, String> {
+pub fn cmd_read_binary_file(state: &AppStateInner, rel_path: String) -> Result<String, String> {
     let root = state.active_root()?;
-    workspace::read_binary_file_base64(&root, &rel_path)
+    let abs = workspace::canonicalize_in_workspace(&root, &rel_path)?;
+    let meta = std::fs::metadata(&abs).map_err(|e| format!("failed to stat {rel_path}: {e}"))?;
+    if meta.len() > MAX_BINARY_READ_BYTES {
+        return Err(format!(
+            "file {rel_path} exceeds maximum preview size ({} > {MAX_BINARY_READ_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let modified = meta.modified().ok();
+    let len = meta.len();
+    if let Ok(mut cache) = state.binary_asset_cache.lock() {
+        if let Some(cached) = cache.get(&root, &rel_path, modified, len) {
+            return Ok(cached);
+        }
+    }
+    let bytes = std::fs::read(&abs).map_err(|e| format!("failed to read {rel_path}: {e}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if let Ok(mut cache) = state.binary_asset_cache.lock() {
+        cache.insert(root, rel_path, modified, len, encoded.clone());
+    }
+    Ok(encoded)
 }
 
 pub fn cmd_write_markdown_file(
-    state: &AppState,
+    state: &AppStateInner,
     rel_path: String,
     content: String,
 ) -> Result<WriteMarkdownResult, String> {
@@ -236,28 +376,28 @@ pub fn cmd_write_markdown_file(
     Ok(res)
 }
 
-pub fn cmd_save_layout(state: &AppState, layout_json: String) -> Result<(), String> {
+pub fn cmd_save_layout(state: &AppStateInner, layout_json: String) -> Result<(), String> {
     let root = state.active_root()?;
     workspace::save_layout(&root, &layout_json)
 }
 
-pub fn cmd_load_layout(state: &AppState) -> Result<Option<String>, String> {
+pub fn cmd_load_layout(state: &AppStateInner) -> Result<Option<String>, String> {
     let root = state.active_root()?;
     workspace::load_layout(&root)
 }
 
-pub fn cmd_list_presets(state: &AppState) -> Result<Vec<String>, String> {
+pub fn cmd_list_presets(state: &AppStateInner) -> Result<Vec<String>, String> {
     let root = state.active_root()?;
     workspace::list_presets(&root)
 }
 
-pub fn cmd_load_preset(state: &AppState, name: String) -> Result<String, String> {
+pub fn cmd_load_preset(state: &AppStateInner, name: String) -> Result<String, String> {
     let root = state.active_root()?;
     workspace::load_preset(&root, &name)
 }
 
 pub fn cmd_pty_spawn_with_cb<F>(
-    state: &AppState,
+    state: &AppStateInner,
     cols: u16,
     rows: u16,
     on_output: F,
@@ -269,12 +409,12 @@ where
     state.pty_manager.spawn(&root, cols, rows, on_output)
 }
 
-pub fn cmd_pty_write(state: &AppState, session_id: String, data: String) -> Result<(), String> {
+pub fn cmd_pty_write(state: &AppStateInner, session_id: String, data: String) -> Result<(), String> {
     state.pty_manager.write(&session_id, &data)
 }
 
 pub fn cmd_pty_resize(
-    state: &AppState,
+    state: &AppStateInner,
     session_id: String,
     cols: u16,
     rows: u16,
@@ -282,12 +422,12 @@ pub fn cmd_pty_resize(
     state.pty_manager.resize(&session_id, cols, rows)
 }
 
-pub fn cmd_pty_kill(state: &AppState, session_id: String) -> Result<(), String> {
+pub fn cmd_pty_kill(state: &AppStateInner, session_id: String) -> Result<(), String> {
     state.pty_manager.kill(&session_id)
 }
 
 pub fn cmd_pi_send_message(
-    state: &AppState,
+    state: &AppStateInner,
     envelope: AmbientEnvelope,
 ) -> Result<PiTurnAck, String> {
     let root = state.active_root()?;
@@ -298,7 +438,7 @@ pub fn cmd_pi_send_message(
     pi.send_message(&root, &envelope)
 }
 
-fn configured_pi_bin_name(state: &AppState) -> String {
+fn configured_pi_bin_name(state: &AppStateInner) -> String {
     state
         .global_config
         .lock()
@@ -306,18 +446,18 @@ fn configured_pi_bin_name(state: &AppState) -> String {
         .unwrap_or_else(|_| "pi".to_string())
 }
 
-pub fn cmd_pi_get_setup_status(state: &AppState) -> Result<PiSetupStatus, String> {
+pub fn cmd_pi_get_setup_status(state: &AppStateInner) -> Result<PiSetupStatus, String> {
     let bin_name = configured_pi_bin_name(state);
     sidecar::get_pi_setup_status(&bin_name)
 }
 
-pub fn cmd_pi_check_provider(state: &AppState, provider: String) -> Result<PiAuthCheckResult, String> {
+pub fn cmd_pi_check_provider(state: &AppStateInner, provider: String) -> Result<PiAuthCheckResult, String> {
     let bin_name = configured_pi_bin_name(state);
     sidecar::check_pi_provider(&bin_name, &provider)
 }
 
 pub fn cmd_pi_configure_provider(
-    state: &AppState,
+    state: &AppStateInner,
     req: PiConfigureProviderRequest,
 ) -> Result<PiSetupStatus, String> {
     let bin_name = configured_pi_bin_name(state);
@@ -332,13 +472,13 @@ pub fn cmd_pi_configure_provider(
     Ok(status)
 }
 
-pub fn cmd_pi_logout_provider(state: &AppState, provider: String) -> Result<PiSetupStatus, String> {
+pub fn cmd_pi_logout_provider(state: &AppStateInner, provider: String) -> Result<PiSetupStatus, String> {
     let bin_name = configured_pi_bin_name(state);
     sidecar::logout_pi_provider(&bin_name, &provider)
 }
 
 pub fn cmd_save_capture(
-    state: &AppState,
+    state: &AppStateInner,
     filename: String,
     bytes_base64: String,
 ) -> Result<CaptureSaved, String> {
@@ -351,18 +491,18 @@ pub fn cmd_save_capture(
     workspace::save_capture(&root, &filename, &bytes_base64, quota)
 }
 
-pub fn cmd_list_lenses(state: &AppState) -> Result<Vec<LensInfo>, String> {
+pub fn cmd_list_lenses(state: &AppStateInner) -> Result<Vec<LensInfo>, String> {
     let root = state.active_root()?;
     list_lenses(&root)
 }
 
-pub fn cmd_read_lens_html(state: &AppState, lens_id: String) -> Result<String, String> {
+pub fn cmd_read_lens_html(state: &AppStateInner, lens_id: String) -> Result<String, String> {
     let root = state.active_root()?;
     read_lens_html(&root, &lens_id)
 }
 
 pub fn cmd_publish_lens(
-    state: &AppState,
+    state: &AppStateInner,
     lens_id: String,
     title: String,
     html_content: String,
@@ -371,13 +511,13 @@ pub fn cmd_publish_lens(
     publish_lens(&root, &lens_id, &title, &html_content)
 }
 
-pub fn cmd_list_loop_workflows(state: &AppState) -> Result<Vec<LoopWorkflowInfo>, String> {
+pub fn cmd_list_loop_workflows(state: &AppStateInner) -> Result<Vec<LoopWorkflowInfo>, String> {
     let root = state.active_root()?;
     state.tchelvis.list_workflows(&root)
 }
 
 pub fn cmd_create_loop_workflow(
-    state: &AppState,
+    state: &AppStateInner,
     name: String,
     stages: Vec<String>,
     description: Option<String>,
@@ -388,47 +528,54 @@ pub fn cmd_create_loop_workflow(
         .create_workflow(&root, &name, &stages, description.as_deref())
 }
 
-pub fn cmd_kanban_get_board(state: &AppState) -> Result<KanbanBoard, String> {
+pub fn cmd_kanban_get_board(state: &AppStateInner) -> Result<KanbanBoard, String> {
     let root = state.active_root()?;
-    kanban::load_kanban_board(&root)
+    kanban::load_kanban_board_cached(&root, &state.kanban_cache)
 }
 
 pub fn cmd_kanban_create_card(
-    state: &AppState,
+    state: &AppStateInner,
     req: CreateKanbanCardRequest,
 ) -> Result<KanbanCard, String> {
     let root = state.active_root()?;
-    kanban::create_kanban_card(&root, req, &state.echo_cache)
+    kanban::create_kanban_card_cached(&root, req, &state.echo_cache, &state.kanban_cache)
 }
 
 pub fn cmd_kanban_update_card(
-    state: &AppState,
+    state: &AppStateInner,
     req: UpdateKanbanCardRequest,
 ) -> Result<KanbanCard, String> {
     let root = state.active_root()?;
-    kanban::update_kanban_card(&root, req, &state.echo_cache)
+    kanban::update_kanban_card_cached(&root, req, &state.echo_cache, &state.kanban_cache)
 }
 
 pub fn cmd_kanban_move_card(
-    state: &AppState,
+    state: &AppStateInner,
     card_id: String,
     target_column_id: String,
     target_index: Option<usize>,
 ) -> Result<KanbanBoard, String> {
     let root = state.active_root()?;
-    kanban::move_kanban_card(&root, &card_id, &target_column_id, target_index, &state.echo_cache)
+    kanban::move_kanban_card_cached(
+        &root,
+        &card_id,
+        &target_column_id,
+        target_index,
+        &state.echo_cache,
+        &state.kanban_cache,
+    )
 }
 
 pub fn cmd_kanban_delete_card(
-    state: &AppState,
+    state: &AppStateInner,
     card_id: String,
 ) -> Result<KanbanBoard, String> {
     let root = state.active_root()?;
-    kanban::delete_kanban_card(&root, &card_id, &state.echo_cache)
+    kanban::delete_kanban_card_cached(&root, &card_id, &state.echo_cache, &state.kanban_cache)
 }
 
 pub fn cmd_check_loop(
-    state: &AppState,
+    state: &AppStateInner,
     workflow: String,
     use_overrides: Option<Vec<String>>,
 ) -> Result<LoopCheckResult, String> {
@@ -438,7 +585,7 @@ pub fn cmd_check_loop(
         .check_loop(&root, &workflow, &use_overrides.unwrap_or_default())
 }
 
-pub fn cmd_list_loop_runs(state: &AppState) -> Result<Vec<LoopRunState>, String> {
+pub fn cmd_list_loop_runs(state: &AppStateInner) -> Result<Vec<LoopRunState>, String> {
     let root = state.active_root()?;
     let mut cache = state
         .loop_state_cache
@@ -447,13 +594,13 @@ pub fn cmd_list_loop_runs(state: &AppState) -> Result<Vec<LoopRunState>, String>
     list_loop_runs(&root, &mut cache)
 }
 
-pub fn cmd_read_loop_report(state: &AppState, run_id: String) -> Result<String, String> {
+pub fn cmd_read_loop_report(state: &AppStateInner, run_id: String) -> Result<String, String> {
     let root = state.active_root()?;
     read_loop_report(&root, &run_id)
 }
 
 pub fn cmd_dispatch_loop(
-    state: &AppState,
+    state: &AppStateInner,
     workflow: String,
     title: String,
     spec_markdown: String,
@@ -469,7 +616,7 @@ pub fn cmd_dispatch_loop(
     )
 }
 
-pub fn cmd_stop_loop(state: &AppState, run_id: String) -> Result<(), String> {
+pub fn cmd_stop_loop(state: &AppStateInner, run_id: String) -> Result<(), String> {
     let root = state.active_root()?;
     state.tchelvis.stop_loop(&root, &run_id)
 }
@@ -485,7 +632,7 @@ struct PreviewStartParams {
     compositor: Arc<dyn CompositorAdapter>,
 }
 
-fn collect_preview_start_params(state: &AppState) -> Result<PreviewStartParams, String> {
+fn collect_preview_start_params(state: &AppStateInner) -> Result<PreviewStartParams, String> {
     let root = state.active_root()?;
     let game_dir = state.game_dir();
     let preferred_engine = state
@@ -536,8 +683,6 @@ fn run_preview_start(
             let pref = params.preferred_engine.as_deref();
             let engine = if matches!(pref, Some("web" | "vite")) && has_web {
                 "web"
-            } else if matches!(pref, Some("godot")) && has_godot {
-                "godot"
             } else if has_godot {
                 "godot"
             } else if has_web {
@@ -597,7 +742,7 @@ fn run_preview_start(
 }
 
 pub fn cmd_preview_start(
-    state: &AppState,
+    state: &AppStateInner,
     mode: String,
     worktree_path: Option<String>,
 ) -> Result<PreviewStatus, String> {
@@ -605,7 +750,7 @@ pub fn cmd_preview_start(
     run_preview_start(params, mode, worktree_path)
 }
 
-pub fn cmd_preview_stop(state: &AppState) -> Result<(), String> {
+pub fn cmd_preview_stop(state: &AppStateInner) -> Result<(), String> {
     let mut pm = state
         .preview_manager
         .lock()
@@ -614,7 +759,7 @@ pub fn cmd_preview_stop(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn cmd_preview_capture(state: &AppState) -> Result<CaptureResult, String> {
+pub fn cmd_preview_capture(state: &AppStateInner) -> Result<CaptureResult, String> {
     let root = state.active_root()?;
     let pm = state
         .preview_manager
@@ -624,7 +769,7 @@ pub fn cmd_preview_capture(state: &AppState) -> Result<CaptureResult, String> {
 }
 
 pub fn cmd_git_check_worktree_merge(
-    state: &AppState,
+    state: &AppStateInner,
     run_id: String,
 ) -> Result<MergeCheckResult, String> {
     let root = state.active_root()?;
@@ -636,7 +781,7 @@ pub fn cmd_git_check_worktree_merge(
 }
 
 pub fn cmd_git_merge_worktree(
-    state: &AppState,
+    state: &AppStateInner,
     run_id: String,
     stash_dirty: bool,
 ) -> Result<MergeResult, String> {
@@ -651,13 +796,13 @@ pub fn cmd_git_merge_worktree(
     git_ops::merge_worktree(&root, &run_id, &target_branch, stash_dirty)
 }
 
-pub fn cmd_git_list_branches(state: &AppState) -> Result<GitBranchListResult, String> {
+pub fn cmd_git_list_branches(state: &AppStateInner) -> Result<GitBranchListResult, String> {
     let root = state.active_root()?;
     git_ops::list_branches(&root)
 }
 
 pub fn cmd_git_switch_branch(
-    state: &AppState,
+    state: &AppStateInner,
     branch_name: String,
 ) -> Result<GitSwitchBranchResult, String> {
     let root = state.active_root()?;
@@ -668,7 +813,7 @@ pub fn cmd_git_switch_branch(
 }
 
 pub fn cmd_git_create_branch(
-    state: &AppState,
+    state: &AppStateInner,
     branch_name: String,
     from_ref: Option<String>,
 ) -> Result<GitSwitchBranchResult, String> {
@@ -679,12 +824,12 @@ pub fn cmd_git_create_branch(
     git_ops::create_branch(&root, &branch_name, from_ref.as_deref())
 }
 
-pub fn cmd_git_list_orphan_worktrees(state: &AppState) -> Result<Vec<String>, String> {
+pub fn cmd_git_list_orphan_worktrees(state: &AppStateInner) -> Result<Vec<String>, String> {
     let root = state.active_root()?;
     git_ops::list_orphan_worktrees(&root)
 }
 
-pub fn cmd_git_cleanup_worktree(state: &AppState, run_id: String) -> Result<(), String> {
+pub fn cmd_git_cleanup_worktree(state: &AppStateInner, run_id: String) -> Result<(), String> {
     let root = state.active_root()?;
     git_ops::cleanup_worktree(&root, &run_id)
 }
@@ -702,7 +847,7 @@ pub fn cmd_apply_update(channel: Option<String>) -> Result<UpdateApplyResult, St
 }
 
 pub fn cmd_flow_bridge_result(
-    state: &AppState,
+    state: &AppStateInner,
     job_id: String,
     status: String,
     image_bytes: Option<Vec<u8>>,
@@ -725,7 +870,7 @@ pub fn cmd_flow_bridge_result(
 }
 
 pub async fn cmd_dispatch_flow_generation<D: flow_bridge::FlowBrowserDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
     prompt: String,
     save_path: String,
@@ -752,7 +897,7 @@ pub async fn cmd_dispatch_flow_generation<D: flow_bridge::FlowBrowserDriver>(
 }
 
 pub fn cmd_browser_navigate<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
     url: String,
     bounds: Option<BrowserBounds>,
@@ -761,7 +906,7 @@ pub fn cmd_browser_navigate<D: browser_panel::BrowserChildDriver>(
 }
 
 pub fn cmd_browser_sync_bounds<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
     bounds: BrowserBounds,
 ) -> Result<BrowserPanelState, String> {
@@ -769,7 +914,7 @@ pub fn cmd_browser_sync_bounds<D: browser_panel::BrowserChildDriver>(
 }
 
 pub fn cmd_browser_set_visible<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
     visible: bool,
 ) -> Result<BrowserPanelState, String> {
@@ -777,39 +922,39 @@ pub fn cmd_browser_set_visible<D: browser_panel::BrowserChildDriver>(
 }
 
 pub fn cmd_browser_go_back<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
 ) -> Result<BrowserPanelState, String> {
     state.browser_panel.go_back(driver)
 }
 
 pub fn cmd_browser_go_forward<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
 ) -> Result<BrowserPanelState, String> {
     state.browser_panel.go_forward(driver)
 }
 
 pub fn cmd_browser_reload<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
 ) -> Result<BrowserPanelState, String> {
     state.browser_panel.reload(driver)
 }
 
 pub fn cmd_browser_close<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
 ) -> Result<BrowserPanelState, String> {
     state.browser_panel.close(driver)
 }
 
-pub fn cmd_browser_get_state(state: &AppState) -> Result<BrowserPanelState, String> {
+pub fn cmd_browser_get_state(state: &AppStateInner) -> Result<BrowserPanelState, String> {
     state.browser_panel.get_state()
 }
 
 pub fn cmd_browser_capture_snapshot<D: browser_panel::BrowserChildDriver>(
-    state: &AppState,
+    state: &AppStateInner,
     driver: &D,
     bounds: Option<BrowserBounds>,
 ) -> Result<BrowserSnapshotResult, String> {
@@ -823,52 +968,72 @@ mod desktop_ipc {
     use tauri_plugin_dialog::DialogExt;
     use tauri_plugin_fs::FsExt;
 
+    async fn run_blocking<F, T>(state: &State<'_, AppState>, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&AppStateInner) -> Result<T, String> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = Arc::clone(&state.inner);
+        tokio::task::spawn_blocking(move || f(&inner))
+            .await
+            .map_err(|e| format!("blocking task failed: {e}"))?
+    }
+
     #[tauri::command]
-    pub fn open_workspace(
+    pub async fn open_workspace(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         path: String,
     ) -> Result<WorkspaceInfo, String> {
-        let info = cmd_open_workspace(&state, path)?;
+        let info = run_blocking(&state, move |s| cmd_open_workspace(s, path)).await?;
         let root = PathBuf::from(&info.root_path);
         let _ = app.fs_scope().allow_directory(&root, true);
         let _ = app.asset_protocol_scope().allow_directory(&root, true);
 
         let root_for_emit = root.clone();
         let app_handle = app.clone();
-        let watcher = WorkspaceWatcher::start(root, Arc::clone(&state.echo_cache), move |paths| {
-            let mut loops_updated = false;
-            let mut kanban_updated = false;
-            for rel_path in paths {
-                if rel_path.starts_with(".loops/") {
-                    loops_updated = true;
-                }
-                if rel_path == ".hub/kanban.json" {
-                    kanban_updated = true;
-                }
-                let kind = if root_for_emit.join(&rel_path).exists() {
-                    "modify"
-                } else {
-                    "remove"
-                };
-                let _ = app_handle.emit(
-                    "fs://changed",
-                    serde_json::json!({
-                        "rel_path": rel_path,
-                        "kind": kind,
-                    }),
-                );
+        run_blocking(&state, move |s| {
+            let watcher =
+                WorkspaceWatcher::start(root, Arc::clone(&s.echo_cache), move |paths| {
+                    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+                    let mut loops_updated = false;
+                    let mut kanban_updated = false;
+                    for rel_path in paths {
+                        if !seen.insert(rel_path.clone()) {
+                            continue;
+                        }
+                        if rel_path.starts_with(".loops/") {
+                            loops_updated = true;
+                        }
+                        if rel_path == ".hub/kanban.json" {
+                            kanban_updated = true;
+                        }
+                        let kind = if root_for_emit.join(&rel_path).exists() {
+                            "modify"
+                        } else {
+                            "remove"
+                        };
+                        let _ = app_handle.emit(
+                            "fs://changed",
+                            serde_json::json!({
+                                "rel_path": rel_path,
+                                "kind": kind,
+                            }),
+                        );
+                    }
+                    if loops_updated {
+                        let _ = app_handle.emit("loops://updated", ());
+                    }
+                    if kanban_updated {
+                        let _ = app_handle.emit("kanban://updated", ());
+                    }
+                })?;
+            if let Ok(mut w) = s.watcher.lock() {
+                *w = Some(watcher);
             }
-            if loops_updated {
-                let _ = app_handle.emit("loops://updated", ());
-            }
-            if kanban_updated {
-                let _ = app_handle.emit("kanban://updated", ());
-            }
-        })?;
-        if let Ok(mut w) = state.watcher.lock() {
-            *w = Some(watcher);
-        }
+            Ok(())
+        })
+        .await?;
         Ok(info)
     }
 
@@ -878,33 +1043,33 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
-    pub fn get_workspace_tree(state: State<'_, AppState>) -> Result<Vec<FileTreeNode>, String> {
-        cmd_get_workspace_tree(&state)
+    pub async fn get_workspace_tree(state: State<'_, AppState>) -> Result<Vec<FileTreeNode>, String> {
+        run_blocking(&state, cmd_get_workspace_tree).await
     }
 
     #[tauri::command]
-    pub fn read_markdown_file(
+    pub async fn read_markdown_file(
         state: State<'_, AppState>,
         rel_path: String,
     ) -> Result<MarkdownFilePayload, String> {
-        cmd_read_markdown_file(&state, rel_path)
+        run_blocking(&state, move |s| cmd_read_markdown_file(s, rel_path)).await
     }
 
     #[tauri::command]
-    pub fn read_binary_file(
+    pub async fn read_binary_file(
         state: State<'_, AppState>,
         rel_path: String,
     ) -> Result<String, String> {
-        cmd_read_binary_file(&state, rel_path)
+        run_blocking(&state, move |s| cmd_read_binary_file(s, rel_path)).await
     }
 
     #[tauri::command]
-    pub fn write_markdown_file(
+    pub async fn write_markdown_file(
         state: State<'_, AppState>,
         rel_path: String,
         content: String,
     ) -> Result<WriteMarkdownResult, String> {
-        cmd_write_markdown_file(&state, rel_path, content)
+        run_blocking(&state, move |s| cmd_write_markdown_file(s, rel_path, content)).await
     }
 
     #[tauri::command]
@@ -1019,60 +1184,68 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
-    pub fn save_capture(
+    pub async fn save_capture(
         state: State<'_, AppState>,
         filename: String,
         bytes_base64: String,
     ) -> Result<CaptureSaved, String> {
-        cmd_save_capture(&state, filename, bytes_base64)
+        run_blocking(&state, move |s| cmd_save_capture(s, filename, bytes_base64)).await
     }
 
     #[tauri::command]
-    pub fn list_lenses(state: State<'_, AppState>) -> Result<Vec<LensInfo>, String> {
-        cmd_list_lenses(&state)
+    pub async fn list_lenses(state: State<'_, AppState>) -> Result<Vec<LensInfo>, String> {
+        run_blocking(&state, cmd_list_lenses).await
     }
 
     #[tauri::command]
-    pub fn read_lens_html(state: State<'_, AppState>, lens_id: String) -> Result<String, String> {
-        cmd_read_lens_html(&state, lens_id)
+    pub async fn read_lens_html(
+        state: State<'_, AppState>,
+        lens_id: String,
+    ) -> Result<String, String> {
+        run_blocking(&state, move |s| cmd_read_lens_html(s, lens_id)).await
     }
 
     #[tauri::command]
-    pub fn publish_lens(
+    pub async fn publish_lens(
         state: State<'_, AppState>,
         lens_id: String,
         title: String,
         html_content: String,
     ) -> Result<LensInfo, String> {
-        cmd_publish_lens(&state, lens_id, title, html_content)
+        run_blocking(&state, move |s| cmd_publish_lens(s, lens_id, title, html_content)).await
     }
 
     #[tauri::command]
-    pub fn list_loop_workflows(state: State<'_, AppState>) -> Result<Vec<LoopWorkflowInfo>, String> {
-        cmd_list_loop_workflows(&state)
+    pub async fn list_loop_workflows(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<LoopWorkflowInfo>, String> {
+        run_blocking(&state, cmd_list_loop_workflows).await
     }
 
     #[tauri::command]
-    pub fn check_loop(
+    pub async fn check_loop(
         state: State<'_, AppState>,
         workflow: String,
         use_overrides: Option<Vec<String>>,
     ) -> Result<LoopCheckResult, String> {
-        cmd_check_loop(&state, workflow, use_overrides)
+        run_blocking(&state, move |s| cmd_check_loop(s, workflow, use_overrides)).await
     }
 
     #[tauri::command]
-    pub fn list_loop_runs(state: State<'_, AppState>) -> Result<Vec<LoopRunState>, String> {
-        cmd_list_loop_runs(&state)
+    pub async fn list_loop_runs(state: State<'_, AppState>) -> Result<Vec<LoopRunState>, String> {
+        run_blocking(&state, cmd_list_loop_runs).await
     }
 
     #[tauri::command]
-    pub fn read_loop_report(state: State<'_, AppState>, run_id: String) -> Result<String, String> {
-        cmd_read_loop_report(&state, run_id)
+    pub async fn read_loop_report(
+        state: State<'_, AppState>,
+        run_id: String,
+    ) -> Result<String, String> {
+        run_blocking(&state, move |s| cmd_read_loop_report(s, run_id)).await
     }
 
     #[tauri::command]
-    pub fn dispatch_loop(
+    pub async fn dispatch_loop(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         workflow: String,
@@ -1080,18 +1253,21 @@ mod desktop_ipc {
         spec_markdown: String,
         options: Option<DispatchLoopOptions>,
     ) -> Result<LoopRunState, String> {
-        let res = cmd_dispatch_loop(&state, workflow, title, spec_markdown, options)?;
+        let res = run_blocking(&state, move |s| {
+            cmd_dispatch_loop(s, workflow, title, spec_markdown, options)
+        })
+        .await?;
         let _ = app.emit("loops://updated", ());
         Ok(res)
     }
 
     #[tauri::command]
-    pub fn stop_loop(
+    pub async fn stop_loop(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         run_id: String,
     ) -> Result<(), String> {
-        cmd_stop_loop(&state, run_id)?;
+        run_blocking(&state, move |s| cmd_stop_loop(s, run_id)).await?;
         let _ = app.emit("loops://updated", ());
         Ok(())
     }
@@ -1128,30 +1304,35 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
-    pub fn git_check_worktree_merge(
+    pub async fn git_check_worktree_merge(
         state: State<'_, AppState>,
         run_id: String,
     ) -> Result<MergeCheckResult, String> {
-        cmd_git_check_worktree_merge(&state, run_id)
+        run_blocking(&state, move |s| cmd_git_check_worktree_merge(s, run_id)).await
     }
 
     #[tauri::command]
-    pub fn git_merge_worktree(
+    pub async fn git_merge_worktree(
         state: State<'_, AppState>,
         run_id: String,
         stash_dirty: bool,
     ) -> Result<MergeResult, String> {
-        cmd_git_merge_worktree(&state, run_id, stash_dirty)
+        run_blocking(&state, move |s| cmd_git_merge_worktree(s, run_id, stash_dirty)).await
     }
 
     #[tauri::command]
-    pub fn git_list_orphan_worktrees(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-        cmd_git_list_orphan_worktrees(&state)
+    pub async fn git_list_orphan_worktrees(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<String>, String> {
+        run_blocking(&state, cmd_git_list_orphan_worktrees).await
     }
 
     #[tauri::command]
-    pub fn git_cleanup_worktree(state: State<'_, AppState>, run_id: String) -> Result<(), String> {
-        cmd_git_cleanup_worktree(&state, run_id)
+    pub async fn git_cleanup_worktree(
+        state: State<'_, AppState>,
+        run_id: String,
+    ) -> Result<(), String> {
+        run_blocking(&state, move |s| cmd_git_cleanup_worktree(s, run_id)).await
     }
 
     #[tauri::command]
@@ -1238,6 +1419,7 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
     pub fn flow_bridge_result(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
@@ -1414,93 +1596,102 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
-    pub fn kanban_get_board(state: State<'_, AppState>) -> Result<KanbanBoard, String> {
-        cmd_kanban_get_board(&state)
+    pub async fn kanban_get_board(state: State<'_, AppState>) -> Result<KanbanBoard, String> {
+        run_blocking(&state, cmd_kanban_get_board).await
     }
 
     #[tauri::command]
-    pub fn kanban_create_card(
+    pub async fn kanban_create_card(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         req: CreateKanbanCardRequest,
     ) -> Result<KanbanCard, String> {
-        let card = cmd_kanban_create_card(&state, req)?;
+        let card = run_blocking(&state, move |s| cmd_kanban_create_card(s, req)).await?;
         let _ = app.emit("kanban://updated", ());
         Ok(card)
     }
 
     #[tauri::command]
-    pub fn kanban_update_card(
+    pub async fn kanban_update_card(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         req: UpdateKanbanCardRequest,
     ) -> Result<KanbanCard, String> {
-        let card = cmd_kanban_update_card(&state, req)?;
+        let card = run_blocking(&state, move |s| cmd_kanban_update_card(s, req)).await?;
         let _ = app.emit("kanban://updated", ());
         Ok(card)
     }
 
     #[tauri::command]
-    pub fn kanban_move_card(
+    pub async fn kanban_move_card(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         card_id: String,
         target_column_id: String,
         target_index: Option<usize>,
     ) -> Result<KanbanBoard, String> {
-        let board = cmd_kanban_move_card(&state, card_id, target_column_id, target_index)?;
+        let board = run_blocking(&state, move |s| {
+            cmd_kanban_move_card(s, card_id, target_column_id, target_index)
+        })
+        .await?;
         let _ = app.emit("kanban://updated", ());
         Ok(board)
     }
 
     #[tauri::command]
-    pub fn kanban_delete_card(
+    pub async fn kanban_delete_card(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         card_id: String,
     ) -> Result<KanbanBoard, String> {
-        let board = cmd_kanban_delete_card(&state, card_id)?;
+        let board = run_blocking(&state, move |s| cmd_kanban_delete_card(s, card_id)).await?;
         let _ = app.emit("kanban://updated", ());
         Ok(board)
     }
 
     #[tauri::command]
-    pub fn create_loop_workflow(
+    pub async fn create_loop_workflow(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         name: String,
         stages: Vec<String>,
         description: Option<String>,
     ) -> Result<LoopWorkflowInfo, String> {
-        let wf = cmd_create_loop_workflow(&state, name, stages, description)?;
+        let wf = run_blocking(&state, move |s| {
+            cmd_create_loop_workflow(s, name, stages, description)
+        })
+        .await?;
         let _ = app.emit("loops://updated", ());
         Ok(wf)
     }
 
     #[tauri::command]
-    pub fn git_list_branches(state: State<'_, AppState>) -> Result<GitBranchListResult, String> {
-        cmd_git_list_branches(&state)
+    pub async fn git_list_branches(
+        state: State<'_, AppState>,
+    ) -> Result<GitBranchListResult, String> {
+        run_blocking(&state, cmd_git_list_branches).await
     }
 
     #[tauri::command]
-    pub fn git_switch_branch(
+    pub async fn git_switch_branch(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         branch_name: String,
     ) -> Result<GitSwitchBranchResult, String> {
-        let res = cmd_git_switch_branch(&state, branch_name)?;
+        let res = run_blocking(&state, move |s| cmd_git_switch_branch(s, branch_name)).await?;
         let _ = app.emit("git://branch-changed", &res.current_branch);
         Ok(res)
     }
 
     #[tauri::command]
-    pub fn git_create_branch(
+    pub async fn git_create_branch(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
         branch_name: String,
         from_ref: Option<String>,
     ) -> Result<GitSwitchBranchResult, String> {
-        let res = cmd_git_create_branch(&state, branch_name, from_ref)?;
+        let res =
+            run_blocking(&state, move |s| cmd_git_create_branch(s, branch_name, from_ref)).await?;
         let _ = app.emit("git://branch-changed", &res.current_branch);
         Ok(res)
     }

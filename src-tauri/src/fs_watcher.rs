@@ -10,18 +10,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ECHO_WINDOW: Duration = Duration::from_secs(2);
+const MAX_ECHO_CACHE_ENTRIES: usize = 4096;
 
 /// Returns `true` if a path relative to the workspace root should be ignored by the watcher.
 pub fn should_ignore_path(rel_path: &str) -> bool {
-    let normalized = rel_path.replace('\\', "/");
-    let parts: Vec<&str> = normalized.split('/').collect();
-    if parts.iter().any(|p| matches!(*p, ".git" | "node_modules" | "target")) {
-        return true;
+    let mut parts = rel_path.split(['/', '\\']);
+    let first = parts.next();
+    let second = parts.next();
+
+    if let Some(p0) = first {
+        if matches!(p0, ".git" | "node_modules" | "target") {
+            return true;
+        }
+        if let Some(p1) = second {
+            if matches!(p1, ".git" | "node_modules" | "target") {
+                return true;
+            }
+            if p0 == "game" && p1 == ".godot" {
+                return true;
+            }
+            if p0 == ".hub" && matches!(p1, "hub.lock" | "layout.json") && parts.next().is_none() {
+                return true;
+            }
+        }
     }
-    if normalized == "game/.godot" || normalized.starts_with("game/.godot/") {
-        return true;
-    }
-    matches!(normalized.as_str(), ".hub/hub.lock" | ".hub/layout.json")
+
+    parts.any(|p| matches!(p, ".git" | "node_modules" | "target"))
 }
 
 #[derive(Debug, Clone)]
@@ -38,11 +52,26 @@ pub struct EchoSuppressionCache {
 
 impl EchoSuppressionCache {
     pub fn record_write(&mut self, rel_path: &str, sha256: String) {
+        let now = Instant::now();
+        if !self.entries.is_empty() {
+            self.entries
+                .retain(|_, v| now.saturating_duration_since(v.recorded_at) <= ECHO_WINDOW);
+        }
+        if self.entries.len() >= MAX_ECHO_CACHE_ENTRIES && !self.entries.contains_key(rel_path) {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.recorded_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
         self.entries.insert(
             rel_path.to_string(),
             EchoEntry {
                 sha256,
-                recorded_at: Instant::now(),
+                recorded_at: now,
             },
         );
     }
@@ -108,12 +137,25 @@ struct RawTchelvisExecution {
 }
 
 #[derive(Deserialize)]
-struct RawTchelvisState {
+#[serde(untagged)]
+enum LegacyStageEntry {
+    Detailed(LoopStage),
+    Name(String),
+}
+
+#[derive(Deserialize)]
+struct CombinedLoopState {
+    #[serde(default)]
+    schema_version: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     run_id: Option<String>,
     #[serde(default)]
     workflow: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
     status: String,
+    #[serde(default)]
+    raw_status: Option<String>,
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
@@ -122,6 +164,10 @@ struct RawTchelvisState {
     max_cycles: Option<u32>,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    current_stage: Option<String>,
     #[serde(default)]
     engine_pid: Option<u32>,
     #[serde(default)]
@@ -133,41 +179,7 @@ struct RawTchelvisState {
     #[serde(default)]
     finished_at_ms: Option<u64>,
     #[serde(default)]
-    executions: Vec<RawTchelvisExecution>,
-    #[serde(default)]
-    files: Vec<String>,
-    #[serde(default)]
-    summary: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LegacyStageEntry {
-    Detailed(LoopStage),
-    Name(String),
-}
-
-#[derive(Deserialize)]
-struct LegacyLoopRunState {
-    #[serde(default)]
-    run_id: Option<String>,
-    #[serde(default)]
-    workflow: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    status: String,
-    #[serde(default)]
-    raw_status: Option<String>,
-    #[serde(default)]
-    branch: Option<String>,
-    #[serde(default)]
-    worktree_path: Option<String>,
-    #[serde(default)]
-    current_stage: Option<String>,
-    #[serde(default)]
-    current_cycle: Option<u32>,
-    #[serde(default)]
-    max_cycles: Option<u32>,
+    executions: Option<Vec<RawTchelvisExecution>>,
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
@@ -182,8 +194,6 @@ struct LegacyLoopRunState {
     exit_summary: Vec<String>,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    engine_pid: Option<u32>,
 }
 
 fn normalize_run_status(raw_status: &str) -> String {
@@ -275,16 +285,14 @@ pub fn parse_loop_run_state(
     run_dir: &Path,
     raw: &str,
 ) -> Result<LoopRunState, String> {
-    let val: serde_json::Value =
+    let parsed: CombinedLoopState =
         serde_json::from_str(raw).map_err(|e| format!("invalid state.json: {e}"))?;
 
-    let is_tchelvis_v1 = val.get("schema_version").is_some()
-        || val.get("executions").is_some()
-        || val.get("started_at_ms").is_some();
+    let is_tchelvis_v1 = parsed.schema_version.is_some()
+        || parsed.executions.is_some()
+        || parsed.started_at_ms.is_some();
 
     if is_tchelvis_v1 {
-        let parsed: RawTchelvisState =
-            serde_json::from_value(val).map_err(|e| format!("invalid tchelvis state: {e}"))?;
         let effective_run_id = parsed
             .run_id
             .filter(|s| !s.is_empty())
@@ -296,6 +304,7 @@ pub fn parse_loop_run_state(
 
         let stages: Vec<LoopStage> = parsed
             .executions
+            .unwrap_or_default()
             .into_iter()
             .map(|ex| {
                 let model = match (ex.provider.as_deref(), ex.model.as_deref()) {
@@ -363,8 +372,7 @@ pub fn parse_loop_run_state(
         });
     }
 
-    let legacy: LegacyLoopRunState =
-        serde_json::from_value(val).map_err(|e| format!("invalid legacy state: {e}"))?;
+    let legacy = parsed;
     let effective_run_id = legacy
         .run_id
         .filter(|s| !s.is_empty())

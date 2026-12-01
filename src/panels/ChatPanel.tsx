@@ -1,6 +1,6 @@
-import React, { memo, useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ipc, type PiToolCall } from '../types/ipc';
-import { useWorkspaceStore } from '../store/workspaceStore';
+import { useWorkspaceStore, type ChatMessage } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
   ChevronDownIcon,
@@ -60,6 +60,145 @@ function formatJsonForDisplay(raw: string): string {
   }
 }
 
+type TranslateFn = ReturnType<typeof useI18n>['t'];
+
+interface ToolCallBlockProps {
+  tc: PiToolCall;
+}
+
+const ToolCallBlock: React.FC<ToolCallBlockProps> = memo(({ tc }) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const argPreview = useMemo(
+    () => extractToolArgPreview(tc.arguments_json),
+    [tc.arguments_json]
+  );
+  const formattedArgs = useMemo(
+    () => (isOpen ? formatJsonForDisplay(tc.arguments_json) : ''),
+    [isOpen, tc.arguments_json]
+  );
+  const formattedResult = useMemo(
+    () => (isOpen && tc.result_json ? formatJsonForDisplay(tc.result_json) : ''),
+    [isOpen, tc.result_json]
+  );
+
+  return (
+    <div className="tool-call-block">
+      <button
+        type="button"
+        className="tool-call-toggle"
+        onClick={() => setIsOpen((prev) => !prev)}
+        aria-expanded={isOpen}
+      >
+        <span className="inline-icon-text tool-call-title">
+          {isOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+          <span className="tool-call-name">{tc.name}</span>
+          {argPreview && (
+            <span className="tool-arg-preview" title={argPreview}>
+              {argPreview}
+            </span>
+          )}
+        </span>
+        <span className={`tool-status status-${tc.status}`}>{tc.status}</span>
+      </button>
+      {isOpen && (
+        <div className="tool-call-body">
+          <pre>{formattedArgs}</pre>
+          {tc.result_json && <pre className="tool-result">{formattedResult}</pre>}
+        </div>
+      )}
+    </div>
+  );
+});
+
+ToolCallBlock.displayName = 'ToolCallBlock';
+
+function buildToolsSummaryLabel(toolCalls: PiToolCall[], t: TranslateFn): string {
+  let completed = 0;
+  let errors = 0;
+  let running = 0;
+  for (const tc of toolCalls) {
+    if (tc.status === 'completed') completed += 1;
+    else if (tc.status === 'error' || tc.status === 'failed') errors += 1;
+    else if (tc.status === 'running') running += 1;
+  }
+  const parts: string[] = [];
+  if (completed > 0) parts.push(t('chat.toolsCompleted', { count: completed }));
+  if (errors > 0) parts.push(t('chat.toolsErrors', { count: errors }));
+  if (running > 0) parts.push(t('chat.toolsRunning', { count: running }));
+  const base = t('chat.toolsSummary', { count: toolCalls.length });
+  return parts.length > 0 ? `${base} (${parts.join(', ')})` : base;
+}
+
+interface ChatMessageItemProps {
+  msg: ChatMessage;
+  t: TranslateFn;
+}
+
+const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t }) => {
+  const [isGroupOpen, setIsGroupOpen] = useState(false);
+  const toolCalls = msg.tool_calls ?? [];
+  const summaryLabel = useMemo(
+    () => (toolCalls.length > 0 ? buildToolsSummaryLabel(toolCalls, t) : ''),
+    [toolCalls, t]
+  );
+
+  return (
+    <div className={`chat-msg role-${msg.role}`}>
+      <div className="chat-msg-meta">
+        <span className="chat-msg-author">
+          {msg.role === 'user'
+            ? t('chat.roleUser')
+            : msg.role === 'assistant'
+              ? t('chat.roleAssistant')
+              : t('chat.roleSystem')}
+        </span>
+        {msg.mode === 'offline_fallback' && (
+          <span className="mode-pill">{t('chat.offlineMode')}</span>
+        )}
+      </div>
+      {msg.attachments && msg.attachments.length > 0 && (
+        <div className="msg-attachments">
+          {msg.attachments.map((att, i) => (
+            <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
+              <PaperclipIcon size={12} />
+              <span>{att.image_path}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {toolCalls.length > 0 && (
+        <div className="tool-calls-group">
+          <button
+            type="button"
+            className="tool-calls-summary"
+            onClick={() => setIsGroupOpen((prev) => !prev)}
+            aria-expanded={isGroupOpen}
+          >
+            <span className="inline-icon-text">
+              {isGroupOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+              <span>{summaryLabel}</span>
+            </span>
+          </button>
+          {isGroupOpen && (
+            <div className="tool-calls-items">
+              {toolCalls.map((tc, tcIdx) => (
+                <ToolCallBlock key={`${msg.id}-${tc.id}-${tcIdx}`} tc={tc} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {msg.role === 'user' ? (
+        <div className="chat-msg-text">{msg.text}</div>
+      ) : (
+        <ChatMarkdown content={msg.text} />
+      )}
+    </div>
+  );
+});
+
+ChatMessageItem.displayName = 'ChatMessageItem';
+
 export const ChatPanel: React.FC = memo(() => {
   const { t } = useI18n();
   const chatMessages = useWorkspaceStore((s) => s.chatMessages);
@@ -79,18 +218,37 @@ export const ChatPanel: React.FC = memo(() => {
   const setPiSetupOpen = useWorkspaceStore((s) => s.setPiSetupOpen);
 
   const [draft, setDraft] = useState('');
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const el = messagesContainerRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
+    if (scrollRafRef.current !== null) return;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const el = messagesContainerRef.current;
+        if (el) {
+          el.scrollTop = el.scrollHeight;
+        }
+      });
+    } else {
+      const el = messagesContainerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
     }
   }, [chatMessages]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   const handleAttachImageFile = async (file: File, type: 'clipboard_image' | 'file_image') => {
     setUploadError(null);
@@ -146,31 +304,6 @@ export const ChatPanel: React.FC = memo(() => {
       e.preventDefault();
       handleSubmit();
     }
-  };
-
-  const toggleGroup = (msgId: string) => {
-    setExpandedGroups((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
-  };
-
-  const toggleTool = (id: string) => {
-    setExpandedTools((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
-  const buildToolsSummaryLabel = (toolCalls: PiToolCall[]) => {
-    let completed = 0;
-    let errors = 0;
-    let running = 0;
-    for (const tc of toolCalls) {
-      if (tc.status === 'completed') completed += 1;
-      else if (tc.status === 'error' || tc.status === 'failed') errors += 1;
-      else if (tc.status === 'running') running += 1;
-    }
-    const parts: string[] = [];
-    if (completed > 0) parts.push(t('chat.toolsCompleted', { count: completed }));
-    if (errors > 0) parts.push(t('chat.toolsErrors', { count: errors }));
-    if (running > 0) parts.push(t('chat.toolsRunning', { count: running }));
-    const base = t('chat.toolsSummary', { count: toolCalls.length });
-    return parts.length > 0 ? `${base} (${parts.join(', ')})` : base;
   };
 
   const subagentEntries = Object.entries(subagentStatuses);
@@ -230,94 +363,9 @@ export const ChatPanel: React.FC = memo(() => {
         {chatMessages.length === 0 && (
           <div className="chat-empty">{t('chat.empty')}</div>
         )}
-        {chatMessages.map((msg) => {
-          const toolCalls = msg.tool_calls ?? [];
-          const isGroupOpen = Boolean(expandedGroups[msg.id]);
-          return (
-            <div key={msg.id} className={`chat-msg role-${msg.role}`}>
-              <div className="chat-msg-meta">
-                <span className="chat-msg-author">
-                  {msg.role === 'user'
-                    ? t('chat.roleUser')
-                    : msg.role === 'assistant'
-                      ? t('chat.roleAssistant')
-                      : t('chat.roleSystem')}
-                </span>
-                {msg.mode === 'offline_fallback' && (
-                  <span className="mode-pill">{t('chat.offlineMode')}</span>
-                )}
-              </div>
-              {msg.attachments && msg.attachments.length > 0 && (
-                <div className="msg-attachments">
-                  {msg.attachments.map((att, i) => (
-                    <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
-                      <PaperclipIcon size={12} />
-                      <span>{att.image_path}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
-              {toolCalls.length > 0 && (
-                <div className="tool-calls-group">
-                  <button
-                    type="button"
-                    className="tool-calls-summary"
-                    onClick={() => toggleGroup(msg.id)}
-                    aria-expanded={isGroupOpen}
-                  >
-                    <span className="inline-icon-text">
-                      {isGroupOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                      <span>{buildToolsSummaryLabel(toolCalls)}</span>
-                    </span>
-                  </button>
-                  {isGroupOpen && (
-                    <div className="tool-calls-items">
-                      {toolCalls.map((tc, tcIdx) => {
-                        const toolKey = `${msg.id}-${tc.id}-${tcIdx}`;
-                        const isOpen = Boolean(expandedTools[toolKey]);
-                        const argPreview = extractToolArgPreview(tc.arguments_json);
-                        return (
-                          <div key={toolKey} className="tool-call-block">
-                            <button
-                              type="button"
-                              className="tool-call-toggle"
-                              onClick={() => toggleTool(toolKey)}
-                              aria-expanded={isOpen}
-                            >
-                              <span className="inline-icon-text tool-call-title">
-                                {isOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                                <span className="tool-call-name">{tc.name}</span>
-                                {argPreview && (
-                                  <span className="tool-arg-preview" title={argPreview}>
-                                    {argPreview}
-                                  </span>
-                                )}
-                              </span>
-                              <span className={`tool-status status-${tc.status}`}>{tc.status}</span>
-                            </button>
-                            {isOpen && (
-                              <div className="tool-call-body">
-                                <pre>{formatJsonForDisplay(tc.arguments_json)}</pre>
-                                {tc.result_json && (
-                                  <pre className="tool-result">{formatJsonForDisplay(tc.result_json)}</pre>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
-              {msg.role === 'user' ? (
-                <div className="chat-msg-text">{msg.text}</div>
-              ) : (
-                <ChatMarkdown content={msg.text} />
-              )}
-            </div>
-          );
-        })}
+        {chatMessages.map((msg) => (
+          <ChatMessageItem key={msg.id} msg={msg} t={t} />
+        ))}
       </div>
 
       <form className="chat-composer" onSubmit={handleSubmit}>
