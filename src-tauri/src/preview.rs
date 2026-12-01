@@ -207,14 +207,9 @@ struct ActivePreview {
 }
 
 /// Manages the lifecycle of the local Vite or Godot preview process.
+#[derive(Default)]
 pub struct PreviewManager {
     active: Option<ActivePreview>,
-}
-
-impl Default for PreviewManager {
-    fn default() -> Self {
-        Self { active: None }
-    }
 }
 
 impl PreviewManager {
@@ -335,6 +330,7 @@ impl PreviewManager {
         Ok(self.status(compositor))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_godot(
         &mut self,
         mode: &str,

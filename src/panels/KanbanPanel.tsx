@@ -1,11 +1,355 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { ipc, type KanbanCard, type KanbanPriority } from '../types/ipc';
+import { ipc, type KanbanCard, type KanbanColumn, type KanbanPriority } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { ArrowLeftIcon, ArrowRightIcon, PlusIcon, RefreshIcon } from '../components/Icons';
 
 const PRIORITIES: KanbanPriority[] = ['low', 'medium', 'high', 'urgent'];
+const EMPTY_CARDS: KanbanCard[] = [];
+
+type TranslateFn = ReturnType<typeof useI18n>['t'];
+
+interface KanbanCardItemProps {
+  card: KanbanCard;
+  prevColId: string | null;
+  nextColId: string | null;
+  isEditing: boolean;
+  editTitle: string;
+  editDescription: string;
+  editPriority: string;
+  editLabels: string;
+  busy: boolean;
+  t: TranslateFn;
+  onEditTitleChange: (val: string) => void;
+  onEditDescriptionChange: (val: string) => void;
+  onEditPriorityChange: (val: string) => void;
+  onEditLabelsChange: (val: string) => void;
+  onStartEdit: (card: KanbanCard) => void;
+  onSaveEdit: (e: React.FormEvent) => void;
+  onCancelEdit: () => void;
+  onDeleteCard: (cardId: string) => void;
+  onSendToLoop: (card: KanbanCard) => void;
+  onMoveCard: (cardId: string, targetColId: string) => void;
+  onDragStartCard: (cardId: string) => void;
+  onDragEndCard: () => void;
+}
+
+const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
+  card,
+  prevColId,
+  nextColId,
+  isEditing,
+  editTitle,
+  editDescription,
+  editPriority,
+  editLabels,
+  busy,
+  t,
+  onEditTitleChange,
+  onEditDescriptionChange,
+  onEditPriorityChange,
+  onEditLabelsChange,
+  onStartEdit,
+  onSaveEdit,
+  onCancelEdit,
+  onDeleteCard,
+  onSendToLoop,
+  onMoveCard,
+  onDragStartCard,
+  onDragEndCard,
+}) => {
+  if (isEditing) {
+    return (
+      <form
+        className="kanban-card kanban-card-editing"
+        onSubmit={onSaveEdit}
+      >
+        <input
+          type="text"
+          className="loop-input-sm"
+          value={editTitle}
+          onChange={(e) => onEditTitleChange(e.target.value)}
+          placeholder={t('kanban.cardTitle')}
+          required
+        />
+        <textarea
+          className="loop-textarea"
+          rows={3}
+          value={editDescription}
+          onChange={(e) => onEditDescriptionChange(e.target.value)}
+          placeholder={t('kanban.cardDescription')}
+        />
+        <div className="kanban-edit-row">
+          <select
+            className="select-sm"
+            value={editPriority}
+            onChange={(e) => onEditPriorityChange(e.target.value)}
+          >
+            {PRIORITIES.map((p) => (
+              <option key={p} value={p}>
+                {t(`kanban.priority.${p}`)}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            className="loop-input-sm"
+            value={editLabels}
+            onChange={(e) => onEditLabelsChange(e.target.value)}
+            placeholder={t('kanban.labelsPlaceholder')}
+          />
+        </div>
+        <div className="kanban-edit-actions">
+          <button type="submit" className="btn-primary-sm" disabled={busy}>
+            {t('kanban.save')}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost-sm"
+            onClick={() => onSendToLoop(card)}
+          >
+            {t('kanban.sendToLoop')}
+          </button>
+          <button
+            type="button"
+            className="btn-danger-sm"
+            disabled={busy}
+            onClick={() => onDeleteCard(card.id)}
+          >
+            {t('kanban.delete')}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost-sm"
+            onClick={onCancelEdit}
+          >
+            {t('kanban.cancel')}
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <div
+      className="kanban-card"
+      draggable
+      onDragStart={(e) => {
+        onDragStartCard(card.id);
+        e.dataTransfer.setData('text/plain', card.id);
+      }}
+      onDragEnd={onDragEndCard}
+      onClick={() => onStartEdit(card)}
+    >
+      <div className="kanban-card-top">
+        <span className={`kanban-priority-badge priority-${card.priority}`}>
+          {card.priority === 'low' ||
+          card.priority === 'medium' ||
+          card.priority === 'high' ||
+          card.priority === 'urgent'
+            ? t(`kanban.priority.${card.priority}`)
+            : card.priority}
+        </span>
+        <div
+          className="kanban-card-move"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="btn-icon-xs"
+            disabled={!prevColId}
+            onClick={() => prevColId && onMoveCard(card.id, prevColId)}
+            title={t('kanban.moveLeft')}
+            aria-label={t('kanban.moveLeft')}
+          >
+            <ArrowLeftIcon size={12} />
+          </button>
+          <button
+            type="button"
+            className="btn-icon-xs"
+            disabled={!nextColId}
+            onClick={() => nextColId && onMoveCard(card.id, nextColId)}
+            title={t('kanban.moveRight')}
+            aria-label={t('kanban.moveRight')}
+          >
+            <ArrowRightIcon size={12} />
+          </button>
+        </div>
+      </div>
+
+      <div className="kanban-card-title">{card.title}</div>
+      {card.description && (
+        <div className="kanban-card-desc">{card.description}</div>
+      )}
+      {card.labels.length > 0 && (
+        <div className="kanban-card-labels">
+          {card.labels.map((label) => (
+            <span key={label} className="kanban-label-chip">
+              {label}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+KanbanCardItem.displayName = 'KanbanCardItem';
+
+interface KanbanColumnViewProps {
+  col: KanbanColumn;
+  colCards: KanbanCard[];
+  prevColId: string | null;
+  nextColId: string | null;
+  isDropTarget: boolean;
+  editingCardId: string | null;
+  editTitle: string;
+  editDescription: string;
+  editPriority: string;
+  editLabels: string;
+  busy: boolean;
+  t: TranslateFn;
+  onQuickAdd: (columnId: string, title: string) => Promise<boolean>;
+  onDragOverCol: (columnId: string) => void;
+  onDragLeaveCol: (columnId: string) => void;
+  onDropCol: (columnId: string, transferredId: string) => void;
+  onEditTitleChange: (val: string) => void;
+  onEditDescriptionChange: (val: string) => void;
+  onEditPriorityChange: (val: string) => void;
+  onEditLabelsChange: (val: string) => void;
+  onStartEdit: (card: KanbanCard) => void;
+  onSaveEdit: (e: React.FormEvent) => void;
+  onCancelEdit: () => void;
+  onDeleteCard: (cardId: string) => void;
+  onSendToLoop: (card: KanbanCard) => void;
+  onMoveCard: (cardId: string, targetColId: string) => void;
+  onDragStartCard: (cardId: string) => void;
+  onDragEndCard: () => void;
+}
+
+const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
+  col,
+  colCards,
+  prevColId,
+  nextColId,
+  isDropTarget,
+  editingCardId,
+  editTitle,
+  editDescription,
+  editPriority,
+  editLabels,
+  busy,
+  t,
+  onQuickAdd,
+  onDragOverCol,
+  onDragLeaveCol,
+  onDropCol,
+  onEditTitleChange,
+  onEditDescriptionChange,
+  onEditPriorityChange,
+  onEditLabelsChange,
+  onStartEdit,
+  onSaveEdit,
+  onCancelEdit,
+  onDeleteCard,
+  onSendToLoop,
+  onMoveCard,
+  onDragStartCard,
+  onDragEndCard,
+}) => {
+  const [quickAddText, setQuickAddText] = useState('');
+
+  const submitQuickAdd = async () => {
+    const trimmed = quickAddText.trim();
+    if (!trimmed) return;
+    const ok = await onQuickAdd(col.id, trimmed);
+    if (ok) {
+      setQuickAddText('');
+    }
+  };
+
+  return (
+    <div
+      className={`kanban-column ${isDropTarget ? 'drop-target' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        onDragOverCol(col.id);
+      }}
+      onDragLeave={() => onDragLeaveCol(col.id)}
+      onDrop={(e) => {
+        e.preventDefault();
+        const transferredId = e.dataTransfer.getData('text/plain');
+        onDropCol(col.id, transferredId);
+      }}
+    >
+      <div className="kanban-column-header">
+        <span className="kanban-column-title">{col.title}</span>
+        <span className="kanban-count-badge">{colCards.length}</span>
+      </div>
+
+      <div className="kanban-quick-add">
+        <input
+          type="text"
+          className="loop-input-sm"
+          value={quickAddText}
+          onChange={(e) => setQuickAddText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              void submitQuickAdd();
+            }
+          }}
+          placeholder={t('kanban.quickAddPlaceholder')}
+        />
+        <button
+          type="button"
+          className="btn-icon-xs"
+          onClick={() => void submitQuickAdd()}
+          title={t('kanban.addCard')}
+          aria-label={t('kanban.addCard')}
+        >
+          <PlusIcon size={13} />
+        </button>
+      </div>
+
+      <div className="kanban-cards-list">
+        {colCards.map((card) => {
+          const isEditing = editingCardId === card.id;
+          return (
+            <KanbanCardItem
+              key={card.id}
+              card={card}
+              prevColId={prevColId}
+              nextColId={nextColId}
+              isEditing={isEditing}
+              editTitle={isEditing ? editTitle : ''}
+              editDescription={isEditing ? editDescription : ''}
+              editPriority={isEditing ? editPriority : 'medium'}
+              editLabels={isEditing ? editLabels : ''}
+              busy={busy}
+              t={t}
+              onEditTitleChange={onEditTitleChange}
+              onEditDescriptionChange={onEditDescriptionChange}
+              onEditPriorityChange={onEditPriorityChange}
+              onEditLabelsChange={onEditLabelsChange}
+              onStartEdit={onStartEdit}
+              onSaveEdit={onSaveEdit}
+              onCancelEdit={onCancelEdit}
+              onDeleteCard={onDeleteCard}
+              onSendToLoop={onSendToLoop}
+              onMoveCard={onMoveCard}
+              onDragStartCard={onDragStartCard}
+              onDragEndCard={onDragEndCard}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
+KanbanColumnView.displayName = 'KanbanColumnView';
 
 export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   const { t } = useI18n();
@@ -15,8 +359,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
-  const [quickAddByCol, setQuickAddByCol] = useState<Record<string, string>>({});
-  const [dragCardId, setDragCardId] = useState<string | null>(null);
+  const dragCardIdRef = useRef<string | null>(null);
   const [dropTargetColId, setDropTargetColId] = useState<string | null>(null);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -51,9 +394,24 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     });
   }, [cards, searchQuery, priorityFilter]);
 
-  const handleQuickAdd = async (columnId: string) => {
-    const raw = (quickAddByCol[columnId] ?? '').trim();
-    if (!raw || busy) return;
+  const cardsByColumn = useMemo(() => {
+    const map = new Map<string, KanbanCard[]>();
+    for (const col of columns) {
+      map.set(col.id, []);
+    }
+    for (const card of filteredCards) {
+      const list = map.get(card.column_id);
+      if (list) {
+        list.push(card);
+      } else {
+        map.set(card.column_id, [card]);
+      }
+    }
+    return map;
+  }, [columns, filteredCards]);
+
+  const handleQuickAdd = useCallback(async (columnId: string, raw: string): Promise<boolean> => {
+    if (!raw || busy) return false;
     setBusy(true);
     setError(null);
     try {
@@ -65,34 +423,43 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
         labels: [],
         linked_files: [],
       });
-      setQuickAddByCol((prev) => ({ ...prev, [columnId]: '' }));
       await refreshKanbanBoard();
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(false);
     }
-  };
+  }, [busy, refreshKanbanBoard]);
 
-  const handleMoveCard = async (cardId: string, targetColumnId: string) => {
+  const handleMoveCard = useCallback(async (cardId: string, targetColumnId: string) => {
     setError(null);
     try {
-      await ipc.kanbanMoveCard(cardId, targetColumnId);
-      await refreshKanbanBoard();
+      const updatedBoard = await ipc.kanbanMoveCard(cardId, targetColumnId);
+      if (updatedBoard && Array.isArray(updatedBoard.columns) && Array.isArray(updatedBoard.cards)) {
+        useWorkspaceStore.setState({ kanbanBoard: updatedBoard });
+      } else {
+        await refreshKanbanBoard();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, [refreshKanbanBoard]);
 
-  const startEditing = (card: KanbanCard) => {
+  const startEditing = useCallback((card: KanbanCard) => {
     setEditingCardId(card.id);
     setEditTitle(card.title);
     setEditDescription(card.description);
     setEditPriority(card.priority || 'medium');
     setEditLabels(card.labels.join(', '));
-  };
+  }, []);
 
-  const handleSaveEdit = async (e: React.FormEvent) => {
+  const handleCancelEdit = useCallback(() => {
+    setEditingCardId(null);
+  }, []);
+
+  const handleSaveEdit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCardId || !editTitle.trim() || busy) return;
     setBusy(true);
@@ -116,24 +483,24 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     } finally {
       setBusy(false);
     }
-  };
+  }, [editingCardId, editTitle, editDescription, editPriority, editLabels, busy, refreshKanbanBoard]);
 
-  const handleDeleteCard = async (cardId: string) => {
+  const handleDeleteCard = useCallback(async (cardId: string) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
       await ipc.kanbanDeleteCard(cardId);
-      if (editingCardId === cardId) setEditingCardId(null);
+      setEditingCardId((prev) => (prev === cardId ? null : prev));
       await refreshKanbanBoard();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
-  };
+  }, [busy, refreshKanbanBoard]);
 
-  const handleSendToLoop = (card: KanbanCard) => {
+  const handleSendToLoop = useCallback((card: KanbanCard) => {
     const spec = card.description.trim()
       ? `# ${card.title}\n\n${card.description}`
       : card.title;
@@ -141,7 +508,33 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
       draftTitle: card.title,
       draftSpec: spec,
     });
-  };
+  }, [requestOpenPanel]);
+
+  const handleDragStartCard = useCallback((cardId: string) => {
+    dragCardIdRef.current = cardId;
+  }, []);
+
+  const handleDragEndCard = useCallback(() => {
+    dragCardIdRef.current = null;
+    setDropTargetColId(null);
+  }, []);
+
+  const handleDragOverCol = useCallback((colId: string) => {
+    setDropTargetColId((prev) => (prev === colId ? prev : colId));
+  }, []);
+
+  const handleDragLeaveCol = useCallback((colId: string) => {
+    setDropTargetColId((prev) => (prev === colId ? null : prev));
+  }, []);
+
+  const handleDropCol = useCallback((colId: string, transferredId: string) => {
+    setDropTargetColId(null);
+    const droppedId = transferredId || dragCardIdRef.current;
+    dragCardIdRef.current = null;
+    if (droppedId) {
+      void handleMoveCard(droppedId, colId);
+    }
+  }, [handleMoveCard]);
 
   return (
     <div className="panel-shell kanban-panel">
@@ -185,209 +578,43 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
 
       <div className="kanban-board">
         {columns.map((col, colIndex) => {
-          const colCards = filteredCards.filter((c) => c.column_id === col.id);
-          const isDropTarget = dropTargetColId === col.id;
+          const colCards = cardsByColumn.get(col.id) ?? EMPTY_CARDS;
+          const prevColId = colIndex > 0 ? columns[colIndex - 1].id : null;
+          const nextColId = colIndex < columns.length - 1 ? columns[colIndex + 1].id : null;
+          const hasEditingCard =
+            editingCardId !== null && colCards.some((c) => c.id === editingCardId);
           return (
-            <div
+            <KanbanColumnView
               key={col.id}
-              className={`kanban-column ${isDropTarget ? 'drop-target' : ''}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (dropTargetColId !== col.id) setDropTargetColId(col.id);
-              }}
-              onDragLeave={() => {
-                if (dropTargetColId === col.id) setDropTargetColId(null);
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDropTargetColId(null);
-                const droppedId = e.dataTransfer.getData('text/plain') || dragCardId;
-                setDragCardId(null);
-                if (droppedId) {
-                  void handleMoveCard(droppedId, col.id);
-                }
-              }}
-            >
-              <div className="kanban-column-header">
-                <span className="kanban-column-title">{col.title}</span>
-                <span className="kanban-count-badge">{colCards.length}</span>
-              </div>
-
-              <div className="kanban-quick-add">
-                <input
-                  type="text"
-                  className="loop-input-sm"
-                  value={quickAddByCol[col.id] ?? ''}
-                  onChange={(e) =>
-                    setQuickAddByCol((prev) => ({ ...prev, [col.id]: e.target.value }))
-                  }
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void handleQuickAdd(col.id);
-                    }
-                  }}
-                  placeholder={t('kanban.quickAddPlaceholder')}
-                />
-                <button
-                  type="button"
-                  className="btn-icon-xs"
-                  onClick={() => void handleQuickAdd(col.id)}
-                  title={t('kanban.addCard')}
-                  aria-label={t('kanban.addCard')}
-                >
-                  <PlusIcon size={13} />
-                </button>
-              </div>
-
-              <div className="kanban-cards-list">
-                {colCards.map((card) => {
-                  const isEditing = editingCardId === card.id;
-                  const prevCol = colIndex > 0 ? columns[colIndex - 1] : null;
-                  const nextCol = colIndex < columns.length - 1 ? columns[colIndex + 1] : null;
-
-                  if (isEditing) {
-                    return (
-                      <form
-                        key={card.id}
-                        className="kanban-card kanban-card-editing"
-                        onSubmit={(e) => void handleSaveEdit(e)}
-                      >
-                        <input
-                          type="text"
-                          className="loop-input-sm"
-                          value={editTitle}
-                          onChange={(e) => setEditTitle(e.target.value)}
-                          placeholder={t('kanban.cardTitle')}
-                          required
-                        />
-                        <textarea
-                          className="loop-textarea"
-                          rows={3}
-                          value={editDescription}
-                          onChange={(e) => setEditDescription(e.target.value)}
-                          placeholder={t('kanban.cardDescription')}
-                        />
-                        <div className="kanban-edit-row">
-                          <select
-                            className="select-sm"
-                            value={editPriority}
-                            onChange={(e) => setEditPriority(e.target.value)}
-                          >
-                            {PRIORITIES.map((p) => (
-                              <option key={p} value={p}>
-                                {t(`kanban.priority.${p}`)}
-                              </option>
-                            ))}
-                          </select>
-                          <input
-                            type="text"
-                            className="loop-input-sm"
-                            value={editLabels}
-                            onChange={(e) => setEditLabels(e.target.value)}
-                            placeholder={t('kanban.labelsPlaceholder')}
-                          />
-                        </div>
-                        <div className="kanban-edit-actions">
-                          <button type="submit" className="btn-primary-sm" disabled={busy}>
-                            {t('kanban.save')}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost-sm"
-                            onClick={() => handleSendToLoop(card)}
-                          >
-                            {t('kanban.sendToLoop')}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-danger-sm"
-                            disabled={busy}
-                            onClick={() => void handleDeleteCard(card.id)}
-                          >
-                            {t('kanban.delete')}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost-sm"
-                            onClick={() => setEditingCardId(null)}
-                          >
-                            {t('kanban.cancel')}
-                          </button>
-                        </div>
-                      </form>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={card.id}
-                      className="kanban-card"
-                      draggable
-                      onDragStart={(e) => {
-                        setDragCardId(card.id);
-                        e.dataTransfer.setData('text/plain', card.id);
-                      }}
-                      onDragEnd={() => {
-                        setDragCardId(null);
-                        setDropTargetColId(null);
-                      }}
-                      onClick={() => startEditing(card)}
-                    >
-                      <div className="kanban-card-top">
-                        <span className={`kanban-priority-badge priority-${card.priority}`}>
-                          {card.priority === 'low' ||
-                          card.priority === 'medium' ||
-                          card.priority === 'high' ||
-                          card.priority === 'urgent'
-                            ? t(`kanban.priority.${card.priority}`)
-                            : card.priority}
-                        </span>
-                        <div
-                          className="kanban-card-move"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className="btn-icon-xs"
-                            disabled={!prevCol}
-                            onClick={() => prevCol && void handleMoveCard(card.id, prevCol.id)}
-                            title={t('kanban.moveLeft')}
-                            aria-label={t('kanban.moveLeft')}
-                          >
-                            <ArrowLeftIcon size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-icon-xs"
-                            disabled={!nextCol}
-                            onClick={() => nextCol && void handleMoveCard(card.id, nextCol.id)}
-                            title={t('kanban.moveRight')}
-                            aria-label={t('kanban.moveRight')}
-                          >
-                            <ArrowRightIcon size={12} />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="kanban-card-title">{card.title}</div>
-                      {card.description && (
-                        <div className="kanban-card-desc">{card.description}</div>
-                      )}
-                      {card.labels.length > 0 && (
-                        <div className="kanban-card-labels">
-                          {card.labels.map((label) => (
-                            <span key={label} className="kanban-label-chip">
-                              {label}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+              col={col}
+              colCards={colCards}
+              prevColId={prevColId}
+              nextColId={nextColId}
+              isDropTarget={dropTargetColId === col.id}
+              editingCardId={hasEditingCard ? editingCardId : null}
+              editTitle={hasEditingCard ? editTitle : ''}
+              editDescription={hasEditingCard ? editDescription : ''}
+              editPriority={hasEditingCard ? editPriority : 'medium'}
+              editLabels={hasEditingCard ? editLabels : ''}
+              busy={busy}
+              t={t}
+              onQuickAdd={handleQuickAdd}
+              onDragOverCol={handleDragOverCol}
+              onDragLeaveCol={handleDragLeaveCol}
+              onDropCol={handleDropCol}
+              onEditTitleChange={setEditTitle}
+              onEditDescriptionChange={setEditDescription}
+              onEditPriorityChange={setEditPriority}
+              onEditLabelsChange={setEditLabels}
+              onStartEdit={startEditing}
+              onSaveEdit={handleSaveEdit}
+              onCancelEdit={handleCancelEdit}
+              onDeleteCard={handleDeleteCard}
+              onSendToLoop={handleSendToLoop}
+              onMoveCard={handleMoveCard}
+              onDragStartCard={handleDragStartCard}
+              onDragEndCard={handleDragEndCard}
+            />
           );
         })}
       </div>

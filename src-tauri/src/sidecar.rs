@@ -6,6 +6,7 @@ use crate::types::{
 };
 use crate::workspace::{canonicalize_in_workspace, config_dir, current_socket_path, sha256_hex};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -384,16 +385,24 @@ fn run_command_capture_with_timeout(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("command timed out after {}s", timeout.as_secs()));
                 }
-                thread::sleep(Duration::from_millis(20));
+                let sleep_dur = Duration::from_millis(poll_ms).min(deadline - now);
+                thread::sleep(sleep_dur);
+                poll_ms = match poll_ms {
+                    1 => 2,
+                    2 => 5,
+                    _ => 10,
+                };
             }
             Err(e) => return Err(format!("failed waiting for command: {e}")),
         }
@@ -1078,160 +1087,253 @@ impl ProcessPiAdapter {
         )
     }
 
+    #[cfg(test)]
     fn parse_pi_jsonl_output(stdout: &str) -> Result<(String, Vec<PiToolCall>), String> {
-        let mut streamed_text = String::new();
-        let mut final_text = String::new();
-        let mut tool_calls: Vec<PiToolCall> = Vec::new();
-
+        let mut parser = PiJsonlParser::new();
         for line in stdout.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                continue;
-            };
-            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match ev_type {
-                "message_update" => {
-                    if let Some(ame) = val.get("assistantMessageEvent").and_then(|v| v.as_object())
-                    {
-                        let ame_type = ame.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if ame_type == "text_delta" {
-                            if let Some(delta) = ame.get("delta").and_then(|v| v.as_str()) {
-                                streamed_text.push_str(delta);
-                            }
-                        } else if ame_type == "toolcall_start" {
-                            let id = ame
-                                .get("id")
-                                .or_else(|| ame.get("toolCallId"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
-                            let name = ame
-                                .get("name")
-                                .or_else(|| ame.get("toolName"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool")
-                                .to_string();
-                            if !tool_calls.iter().any(|t| t.id == id) {
-                                tool_calls.push(PiToolCall {
-                                    id,
-                                    name,
-                                    arguments_json: "{}".to_string(),
-                                    result_json: None,
-                                    status: "running".to_string(),
-                                });
+            parser.push_line(line)?;
+        }
+        Ok(parser.finish())
+    }
+}
+
+#[derive(Deserialize)]
+struct PiJsonlLine<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Cow<'a, str>,
+    #[serde(rename = "assistantMessageEvent", default, borrow)]
+    assistant_message_event: Option<PiAssistantEvent<'a>>,
+    #[serde(rename = "toolCallId", default, borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(rename = "toolName", default, borrow)]
+    tool_name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default)]
+    args: Option<serde_json::Value>,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(rename = "isError", default)]
+    is_error: Option<bool>,
+    #[serde(default, borrow)]
+    message: Option<PiMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct PiAssistantEvent<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Cow<'a, str>,
+    #[serde(default, borrow)]
+    delta: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(rename = "toolCallId", default, borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(rename = "toolName", default, borrow)]
+    tool_name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct PiMessage<'a> {
+    #[serde(default, borrow)]
+    role: Cow<'a, str>,
+    #[serde(rename = "stopReason", default, borrow)]
+    stop_reason: Option<Cow<'a, str>>,
+    #[serde(rename = "errorMessage", default, borrow)]
+    error_message: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<Vec<PiContentBlock<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct PiContentBlock<'a> {
+    #[serde(rename = "type", default, borrow)]
+    block_type: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+struct PiJsonlParser {
+    streamed_text: String,
+    final_text: String,
+    tool_calls: Vec<PiToolCall>,
+    tool_index: std::collections::HashMap<String, usize>,
+}
+
+impl PiJsonlParser {
+    fn new() -> Self {
+        Self {
+            streamed_text: String::with_capacity(4096),
+            final_text: String::new(),
+            tool_calls: Vec::new(),
+            tool_index: std::collections::HashMap::new(),
+        }
+    }
+
+    fn push_line(&mut self, line: &str) -> Result<(), String> {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            return Ok(());
+        }
+        let Ok(ev) = serde_json::from_str::<PiJsonlLine<'_>>(trimmed) else {
+            return Ok(());
+        };
+        match ev.event_type.as_ref() {
+            "message_update" => {
+                if let Some(ame) = ev.assistant_message_event {
+                    if ame.event_type == "text_delta" {
+                        if let Some(delta) = ame.delta {
+                            self.streamed_text.push_str(&delta);
+                        }
+                    } else if ame.event_type == "toolcall_start" {
+                        let id_cow = ame.id.or(ame.tool_call_id);
+                        if let Some(ref s) = id_cow {
+                            if self.tool_index.contains_key(s.as_ref()) {
+                                return Ok(());
                             }
                         }
-                    }
-                }
-                "tool_execution_start" => {
-                    let id = val
-                        .get("toolCallId")
-                        .or_else(|| val.get("id"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
-                    let name = val
-                        .get("toolName")
-                        .or_else(|| val.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    let arguments_json = truncate_utf8(
-                        &val.get("args")
-                            .or_else(|| val.get("arguments"))
-                            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
-                            .unwrap_or_else(|| "{}".to_string()),
-                        MAX_TOOL_PAYLOAD_BYTES,
-                    );
-                    if let Some(existing) = tool_calls.iter_mut().find(|t| t.id == id) {
-                        existing.name = name;
-                        existing.arguments_json = arguments_json;
-                        existing.status = "running".to_string();
-                    } else {
-                        tool_calls.push(PiToolCall {
+                        let id = match id_cow {
+                            Some(s) => s.into_owned(),
+                            None => format!("tool-{}", self.tool_calls.len()),
+                        };
+                        let name = ame
+                            .name
+                            .or(ame.tool_name)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| "tool".to_string());
+                        let idx = self.tool_calls.len();
+                        self.tool_index.insert(id.clone(), idx);
+                        self.tool_calls.push(PiToolCall {
                             id,
                             name,
-                            arguments_json,
+                            arguments_json: "{}".to_string(),
                             result_json: None,
                             status: "running".to_string(),
                         });
                     }
                 }
-                "tool_execution_end" => {
-                    let id = val
-                        .get("toolCallId")
-                        .or_else(|| val.get("id"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
-                    let is_error = val
-                        .get("isError")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let result_json = val
-                        .get("result")
-                        .map(|v| truncate_utf8(&serde_json::to_string(v).unwrap_or_default(), MAX_TOOL_PAYLOAD_BYTES));
-                    let status = if is_error { "error" } else { "completed" }.to_string();
-                    if let Some(existing) = tool_calls.iter_mut().find(|t| t.id == id) {
-                        existing.result_json = result_json;
-                        existing.status = status;
-                    } else {
-                        let name = val
-                            .get("toolName")
-                            .or_else(|| val.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        tool_calls.push(PiToolCall {
-                            id,
-                            name,
-                            arguments_json: "{}".to_string(),
-                            result_json,
-                            status,
-                        });
+            }
+            "tool_execution_start" => {
+                let id_cow = ev.tool_call_id.or(ev.id);
+                let existing_idx = id_cow
+                    .as_deref()
+                    .and_then(|s| self.tool_index.get(s).copied());
+                let name = ev
+                    .tool_name
+                    .or(ev.name)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| "tool".to_string());
+                let arguments_json = match ev.args.or(ev.arguments) {
+                    Some(v) => truncate_utf8(
+                        &serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
+                        MAX_TOOL_PAYLOAD_BYTES,
+                    ),
+                    None => "{}".to_string(),
+                };
+                if let Some(idx) = existing_idx {
+                    let existing = &mut self.tool_calls[idx];
+                    existing.name = name;
+                    existing.arguments_json = arguments_json;
+                    if existing.status != "running" {
+                        existing.status = "running".to_string();
                     }
+                } else {
+                    let id = id_cow
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| format!("tool-{}", self.tool_calls.len()));
+                    let idx = self.tool_calls.len();
+                    self.tool_index.insert(id.clone(), idx);
+                    self.tool_calls.push(PiToolCall {
+                        id,
+                        name,
+                        arguments_json,
+                        result_json: None,
+                        status: "running".to_string(),
+                    });
                 }
-                "message_end" => {
-                    if let Some(msg) = val.get("message").and_then(|v| v.as_object()) {
-                        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                        if role == "assistant" {
-                            if msg.get("stopReason").and_then(|v| v.as_str()) == Some("error") {
-                                let err_msg = msg
-                                    .get("errorMessage")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Unknown Pi assistant error");
-                                return Err(err_msg.to_string());
-                            }
-                            if let Some(content) = msg.get("content").and_then(|v| v.as_array()) {
-                                let mut parts = Vec::new();
-                                for block in content {
-                                    if block.get("type").and_then(|v| v.as_str()) == Some("text") {
-                                        if let Some(t) = block.get("text").and_then(|v| v.as_str())
-                                        {
-                                            parts.push(t);
+            }
+            "tool_execution_end" => {
+                let id_cow = ev.tool_call_id.or(ev.id);
+                let existing_idx = id_cow
+                    .as_deref()
+                    .and_then(|s| self.tool_index.get(s).copied());
+                let is_error = ev.is_error.unwrap_or(false);
+                let result_json = ev.result.map(|v| {
+                    truncate_utf8(
+                        &serde_json::to_string(&v).unwrap_or_default(),
+                        MAX_TOOL_PAYLOAD_BYTES,
+                    )
+                });
+                let status = if is_error { "error" } else { "completed" }.to_string();
+                if let Some(idx) = existing_idx {
+                    let existing = &mut self.tool_calls[idx];
+                    existing.result_json = result_json;
+                    existing.status = status;
+                } else {
+                    let id = id_cow
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| format!("tool-{}", self.tool_calls.len()));
+                    let name = ev
+                        .tool_name
+                        .or(ev.name)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| "tool".to_string());
+                    let idx = self.tool_calls.len();
+                    self.tool_index.insert(id.clone(), idx);
+                    self.tool_calls.push(PiToolCall {
+                        id,
+                        name,
+                        arguments_json: "{}".to_string(),
+                        result_json,
+                        status,
+                    });
+                }
+            }
+            "message_end" => {
+                if let Some(msg) = ev.message {
+                    if msg.role == "assistant" {
+                        if msg.stop_reason.as_deref() == Some("error") {
+                            let err_msg = msg
+                                .error_message
+                                .as_deref()
+                                .unwrap_or("Unknown Pi assistant error");
+                            return Err(err_msg.to_string());
+                        }
+                        if let Some(content) = msg.content {
+                            let mut saw_text = false;
+                            for block in content {
+                                if block.block_type == "text" {
+                                    if let Some(t) = block.text {
+                                        if !saw_text {
+                                            self.final_text.clear();
+                                            saw_text = true;
                                         }
+                                        self.final_text.push_str(&t);
                                     }
-                                }
-                                if !parts.is_empty() {
-                                    final_text = parts.join("");
                                 }
                             }
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
+        Ok(())
+    }
 
-        let reply = if !final_text.trim().is_empty() {
-            final_text
+    fn finish(self) -> (String, Vec<PiToolCall>) {
+        let reply = if !self.final_text.trim().is_empty() {
+            self.final_text
         } else {
-            streamed_text
+            self.streamed_text
         };
-        Ok((reply, tool_calls))
+        (reply, self.tool_calls)
     }
 }
 
@@ -1325,20 +1427,26 @@ impl PiSidecarAdapter for ProcessPiAdapter {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let stdout_handle = thread::spawn(move || {
-            let mut buf = String::new();
+        let stdout_handle = thread::spawn(move || -> Result<(String, Vec<PiToolCall>), String> {
+            let mut parser = PiJsonlParser::new();
             if let Some(r) = stdout_pipe {
                 let mut reader = BufReader::new(r);
-                let mut raw_line = Vec::new();
+                let mut raw_line = Vec::with_capacity(1024);
                 while let Ok(n) = reader.read_until(b'\n', &mut raw_line) {
                     if n == 0 {
                         break;
                     }
-                    buf.push_str(&String::from_utf8_lossy(&raw_line));
+                    match std::str::from_utf8(&raw_line) {
+                        Ok(s) => parser.push_line(s)?,
+                        Err(_) => {
+                            let lossy = String::from_utf8_lossy(&raw_line);
+                            parser.push_line(&lossy)?;
+                        }
+                    }
                     raw_line.clear();
                 }
             }
-            buf
+            Ok(parser.finish())
         });
         let stderr_handle = thread::spawn(move || {
             let mut buf = String::new();
@@ -1352,6 +1460,7 @@ impl PiSidecarAdapter for ProcessPiAdapter {
 
         let timeout = Duration::from_secs(180);
         let deadline = Instant::now() + timeout;
+        let mut poll_ms = 1u64;
         let status = loop {
             let Some(ref mut c) = self.child else {
                 return Err("pi process was terminated".to_string());
@@ -1362,14 +1471,21 @@ impl PiSidecarAdapter for ProcessPiAdapter {
                     break st;
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         unsafe {
                             libc::killpg(pid, libc::SIGTERM);
                         }
                         self.shutdown();
                         return Err("pi timed out after 180s".to_string());
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    let sleep_dur = Duration::from_millis(poll_ms).min(deadline - now);
+                    thread::sleep(sleep_dur);
+                    poll_ms = match poll_ms {
+                        1 => 2,
+                        2 => 5,
+                        _ => 10,
+                    };
                 }
                 Err(e) => {
                     self.child = None;
@@ -1378,13 +1494,10 @@ impl PiSidecarAdapter for ProcessPiAdapter {
             }
         };
 
-        let stdout = stdout_handle.join().unwrap_or_default();
+        let (reply_text, tool_calls) = stdout_handle
+            .join()
+            .map_err(|_| "pi stdout reader thread panicked".to_string())??;
         let stderr = stderr_handle.join().unwrap_or_default();
-
-        let (reply_text, tool_calls) = match Self::parse_pi_jsonl_output(&stdout) {
-            Ok(parsed) => parsed,
-            Err(err_msg) => return Err(err_msg),
-        };
 
         if !status.success() && reply_text.trim().is_empty() {
             let detail = stderr.trim();

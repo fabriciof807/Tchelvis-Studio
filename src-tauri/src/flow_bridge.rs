@@ -137,6 +137,7 @@ pub fn extract_gemini_image_from_json(json: &serde_json::Value) -> Result<(Vec<u
 
 /// Abstracted WebView driver so `FlowBridgeManager` remains 100% testable without GTK/WebKitGTK.
 pub trait FlowBrowserDriver: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     fn start_job(
         &self,
         job_id: &str,
@@ -167,6 +168,13 @@ pub struct FlowBridgeManager {
     gemini_executor: Box<dyn GeminiApiExecutor>,
 }
 
+pub type RegisteredFlowJob = (
+    String,
+    String,
+    PathBuf,
+    oneshot::Receiver<Result<FlowGenerationResult, String>>,
+);
+
 impl FlowBridgeManager {
     pub fn new(echo_cache: Arc<Mutex<EchoSuppressionCache>>) -> Self {
         Self::with_gemini_executor(echo_cache, Box::new(DefaultCurlGeminiExecutor))
@@ -188,15 +196,7 @@ impl FlowBridgeManager {
         workspace_root: &Path,
         save_path: &str,
         backend_used: &str,
-    ) -> Result<
-        (
-            String,
-            String,
-            PathBuf,
-            oneshot::Receiver<Result<FlowGenerationResult, String>>,
-        ),
-        String,
-    > {
+    ) -> Result<RegisteredFlowJob, String> {
         let (rel_path, abs_path) = validate_and_prepare_save_path(workspace_root, save_path)?;
         let job_id = format!("flow-job-{}", JOB_COUNTER.fetch_add(1, Ordering::Relaxed));
         let token = generate_session_token();
@@ -563,6 +563,7 @@ pub fn is_allowed_flow_host(scheme: &str, host: &str, configured_host: &str) -> 
 }
 
 /// Orchestrates `dispatch_flow_generation` across `flow_browser` and `gemini_api` fallback.
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_flow_generation_with_driver<D: FlowBrowserDriver>(
     manager: Arc<FlowBridgeManager>,
     driver: &D,

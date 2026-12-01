@@ -1,12 +1,23 @@
-import React, { memo } from 'react';
+import React, { memo, useMemo } from 'react';
 
 export interface ChatMarkdownProps {
   content: string;
 }
 
+const UNSAFE_URL_RE = /[\s\x00-\x1f\x7f]/;
+const WORD_CHAR_RE = /[a-zA-Z0-9_]/;
+const TABLE_SEP_CELL_RE = /^:?-{3,}:?$/;
+const HR_RE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const FENCE_OPEN_RE = /^\s*```([^\s`]*)\s*$/;
+const FENCE_CLOSE_RE = /^\s*```\s*$/;
+const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/;
+const BLOCKQUOTE_RE = /^\s*>\s?/;
+const UL_RE = /^\s*[-*]\s+/;
+const OL_RE = /^\s*\d+\.\s+/;
+
 function isSafeHttpUrl(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+  if (!trimmed || UNSAFE_URL_RE.test(trimmed)) {
     return false;
   }
   const lower = trimmed.toLowerCase();
@@ -14,7 +25,7 @@ function isSafeHttpUrl(raw: string): boolean {
 }
 
 function isWordChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[a-zA-Z0-9_]/.test(ch);
+  return ch !== undefined && WORD_CHAR_RE.test(ch);
 }
 
 /**
@@ -24,49 +35,66 @@ function isWordChar(ch: string | undefined): boolean {
 function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   let i = 0;
-  let buffer = '';
+  let lastFlushedIdx = 0;
   let tokenIdx = 0;
 
-  const flushBuffer = () => {
-    if (buffer.length > 0) {
-      nodes.push(buffer);
-      buffer = '';
+  const flushUntil = (endIdx: number) => {
+    if (endIdx > lastFlushedIdx) {
+      nodes.push(text.slice(lastFlushedIdx, endIdx));
+      lastFlushedIdx = endIdx;
     }
   };
 
   while (i < text.length) {
-    // Line break inside paragraph
-    if (text[i] === '\n') {
-      flushBuffer();
-      nodes.push(<br key={`${keyPrefix}-br-${tokenIdx++}`} />);
+    const ch = text[i];
+
+    // Fast skip for plain characters that cannot start an inline token
+    if (
+      ch !== '\n' &&
+      ch !== '`' &&
+      ch !== '[' &&
+      ch !== '*' &&
+      ch !== '_' &&
+      ch !== '~'
+    ) {
       i += 1;
       continue;
     }
 
+    // Line break inside paragraph
+    if (ch === '\n') {
+      flushUntil(i);
+      nodes.push(<br key={`${keyPrefix}-br-${tokenIdx++}`} />);
+      i += 1;
+      lastFlushedIdx = i;
+      continue;
+    }
+
     // Inline code: `...`
-    if (text[i] === '`') {
+    if (ch === '`') {
       const end = text.indexOf('`', i + 1);
       if (end !== -1) {
-        flushBuffer();
+        flushUntil(i);
         nodes.push(
           <code key={`${keyPrefix}-code-${tokenIdx++}`}>
             {text.slice(i + 1, end)}
           </code>
         );
         i = end + 1;
+        lastFlushedIdx = i;
         continue;
       }
     }
 
     // Link: [label](url)
-    if (text[i] === '[') {
+    if (ch === '[') {
       const closeBracket = text.indexOf(']', i + 1);
       if (closeBracket !== -1 && text[closeBracket + 1] === '(') {
         const closeParen = text.indexOf(')', closeBracket + 2);
         if (closeParen !== -1) {
           const label = text.slice(i + 1, closeBracket);
           const url = text.slice(closeBracket + 2, closeParen).trim();
-          flushBuffer();
+          flushUntil(i);
           if (isSafeHttpUrl(url)) {
             nodes.push(
               <a
@@ -83,6 +111,7 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
             nodes.push(`${label} (${url})`);
           }
           i = closeParen + 1;
+          lastFlushedIdx = i;
           continue;
         }
       }
@@ -90,14 +119,14 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
 
     // Bold: **...** or __...__
     if (
-      (text[i] === '*' && text[i + 1] === '*') ||
-      (text[i] === '_' && text[i + 1] === '_' && !isWordChar(text[i - 1]))
+      (ch === '*' && text[i + 1] === '*') ||
+      (ch === '_' && text[i + 1] === '_' && !isWordChar(text[i - 1]))
     ) {
       const marker = text.slice(i, i + 2);
       const end = text.indexOf(marker, i + 2);
       if (end !== -1 && end > i + 2) {
         if (marker === '**' || !isWordChar(text[end + 2])) {
-          flushBuffer();
+          flushUntil(i);
           const inner = text.slice(i + 2, end);
           nodes.push(
             <strong key={`${keyPrefix}-b-${tokenIdx++}`}>
@@ -105,16 +134,17 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
             </strong>
           );
           i = end + 2;
+          lastFlushedIdx = i;
           continue;
         }
       }
     }
 
     // Strikethrough: ~~...~~
-    if (text[i] === '~' && text[i + 1] === '~') {
+    if (ch === '~' && text[i + 1] === '~') {
       const end = text.indexOf('~~', i + 2);
       if (end !== -1 && end > i + 2) {
-        flushBuffer();
+        flushUntil(i);
         const inner = text.slice(i + 2, end);
         nodes.push(
           <del key={`${keyPrefix}-del-${tokenIdx++}`}>
@@ -122,21 +152,19 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
           </del>
         );
         i = end + 2;
+        lastFlushedIdx = i;
         continue;
       }
     }
 
     // Italic: *...* or _..._
-    if (
-      text[i] === '*' ||
-      (text[i] === '_' && !isWordChar(text[i - 1]))
-    ) {
-      const marker = text[i];
+    if (ch === '*' || (ch === '_' && !isWordChar(text[i - 1]))) {
+      const marker = ch;
       if (text[i + 1] !== marker && text[i + 1] !== ' ') {
         const end = text.indexOf(marker, i + 1);
         if (end !== -1 && end > i + 1 && text[end - 1] !== ' ') {
           if (marker === '*' || !isWordChar(text[end + 1])) {
-            flushBuffer();
+            flushUntil(i);
             const inner = text.slice(i + 1, end);
             nodes.push(
               <em key={`${keyPrefix}-em-${tokenIdx++}`}>
@@ -144,17 +172,17 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
               </em>
             );
             i = end + 1;
+            lastFlushedIdx = i;
             continue;
           }
         }
       }
     }
 
-    buffer += text[i];
     i += 1;
   }
 
-  flushBuffer();
+  flushUntil(text.length);
   return nodes;
 }
 
@@ -168,22 +196,38 @@ function isTableSeparatorLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed.includes('-')) return false;
   const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  return cells.length > 0 && cells.every((c) => TABLE_SEP_CELL_RE.test(c));
 }
 
 function isHorizontalRule(line: string): boolean {
-  return /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line);
+  if (line.length < 3) return false;
+  return HR_RE.test(line);
+}
+
+function firstNonSpaceCharCode(line: string): number {
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (code !== 32 && code !== 9) return code;
+  }
+  return -1;
 }
 
 function isBlockStart(lines: string[], idx: number): boolean {
   const line = lines[idx];
-  if (line.trim() === '') return true;
-  if (/^\s*```/.test(line)) return true;
-  if (/^#{1,6}\s+/.test(line)) return true;
-  if (/^\s*>\s?/.test(line)) return true;
-  if (isHorizontalRule(line)) return true;
-  if (/^\s*[-*]\s+/.test(line)) return true;
-  if (/^\s*\d+\.\s+/.test(line)) return true;
+  const firstCode = firstNonSpaceCharCode(line);
+  if (firstCode === -1) return true; // blank line
+  // 96 = '`', 35 = '#', 62 = '>', 45 = '-', 42 = '*', 95 = '_', 48..57 = '0'..'9'
+  if (firstCode === 96 && FENCE_OPEN_RE.test(line)) return true;
+  if (firstCode === 35 && line.charCodeAt(0) === 35 && HEADING_RE.test(line)) return true;
+  if (firstCode === 62 && BLOCKQUOTE_RE.test(line)) return true;
+  if (
+    (firstCode === 45 || firstCode === 42 || firstCode === 95) &&
+    isHorizontalRule(line)
+  ) {
+    return true;
+  }
+  if ((firstCode === 45 || firstCode === 42) && UL_RE.test(line)) return true;
+  if (firstCode >= 48 && firstCode <= 57 && OL_RE.test(line)) return true;
   if (
     line.includes('|') &&
     idx + 1 < lines.length &&
@@ -220,54 +264,62 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
 
   while (i < lines.length) {
     const line = lines[i];
+    const firstCode = firstNonSpaceCharCode(line);
 
     // Blank line
-    if (line.trim() === '') {
+    if (firstCode === -1) {
       i += 1;
       continue;
     }
 
     // Fenced code block: ```lang
-    const fenceMatch = line.match(/^\s*```([^\s`]*)\s*$/);
-    if (fenceMatch) {
-      const lang = fenceMatch[1] || '';
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
+    if (firstCode === 96) {
+      const fenceMatch = line.match(FENCE_OPEN_RE);
+      if (fenceMatch) {
+        const lang = fenceMatch[1] || '';
+        const codeLines: string[] = [];
         i += 1;
+        while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) {
+          i += 1; // consume closing fence
+        }
+        const key = `${keyPrefix}-code-${blockIdx++}`;
+        blocks.push(
+          <div key={key} className="chat-md-codeblock">
+            {lang && <div className="chat-md-code-lang">{lang}</div>}
+            <pre>
+              <code>{codeLines.join('\n')}</code>
+            </pre>
+          </div>
+        );
+        continue;
       }
-      if (i < lines.length) {
-        i += 1; // consume closing fence
-      }
-      const key = `${keyPrefix}-code-${blockIdx++}`;
-      blocks.push(
-        <div key={key} className="chat-md-codeblock">
-          {lang && <div className="chat-md-code-lang">{lang}</div>}
-          <pre>
-            <code>{codeLines.join('\n')}</code>
-          </pre>
-        </div>
-      );
-      continue;
     }
 
     // Horizontal rule
-    if (isHorizontalRule(line)) {
+    if (
+      (firstCode === 45 || firstCode === 42 || firstCode === 95) &&
+      isHorizontalRule(line)
+    ) {
       blocks.push(<hr key={`${keyPrefix}-hr-${blockIdx++}`} />);
       i += 1;
       continue;
     }
 
     // Heading (# .. ######)
-    const headingMatch = line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      blocks.push(
-        renderHeading(level, headingMatch[2], `${keyPrefix}-h-${blockIdx++}`)
-      );
-      i += 1;
-      continue;
+    if (line.charCodeAt(0) === 35) {
+      const headingMatch = line.match(HEADING_RE);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        blocks.push(
+          renderHeading(level, headingMatch[2], `${keyPrefix}-h-${blockIdx++}`)
+        );
+        i += 1;
+        continue;
+      }
     }
 
     // GFM Table
@@ -316,10 +368,10 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
     }
 
     // Blockquote (> ...)
-    if (/^\s*>\s?/.test(line)) {
+    if (firstCode === 62 && BLOCKQUOTE_RE.test(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+      while (i < lines.length && BLOCKQUOTE_RE.test(lines[i])) {
+        quoteLines.push(lines[i].replace(BLOCKQUOTE_RE, ''));
         i += 1;
       }
       const key = `${keyPrefix}-bq-${blockIdx++}`;
@@ -332,10 +384,10 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
     }
 
     // Unordered list (- or *)
-    if (/^\s*[-*]\s+/.test(line)) {
+    if ((firstCode === 45 || firstCode === 42) && UL_RE.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*]\s+/, ''));
+      while (i < lines.length && UL_RE.test(lines[i])) {
+        items.push(lines[i].replace(UL_RE, ''));
         i += 1;
       }
       const key = `${keyPrefix}-ul-${blockIdx++}`;
@@ -352,10 +404,10 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
     }
 
     // Ordered list (1. ...)
-    if (/^\s*\d+\.\s+/.test(line)) {
+    if (firstCode >= 48 && firstCode <= 57 && OL_RE.test(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
+      while (i < lines.length && OL_RE.test(lines[i])) {
+        items.push(lines[i].replace(OL_RE, ''));
         i += 1;
       }
       const key = `${keyPrefix}-ol-${blockIdx++}`;
@@ -385,9 +437,34 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
   return blocks;
 }
 
+const MAX_MARKDOWN_CACHE_ENTRIES = 128;
+const markdownBlockCache = new Map<string, React.ReactNode[]>();
+
+function parseBlocksCached(content: string): React.ReactNode[] {
+  const cached = markdownBlockCache.get(content);
+  if (cached !== undefined) {
+    markdownBlockCache.delete(content);
+    markdownBlockCache.set(content, cached);
+    return cached;
+  }
+  const parsed = parseBlocks(content);
+  if (markdownBlockCache.size >= MAX_MARKDOWN_CACHE_ENTRIES) {
+    const oldestKey = markdownBlockCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      markdownBlockCache.delete(oldestKey);
+    }
+  }
+  markdownBlockCache.set(content, parsed);
+  return parsed;
+}
+
 export const ChatMarkdown: React.FC<ChatMarkdownProps> = memo(({ content }) => {
-  if (!content) return null;
-  return <div className="chat-markdown">{parseBlocks(content)}</div>;
+  const rendered = useMemo(
+    () => (content ? parseBlocksCached(content) : null),
+    [content]
+  );
+  if (!rendered) return null;
+  return <div className="chat-markdown">{rendered}</div>;
 });
 
 ChatMarkdown.displayName = 'ChatMarkdown';

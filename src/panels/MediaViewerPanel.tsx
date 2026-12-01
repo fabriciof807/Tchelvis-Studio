@@ -29,6 +29,65 @@ export interface MediaViewerPanelParams {
   mediaKind?: MediaKind;
 }
 
+const MAX_MEDIA_CACHE_ENTRIES = 12;
+const MAX_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
+const mediaBlobCache = new Map<string, { url: string; bytes: number }>();
+let mediaCacheTotalBytes = 0;
+
+function getCachedMediaBlobUrl(key: string): string | null {
+  const entry = mediaBlobCache.get(key);
+  if (!entry) return null;
+  mediaBlobCache.delete(key);
+  mediaBlobCache.set(key, entry);
+  return entry.url;
+}
+
+function setCachedMediaBlobUrl(key: string, url: string, bytes: number): boolean {
+  if (bytes > MAX_MEDIA_CACHE_BYTES) {
+    return false;
+  }
+  const existing = mediaBlobCache.get(key);
+  if (existing) {
+    mediaCacheTotalBytes -= existing.bytes;
+    if (existing.url !== url) {
+      URL.revokeObjectURL(existing.url);
+    }
+    mediaBlobCache.delete(key);
+  }
+  while (
+    mediaBlobCache.size >= MAX_MEDIA_CACHE_ENTRIES ||
+    (mediaBlobCache.size > 0 && mediaCacheTotalBytes + bytes > MAX_MEDIA_CACHE_BYTES)
+  ) {
+    const oldestKey = mediaBlobCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = mediaBlobCache.get(oldestKey);
+    mediaBlobCache.delete(oldestKey);
+    if (oldest) {
+      mediaCacheTotalBytes -= oldest.bytes;
+      URL.revokeObjectURL(oldest.url);
+    }
+  }
+  mediaBlobCache.set(key, { url, bytes });
+  mediaCacheTotalBytes += bytes;
+  return true;
+}
+
+export function invalidateMediaBlobCache(relPath: string): void {
+  const existing = mediaBlobCache.get(relPath);
+  if (!existing) return;
+  mediaBlobCache.delete(relPath);
+  mediaCacheTotalBytes = Math.max(0, mediaCacheTotalBytes - existing.bytes);
+  URL.revokeObjectURL(existing.url);
+}
+
+export function clearMediaBlobCache(): void {
+  for (const entry of mediaBlobCache.values()) {
+    URL.revokeObjectURL(entry.url);
+  }
+  mediaBlobCache.clear();
+  mediaCacheTotalBytes = 0;
+}
+
 function disposeObject3D(root: THREE.Object3D) {
   root.traverse((obj) => {
     if ((obj as THREE.Mesh).isMesh) {
@@ -138,22 +197,31 @@ const ImageViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
 
   useEffect(() => {
     let cancelled = false;
-    let createdUrl: string | null = null;
-    setLoading(true);
+    let uncachedUrl: string | null = null;
     setError(null);
     setNaturalSize(null);
     setZoom('fit');
 
+    const cachedUrl = getCachedMediaBlobUrl(relPath);
+    if (cachedUrl) {
+      setBlobUrl(cachedUrl);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
     void ipc
       .readBinaryFile(relPath)
       .then((b64) => {
         if (cancelled) return;
         const ext = getFileExtension(relPath);
         const bytes = base64ToUint8Array(b64);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        const blob = new Blob([copy.buffer], { type: getMimeTypeForExt(ext) });
-        createdUrl = URL.createObjectURL(blob);
+        const blob = new Blob([bytes.buffer as ArrayBuffer], { type: getMimeTypeForExt(ext) });
+        const createdUrl = URL.createObjectURL(blob);
+        const cached = setCachedMediaBlobUrl(relPath, createdUrl, bytes.byteLength);
+        if (!cached) {
+          uncachedUrl = createdUrl;
+        }
         setBlobUrl(createdUrl);
         setLoading(false);
       })
@@ -165,8 +233,8 @@ const ImageViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
 
     return () => {
       cancelled = true;
-      if (createdUrl) {
-        URL.revokeObjectURL(createdUrl);
+      if (uncachedUrl) {
+        URL.revokeObjectURL(uncachedUrl);
       }
     };
   }, [relPath]);
@@ -268,6 +336,7 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
   const modelRootRef = useRef<THREE.Object3D | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const autoRotateRef = useRef(false);
+  const requestRenderRef = useRef<(() => void) | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -281,17 +350,20 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
     if (controlsRef.current) {
       controlsRef.current.autoRotate = autoRotate;
     }
+    requestRenderRef.current?.();
   }, [autoRotate]);
 
   useEffect(() => {
     if (gridRef.current) {
       gridRef.current.visible = showGrid;
+      requestRenderRef.current?.();
     }
   }, [showGrid]);
 
   useEffect(() => {
     if (modelRootRef.current) {
       setWireframe(modelRootRef.current, wireframe);
+      requestRenderRef.current?.();
     }
   }, [wireframe]);
 
@@ -355,6 +427,24 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
       return;
     }
 
+    const scheduleRender = () => {
+      if (cancelled || animId !== 0) return;
+      animId = window.requestAnimationFrame(renderFrame);
+    };
+
+    const renderFrame = () => {
+      animId = 0;
+      if (cancelled || !renderer) return;
+      const moved = controls.update();
+      renderer.render(scene, camera);
+      if (autoRotateRef.current || moved) {
+        scheduleRender();
+      }
+    };
+
+    requestRenderRef.current = scheduleRender;
+    controls.addEventListener('change', scheduleRender);
+
     const resizeObserver = new ResizeObserver(() => {
       if (!container || !renderer) return;
       const w = container.clientWidth;
@@ -363,15 +453,12 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      scheduleRender();
     });
     resizeObserver.observe(container);
 
-    const animate = () => {
-      animId = window.requestAnimationFrame(animate);
-      controls.update();
-      renderer?.render(scene, camera);
-    };
-    animate();
+    // Initial render
+    scheduleRender();
 
     void ipc
       .readBinaryFile(relPath)
@@ -417,6 +504,7 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
         scene.add(object);
         setStats(countStats(object));
         setLoading(false);
+        scheduleRender();
       })
       .catch((err) => {
         if (cancelled) return;
@@ -426,17 +514,34 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
 
     return () => {
       cancelled = true;
-      window.cancelAnimationFrame(animId);
+      requestRenderRef.current = null;
+      if (animId !== 0) {
+        window.cancelAnimationFrame(animId);
+        animId = 0;
+      }
+      controls.removeEventListener('change', scheduleRender);
       resizeObserver.disconnect();
       controls.dispose();
       if (modelRootRef.current) {
         disposeObject3D(modelRootRef.current);
         modelRootRef.current = null;
       }
-      gridRef.current = null;
+      if (gridRef.current) {
+        gridRef.current.geometry.dispose();
+        const gridMats = Array.isArray(gridRef.current.material)
+          ? gridRef.current.material
+          : [gridRef.current.material];
+        for (const mat of gridMats) {
+          mat.dispose();
+        }
+        gridRef.current = null;
+      }
       controlsRef.current = null;
       cameraRef.current = null;
-      renderer?.dispose();
+      if (renderer) {
+        renderer.dispose();
+        renderer.forceContextLoss();
+      }
     };
   }, [relPath, t]);
 
@@ -445,6 +550,7 @@ const Model3DViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
     cameraRef.current.position.copy(initialCamPosRef.current);
     controlsRef.current.target.copy(initialTargetRef.current);
     controlsRef.current.update();
+    requestRenderRef.current?.();
   };
 
   return (
