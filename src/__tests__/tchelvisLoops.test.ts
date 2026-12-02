@@ -1,9 +1,11 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ipc, type LoopRunState } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { LoopsPanel } from '../panels/LoopsPanel';
+import { PresetsBar } from '../docking/PresetsBar';
+import { clampDrawerSizesForViewport } from '../docking/DockManager';
 
 describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
   beforeEach(() => {
@@ -374,5 +376,66 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     inspectSpy.mockRestore();
     dispatchSpy.mockRestore();
     listSpy.mockRestore();
+  });
+
+  it('clamps drawer widths proportionally on half-screen viewports', () => {
+    const clamped = clampDrawerSizesForViewport({ left: 320, right: 420, bottom: 220 }, 760);
+    expect(760 - 44 - clamped.left - clamped.right).toBeGreaterThanOrEqual(280);
+    expect(clamped.left).toBeGreaterThanOrEqual(160);
+    expect(clamped.right).toBeGreaterThanOrEqual(220);
+
+    const wide = clampDrawerSizesForViewport({ left: 260, right: 360, bottom: 220 }, 1600);
+    expect(wide.left).toBe(260);
+    expect(wide.right).toBe(360);
+  });
+
+  it('shows clickable running-loop pill in PresetsBar only while a loop is running', () => {
+    const completedRun: LoopRunState = {
+      run_id: 'run-done',
+      workflow: 'fast-worker-reviewer',
+      title: 'Done run',
+      status: 'completed',
+      created_at: '2026-12-02T00:00:00Z',
+      updated_at: '2026-12-02T00:05:00Z',
+      stages: [],
+    };
+    useWorkspaceStore.setState({ loopRuns: [completedRun], pendingPanelRequest: null });
+
+    const { rerender } = render(
+      React.createElement(PresetsBar, {
+        onApplyPresetLayout: () => {},
+        onResetDefaultLayout: () => {},
+        onOpenSettings: () => {},
+      })
+    );
+    expect(screen.queryByTestId('running-loops-pill')).toBeNull();
+
+    const runningRun: LoopRunState = {
+      ...completedRun,
+      run_id: 'run-active-1',
+      title: 'Implementar inventário',
+      status: 'running',
+      current_stage: 'implement',
+      current_cycle: 1,
+      max_cycles: 3,
+    };
+    act(() => {
+      useWorkspaceStore.setState({ loopRuns: [runningRun, completedRun] });
+    });
+
+    rerender(
+      React.createElement(PresetsBar, {
+        onApplyPresetLayout: () => {},
+        onResetDefaultLayout: () => {},
+        onOpenSettings: () => {},
+      })
+    );
+    const pill = screen.getByTestId('running-loops-pill');
+    expect(pill.textContent).toContain('Loop rodando');
+    fireEvent.click(pill);
+    expect(useWorkspaceStore.getState().pendingPanelRequest?.panelType).toBe('loops');
+    expect(useWorkspaceStore.getState().pendingPanelRequest?.params).toEqual({
+      runId: 'run-active-1',
+    });
   });
 });

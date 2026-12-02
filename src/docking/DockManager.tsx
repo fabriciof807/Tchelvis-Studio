@@ -46,6 +46,39 @@ interface DrawerSizes {
 }
 
 const DEFAULT_DRAWER_SIZES: DrawerSizes = { left: 240, right: 340, bottom: 220 };
+const ACTIVITY_BAR_WIDTH = 44;
+const MIN_CENTER_WIDTH = 280;
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
+export function clampDrawerSizesForViewport(
+  sizes: DrawerSizes,
+  viewportWidth: number
+): DrawerSizes {
+  let left = clamp(sizes.left, 160, 520);
+  let right = clamp(sizes.right, 220, 680);
+  const bottom = clamp(sizes.bottom, 100, 600);
+  if (viewportWidth <= 0) {
+    return { left, right, bottom };
+  }
+  const available = Math.max(0, viewportWidth - ACTIVITY_BAR_WIDTH - MIN_CENTER_WIDTH);
+  if (left + right > available) {
+    if (available >= 160 + 220) {
+      const ratio = available / (left + right);
+      left = clamp(Math.floor(left * ratio), 160, available - 220);
+      right = clamp(available - left, 220, 680);
+      if (left + right > available) {
+        left = Math.max(160, available - right);
+      }
+    } else {
+      left = Math.max(120, Math.floor(available * 0.42));
+      right = Math.max(140, available - left);
+    }
+  }
+  return { left, right, bottom };
+}
 
 function loadDrawerSizes(): DrawerSizes {
   try {
@@ -54,16 +87,12 @@ function loadDrawerSizes(): DrawerSizes {
     const parsed = JSON.parse(raw) as Partial<DrawerSizes>;
     return {
       left: typeof parsed.left === 'number' ? clamp(parsed.left, 160, 520) : 240,
-      right: typeof parsed.right === 'number' ? clamp(parsed.right, 240, 680) : 340,
+      right: typeof parsed.right === 'number' ? clamp(parsed.right, 220, 680) : 340,
       bottom: typeof parsed.bottom === 'number' ? clamp(parsed.bottom, 100, 600) : 220,
     };
   } catch {
     return DEFAULT_DRAWER_SIZES;
   }
-}
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
 }
 
 interface TreeExpandSignal {
@@ -186,11 +215,18 @@ export const DockManager: React.FC = () => {
   const saveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const root = hubRootRef.current;
-    if (!root) return;
-    root.style.setProperty('--left-drawer-width', `${sizesRef.current.left}px`);
-    root.style.setProperty('--right-drawer-width', `${sizesRef.current.right}px`);
-    root.style.setProperty('--bottom-drawer-height', `${sizesRef.current.bottom}px`);
+    const syncDrawerVars = () => {
+      const root = hubRootRef.current;
+      if (!root) return;
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const effective = clampDrawerSizesForViewport(sizesRef.current, vw);
+      root.style.setProperty('--left-drawer-width', `${effective.left}px`);
+      root.style.setProperty('--right-drawer-width', `${effective.right}px`);
+      root.style.setProperty('--bottom-drawer-height', `${effective.bottom}px`);
+    };
+    syncDrawerVars();
+    window.addEventListener('resize', syncDrawerVars);
+    return () => window.removeEventListener('resize', syncDrawerVars);
   }, []);
 
   const startResize = useCallback(
@@ -216,12 +252,14 @@ export const DockManager: React.FC = () => {
           rafId = null;
           const root = hubRootRef.current;
           if (!root) return;
+          const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+          const effective = clampDrawerSizesForViewport(sizesRef.current, vw);
           if (which === 'left') {
-            root.style.setProperty('--left-drawer-width', `${latestSize}px`);
+            root.style.setProperty('--left-drawer-width', `${effective.left}px`);
           } else if (which === 'right') {
-            root.style.setProperty('--right-drawer-width', `${latestSize}px`);
+            root.style.setProperty('--right-drawer-width', `${effective.right}px`);
           } else {
-            root.style.setProperty('--bottom-drawer-height', `${latestSize}px`);
+            root.style.setProperty('--bottom-drawer-height', `${effective.bottom}px`);
           }
         });
       };
@@ -230,7 +268,7 @@ export const DockManager: React.FC = () => {
         if (which === 'left') {
           applySize(clamp(initial.left + (ev.clientX - startX), 160, 520));
         } else if (which === 'right') {
-          applySize(clamp(initial.right - (ev.clientX - startX), 240, 680));
+          applySize(clamp(initial.right - (ev.clientX - startX), 220, 680));
         } else {
           applySize(clamp(initial.bottom - (ev.clientY - startY), 100, 600));
         }
@@ -429,6 +467,8 @@ export const DockManager: React.FC = () => {
     }
   };
 
+  const runningLoopCount = loopRuns.filter((r) => r.status === 'running').length;
+
   return (
     <div ref={hubRootRef} className="hub-root">
       <PresetsBar
@@ -452,9 +492,16 @@ export const DockManager: React.FC = () => {
             type="button"
             className={`activity-btn ${!leftCollapsed && activeLeftSection === 'loops' ? 'active' : ''}`}
             onClick={() => handleActivityClick('loops')}
-            title={t('activity.loops')}
+            title={
+              runningLoopCount > 0
+                ? `${t('activity.loops')} · ${runningLoopCount === 1 ? t('loops.runningBadgeSingle') : t('loops.runningBadgeMulti', { count: runningLoopCount })}`
+                : t('activity.loops')
+            }
           >
             <RepeatIcon size={17} />
+            {runningLoopCount > 0 && (
+              <span className="activity-badge-dot" aria-label={t('loops.runningBadgeSingle')} />
+            )}
           </button>
           <button
             type="button"

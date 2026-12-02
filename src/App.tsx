@@ -25,6 +25,9 @@ export const App: React.FC = () => {
   const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const hasRunningLoops = useWorkspaceStore((s) =>
+    s.loopRuns.some((r) => r.status === 'running')
+  );
 
   const [manualPath, setManualPath] = useState('');
   const [openError, setOpenError] = useState<string | null>(null);
@@ -153,6 +156,15 @@ export const App: React.FC = () => {
     refreshGitBranches,
     requestOpenPanel,
   ]);
+
+  // Safety refresh while a loop is actively running so elapsed/stage updates never stall
+  useEffect(() => {
+    if (!workspace || !hasRunningLoops) return;
+    const id = window.setInterval(() => {
+      void refreshLoopRuns();
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [workspace, hasRunningLoops, refreshLoopRuns]);
 
   const handleOpenPath = async (targetPath: string) => {
     const trimmed = targetPath.trim();

@@ -20,10 +20,15 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
   const workspace = useWorkspaceStore((s) => s.workspace);
   const zenMode = useWorkspaceStore((s) => s.zenMode);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
+  const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const closeWorkspace = useWorkspaceStore((s) => s.closeWorkspace);
   const toggleZenMode = useWorkspaceStore((s) => s.toggleZenMode);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
   const setPreviewLightboxOpen = useWorkspaceStore((s) => s.setPreviewLightboxOpen);
+  const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+
+  const runningRuns = loopRuns.filter((r) => r.status === 'running');
+  const firstRunning = runningRuns[0];
 
   const [presets, setPresets] = useState<string[]>([]);
 
@@ -70,6 +75,25 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
       </div>
 
       <div className="presets-bar-right">
+        {firstRunning && (
+          <button
+            type="button"
+            data-testid="running-loops-pill"
+            className="running-loops-pill"
+            onClick={() => requestOpenPanel('loops', 'Loops', { runId: firstRunning.run_id })}
+            title={`${firstRunning.title}${firstRunning.current_stage ? ` · ${firstRunning.current_stage}` : ''}`}
+          >
+            <span className="running-pulse-dot" aria-hidden="true" />
+            <span>
+              {runningRuns.length === 1
+                ? t('loops.runningBadgeSingle')
+                : t('loops.runningBadgeMulti', { count: runningRuns.length })}
+            </span>
+            {runningRuns.length === 1 && firstRunning.current_stage && (
+              <span className="running-pill-stage">· {firstRunning.current_stage}</span>
+            )}
+          </button>
+        )}
         {presets.length > 0 && (
           <select className="select-sm" defaultValue="" onChange={handleSelectPreset}>
             <option value="" disabled>
