@@ -258,7 +258,7 @@ export const App: React.FC = () => {
         <div className="welcome-card">
           <div className="welcome-header">
             <div className="welcome-top-row">
-              <span className="brand-mark">GAME DEV HUB</span>
+              <span className="brand-mark">Tchelvis Game Studio</span>
               <button
                 type="button"
                 className="btn-ghost-sm inline-icon-btn"

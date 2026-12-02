@@ -6,6 +6,7 @@ import { GitBranchIcon, PlusIcon } from './Icons';
 export const BranchSelector: React.FC = () => {
   const { t } = useI18n();
   const gitBranches = useWorkspaceStore((s) => s.gitBranches);
+  const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const switchGitBranch = useWorkspaceStore((s) => s.switchGitBranch);
   const createGitBranch = useWorkspaceStore((s) => s.createGitBranch);
   const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
@@ -19,14 +20,15 @@ export const BranchSelector: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Keep BrowserPanel child WebView hidden while dropdown is open
+  // Keep BrowserPanel child WebView hidden while dropdown is open and refresh branches
   useEffect(() => {
     if (!open) return;
+    void refreshGitBranches();
     incrementModalCount();
     return () => {
       decrementModalCount();
     };
-  }, [open, incrementModalCount, decrementModalCount]);
+  }, [open, refreshGitBranches, incrementModalCount, decrementModalCount]);
 
   useEffect(() => {
     if (!open) return;
@@ -77,6 +79,27 @@ export const BranchSelector: React.FC = () => {
     }
   };
 
+  const trimmedFilter = filter.trim();
+  const hasExactLocalMatch =
+    trimmedFilter.length > 0 && localBranches.some((b) => b.name === trimmedFilter);
+  const canQuickCreate = trimmedFilter.length > 0 && !hasExactLocalMatch;
+
+  const handleQuickCreate = async (branchName: string) => {
+    if (!branchName || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await createGitBranch(branchName);
+      setFilter('');
+      setCreating(false);
+      setOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     const clean = newBranchName.trim();
@@ -102,7 +125,13 @@ export const BranchSelector: React.FC = () => {
         className="btn-ghost-sm inline-icon-btn branch-trigger-btn"
         onClick={() => {
           setError(null);
-          setOpen((v) => !v);
+          if (open) {
+            setOpen(false);
+            setCreating(false);
+          } else {
+            setCreating(false);
+            setOpen(true);
+          }
         }}
         title={t('git.branchTooltip')}
       >
@@ -113,6 +142,26 @@ export const BranchSelector: React.FC = () => {
             {gitBranches.dirty_files_count}
           </span>
         )}
+        <span className="branch-caret" aria-hidden="true">▾</span>
+      </button>
+
+      <button
+        type="button"
+        className="btn-ghost-sm inline-icon-btn branch-quick-create-btn"
+        onClick={() => {
+          setError(null);
+          if (open && creating) {
+            setOpen(false);
+            setCreating(false);
+          } else {
+            setCreating(true);
+            setOpen(true);
+          }
+        }}
+        aria-label={t('git.newBranch')}
+        title={t('git.newBranch')}
+      >
+        <PlusIcon size={12} />
       </button>
 
       {open && (
@@ -124,30 +173,44 @@ export const BranchSelector: React.FC = () => {
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder={t('git.filterBranches')}
-              autoFocus
+              autoFocus={!creating}
             />
           </div>
 
           {error && <div className="branch-popover-error">{error}</div>}
 
           <div className="branch-list">
-            {localBranches.length === 0 ? (
+            {localBranches.length === 0 && !canQuickCreate ? (
               <div className="branch-empty">{t('git.noBranches')}</div>
             ) : (
-              localBranches.map((b) => (
-                <button
-                  key={b.name}
-                  type="button"
-                  className={`branch-item ${b.is_current ? 'active' : ''}`}
-                  disabled={busy}
-                  onClick={() => void handleSwitch(b.name)}
-                >
-                  <span className="branch-item-name">{b.name}</span>
-                  {b.last_commit_short && (
-                    <code className="branch-item-sha">{b.last_commit_short}</code>
-                  )}
-                </button>
-              ))
+              <>
+                {localBranches.map((b) => (
+                  <button
+                    key={b.name}
+                    type="button"
+                    className={`branch-item ${b.is_current ? 'active' : ''}`}
+                    disabled={busy}
+                    onClick={() => void handleSwitch(b.name)}
+                  >
+                    <span className="branch-item-name">{b.name}</span>
+                    {b.last_commit_short && (
+                      <code className="branch-item-sha">{b.last_commit_short}</code>
+                    )}
+                  </button>
+                ))}
+                {canQuickCreate && (
+                  <button
+                    type="button"
+                    className="branch-item branch-quick-create-item"
+                    disabled={busy}
+                    onClick={() => void handleQuickCreate(trimmedFilter)}
+                  >
+                    <span className="branch-item-name">
+                      {`+ ${t('git.create')} "${trimmedFilter}"`}
+                    </span>
+                  </button>
+                )}
+              </>
             )}
           </div>
 

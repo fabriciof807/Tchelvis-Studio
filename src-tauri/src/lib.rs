@@ -36,8 +36,8 @@ use types::{
     GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopRunState,
     LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult, PiAuthCheckResult,
     PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
-    RecentWorkspace, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
-    WorkspaceInfo, WriteMarkdownResult,
+    RecentWorkspace, TchelvisLoopSyncStatus, UpdateApplyResult, UpdateCheckResult,
+    UpdateKanbanCardRequest, WorkspaceInfo, WriteMarkdownResult,
 };
 
 const MAX_BINARY_ASSET_CACHE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
@@ -514,6 +514,31 @@ pub fn cmd_publish_lens(
 pub fn cmd_list_loop_workflows(state: &AppStateInner) -> Result<Vec<LoopWorkflowInfo>, String> {
     let root = state.active_root()?;
     state.tchelvis.list_workflows(&root)
+}
+
+pub fn cmd_sync_tchelvis_loops(
+    state: &AppStateInner,
+    auto_update: bool,
+) -> Result<TchelvisLoopSyncStatus, String> {
+    let root = state
+        .workspace_root
+        .lock()
+        .map_err(|_| "workspace_root mutex poisoned".to_string())?
+        .clone();
+    let has_running_loops = if let Some(ref ws_root) = root {
+        let mut cache = state
+            .loop_state_cache
+            .lock()
+            .map_err(|_| "loop_state_cache poisoned".to_string())?;
+        list_loop_runs(ws_root, &mut cache)
+            .map(|runs| runs.iter().any(|r| r.status == "running"))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    state
+        .tchelvis
+        .sync_tchelvis_loops(root.as_deref(), auto_update, has_running_loops)
 }
 
 pub fn cmd_create_loop_workflow(
@@ -1223,6 +1248,17 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn sync_tchelvis_loops(
+        state: State<'_, AppState>,
+        auto_update: Option<bool>,
+    ) -> Result<TchelvisLoopSyncStatus, String> {
+        run_blocking(&state, move |s| {
+            cmd_sync_tchelvis_loops(s, auto_update.unwrap_or(true))
+        })
+        .await
+    }
+
+    #[tauri::command]
     pub async fn check_loop(
         state: State<'_, AppState>,
         workflow: String,
@@ -1726,6 +1762,7 @@ mod desktop_ipc {
                 read_lens_html,
                 publish_lens,
                 list_loop_workflows,
+                sync_tchelvis_loops,
                 check_loop,
                 list_loop_runs,
                 read_loop_report,

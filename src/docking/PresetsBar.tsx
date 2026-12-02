@@ -55,16 +55,16 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
   return (
     <header className="presets-bar">
       <div className="presets-bar-left">
-        <span className="brand-mark">GAME DEV HUB</span>
+        <span className="brand-mark">Tchelvis Game Studio</span>
         {workspace && (
           <>
             <span className="workspace-pill" title={workspace.root_path}>
               {workspace.name}
             </span>
+            <BranchSelector />
             {workspace.project_config && (
               <span className="engine-pill">{workspace.project_config.engine}</span>
             )}
-            <BranchSelector />
           </>
         )}
       </div>

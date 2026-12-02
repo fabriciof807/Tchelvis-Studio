@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Game Dev Hub",
+  "productName": "Tchelvis Game Studio",
   "version": "0.4.0",
   "identifier": "com.gamedevhub.app",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Game Dev Hub",
+        "title": "Tchelvis Game Studio",
         "width": 1440,
         "height": 900,
         "minWidth": 960,
