@@ -60,10 +60,28 @@ export interface LoopRunState {
   engine_pid?: number | null;
 }
 
+export interface LoopWorkflowStageInfo {
+  id: string;
+  role: string;
+  edits?: boolean;
+  verdict_gate?: boolean;
+  default_model?: string | null;
+  model_source?: string | null;
+}
+
 export interface LoopWorkflowInfo {
   name: string;
   source: string;
   description: string;
+  stages?: LoopWorkflowStageInfo[];
+}
+
+export interface LoopWorkflowDetails {
+  workflow: LoopWorkflowInfo;
+  models_configured: boolean;
+  pending_confirmation: boolean;
+  warnings: string[];
+  raw_models_output: string;
 }
 
 export interface LoopCheckResult {
@@ -526,21 +544,41 @@ const mockWorkflows: LoopWorkflowInfo[] = [
     name: 'fast-worker-reviewer',
     source: 'preset',
     description: 'Implementa e revisa em ciclo rápido',
+    stages: [
+      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+    ],
   },
   {
     name: 'designer-worker-reviewer',
     source: 'preset',
     description: 'Projeta a solução, implementa e revisa antes de aprovar',
+    stages: [
+      { id: 'design', role: 'designer', edits: false, verdict_gate: false },
+      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+    ],
   },
   {
     name: 'worker-reviewer-critic',
     source: 'preset',
     description: 'Implementa, revisa e audita antes de aprovar',
+    stages: [
+      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'review', role: 'reviewer', edits: false, verdict_gate: false },
+      { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
+    ],
   },
   {
     name: 'planner-worker-tester-critic',
     source: 'preset',
     description: 'Planeja, implementa, testa e audita antes de aprovar',
+    stages: [
+      { id: 'plan', role: 'planner', edits: false, verdict_gate: false },
+      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'test', role: 'tester', edits: true, verdict_gate: false },
+      { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
+    ],
   },
 ];
 
@@ -984,6 +1022,33 @@ export const ipc = {
     return [...mockWorkflows];
   },
 
+  async inspectLoopWorkflow(workflow: string): Promise<LoopWorkflowDetails> {
+    if (isTauriEnv()) {
+      return invoke<LoopWorkflowDetails>('inspect_loop_workflow', { workflow });
+    }
+    const found = mockWorkflows.find((w) => w.name === workflow) ?? {
+      name: workflow,
+      source: 'preset',
+      description: '',
+      stages: [],
+    };
+    const stages = found.stages ?? [];
+    return {
+      workflow: { ...found, stages: stages.map((s) => ({ ...s })) },
+      models_configured: stages.length > 0 && stages.every((s) => Boolean(s.default_model)),
+      pending_confirmation: false,
+      warnings: [],
+      raw_models_output: '',
+    };
+  },
+
+  async confirmLoopModels(workflow: string): Promise<string> {
+    if (isTauriEnv()) {
+      return invoke<string>('confirm_loop_models', { workflow });
+    }
+    return `Confirmed models for '${workflow}' (mock).`;
+  },
+
   async createLoopWorkflow(
     name: string,
     stages: string[],
@@ -1008,24 +1073,47 @@ export const ipc = {
         throw new Error(`Invalid stage name '${st}'`);
       }
     }
+    const lastStage = stages[stages.length - 1];
+    if (lastStage !== 'reviewer' && lastStage !== 'critic') {
+      throw new Error(
+        `Invalid ending stage '${lastStage}': last stage must be a verdict gate (reviewer or critic)`
+      );
+    }
     if (mockWorkflows.some((w) => w.name === cleanName)) {
       throw new Error(`Workflow '${cleanName}' already exists`);
     }
+    const roleCounts = new Map<string, number>();
+    const stageInfos: LoopWorkflowStageInfo[] = stages.map((role) => {
+      const nextCount = (roleCounts.get(role) ?? 0) + 1;
+      roleCounts.set(role, nextCount);
+      return {
+        id: nextCount === 1 ? role : `${role}-${nextCount}`,
+        role,
+        edits: role === 'worker' || role === 'tester',
+        verdict_gate: role === 'reviewer' || role === 'critic',
+      };
+    });
     const info: LoopWorkflowInfo = {
       name: cleanName,
       source: 'local',
       description: description?.trim() || `Project-local workflow (${stages.join(' -> ')})`,
+      stages: stageInfos,
     };
     mockWorkflows.push(info);
     emitMockEvent('loops://updated', null);
     return info;
   },
 
-  async checkLoop(workflow: string, useOverrides: string[] = []): Promise<LoopCheckResult> {
+  async checkLoop(
+    workflow: string,
+    useOverrides: string[] = [],
+    live = false
+  ): Promise<LoopCheckResult> {
     if (isTauriEnv()) {
       return invoke<LoopCheckResult>('check_loop', {
         workflow,
         useOverrides: useOverrides.length > 0 ? useOverrides : null,
+        live,
       });
     }
     return {
@@ -1033,7 +1121,7 @@ export const ipc = {
       tchelvis_available: true,
       auto_approve_enabled: true,
       workflow,
-      output: `Workflow '${workflow}' válido (mock). Overrides: ${useOverrides.join(', ') || 'padrão'}.`,
+      output: `Workflow '${workflow}' válido (mock${live ? ' --live' : ''}). Overrides: ${useOverrides.join(', ') || 'padrão'}.`,
     };
   },
 

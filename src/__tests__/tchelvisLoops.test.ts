@@ -27,6 +27,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       oneShotAttachments: [],
       pendingPanelRequest: null,
       previewStatus: null,
+      piSetupStatus: null,
       isSendingChat: false,
       locale: 'pt-BR',
     });
@@ -253,5 +254,125 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     checkMergeSpy.mockRestore();
     mergeSpy.mockRestore();
     listRunsSpy.mockRestore();
+  });
+
+  it('inspects workflow stages, supports live check & confirm models, and validates verdict-gate last stage', async () => {
+    const details = await ipc.inspectLoopWorkflow('planner-worker-tester-critic');
+    expect(details.workflow.stages?.map((s) => s.id)).toEqual([
+      'plan',
+      'implement',
+      'test',
+      'audit',
+    ]);
+    expect(details.workflow.stages?.[3]?.verdict_gate).toBe(true);
+
+    await expect(
+      ipc.createLoopWorkflow('bad-ending-wf', ['planner', 'worker', 'tester'])
+    ).rejects.toThrow();
+
+    const created = await ipc.createLoopWorkflow('custom-staged-wf', [
+      'planner',
+      'worker',
+      'worker',
+      'reviewer',
+    ]);
+    expect(created.stages?.map((s) => s.id)).toEqual([
+      'planner',
+      'worker',
+      'worker-2',
+      'reviewer',
+    ]);
+
+    const liveCheck = await ipc.checkLoop('custom-staged-wf', ['worker=pi:opencode-go/deepseek-v4.1-flash'], true);
+    expect(liveCheck.ok).toBe(true);
+    expect(liveCheck.output).toContain('--live');
+
+    const confirmMsg = await ipc.confirmLoopModels('custom-staged-wf');
+    expect(confirmMsg).toContain('custom-staged-wf');
+  });
+
+  it('dispatches /loop with stage-specific overrides and omits stages with configured defaults', async () => {
+    const mockRun: LoopRunState = {
+      run_id: '20261202-010000-plan',
+      workflow: 'planner-worker-tester-critic',
+      title: 'Adicionar testes de colisão',
+      status: 'running',
+      raw_status: 'RUNNING',
+      branch: 'loop/planner-worker-tester-critic-20261202-010000-plan',
+      worktree_path: null,
+      current_stage: 'plan',
+      current_cycle: 1,
+      max_cycles: 3,
+      created_at: '2026-12-02T01:00:00Z',
+      updated_at: '2026-12-02T01:00:00Z',
+      stages: [],
+      files: [],
+    };
+
+    useWorkspaceStore.setState({
+      piSetupStatus: {
+        pi_available: true,
+        pi_bin: 'pi',
+        first_run_completed: true,
+        needs_setup: false,
+        active_provider: 'anthropic',
+        active_model: 'claude-sonnet-4-5',
+        provider_ready: true,
+        configured_providers: ['anthropic'],
+        providers: [],
+        available_models: ['claude-sonnet-4-5'],
+      },
+    });
+
+    const inspectSpy = vi.spyOn(ipc, 'inspectLoopWorkflow').mockResolvedValueOnce({
+      workflow: {
+        name: 'planner-worker-tester-critic',
+        source: 'preset',
+        description: '',
+        stages: [
+          {
+            id: 'plan',
+            role: 'planner',
+            edits: false,
+            verdict_gate: false,
+            default_model: 'claude:sonnet',
+            model_source: 'global',
+          },
+          { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          { id: 'test', role: 'tester', edits: true, verdict_gate: false },
+          { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
+        ],
+      },
+      models_configured: false,
+      pending_confirmation: false,
+      warnings: [],
+      raw_models_output: '',
+    });
+    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop').mockResolvedValueOnce(mockRun);
+    const listSpy = vi.spyOn(ipc, 'listLoopRuns').mockResolvedValueOnce([mockRun]);
+
+    await useWorkspaceStore
+      .getState()
+      .sendChatMessage('/loop --workflow planner-worker-tester-critic Adicionar testes de colisão');
+
+    expect(inspectSpy).toHaveBeenCalledWith('planner-worker-tester-critic');
+    expect(dispatchSpy).toHaveBeenCalledWith(
+      'planner-worker-tester-critic',
+      'Adicionar testes de colisão',
+      'Adicionar testes de colisão',
+      {
+        from_head: true,
+        max_cycles: 3,
+        use_overrides: [
+          'implement=pi:anthropic/claude-sonnet-4-5',
+          'test=pi:anthropic/claude-sonnet-4-5',
+          'audit=pi:anthropic/claude-sonnet-4-5',
+        ],
+      }
+    );
+
+    inspectSpy.mockRestore();
+    dispatchSpy.mockRestore();
+    listSpy.mockRestore();
   });
 });

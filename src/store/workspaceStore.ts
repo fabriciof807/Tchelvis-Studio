@@ -765,6 +765,37 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (loopCmd) {
       const turnId = `loop-turn-${Date.now()}`;
       const toolId = `loop-tool-${Date.now()}`;
+      const piSetup = get().piSetupStatus;
+      const activePiSpec =
+        piSetup?.provider_ready && piSetup.active_provider && piSetup.active_model
+          ? `pi:${piSetup.active_provider}/${piSetup.active_model}`
+          : null;
+
+      const inspected = await ipc.inspectLoopWorkflow(loopCmd.workflow).catch(() => null);
+      const stages = inspected?.workflow.stages ?? [];
+      let useOverrides: string[] = [];
+      if (stages.length > 0) {
+        useOverrides = stages
+          .filter((stage) => !stage.default_model)
+          .map((stage) => {
+            const isGate =
+              Boolean(stage.verdict_gate) ||
+              stage.role === 'reviewer' ||
+              stage.role === 'critic';
+            const fallbackModel =
+              activePiSpec ??
+              (isGate
+                ? 'pi:opencode-go/hy4-flash-free'
+                : 'pi:opencode-go/deepseek-v4.1-flash');
+            return `${stage.id}=${fallbackModel}`;
+          });
+      } else if (loopCmd.workflow === 'fast-worker-reviewer') {
+        useOverrides = [
+          `implement=${activePiSpec ?? 'pi:opencode-go/deepseek-v4.1-flash'}`,
+          `review=${activePiSpec ?? 'pi:opencode-go/hy4-flash-free'}`,
+        ];
+      }
+
       const dispatchArgs = {
         workflow: loopCmd.workflow,
         title: loopCmd.title,
@@ -772,10 +803,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         options: {
           from_head: true,
           max_cycles: 3,
-          use_overrides: [
-            'implement=pi:opencode-go/deepseek-v4.1-flash',
-            'review=pi:opencode-go/hy4-flash-free',
-          ],
+          use_overrides: useOverrides,
         },
       };
       const runningTool: PiToolCall = {
