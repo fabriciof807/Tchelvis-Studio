@@ -1,12 +1,12 @@
 use crate::fs_watcher::{format_epoch_ms_rfc3339, parse_loop_run_state};
 use crate::types::{
     AmbientEnvelope, DispatchLoopOptions, LensInfo, LoopCheckResult, LoopRunState, LoopStage,
-    LoopWorkflowInfo, PiAuthCheckResult, PiConfigureProviderRequest, PiProviderCatalogEntry,
-    PiSetupStatus, PiToolCall, PiTurnAck,
+    LoopWorkflowDetails, LoopWorkflowInfo, LoopWorkflowStageInfo, PiAuthCheckResult,
+    PiConfigureProviderRequest, PiProviderCatalogEntry, PiSetupStatus, PiToolCall, PiTurnAck,
 };
 use crate::workspace::{canonicalize_in_workspace, config_dir, current_socket_path, sha256_hex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -1479,7 +1479,10 @@ const SUPPORTED_LOOP_STAGES: &[&str] = &[
     "critic",
 ];
 
-/// Validates that `stages` is non-empty and each stage is a supported tchelvis role matching `^[a-z0-9_-]+$`.
+const VERDICT_GATE_ROLES: &[&str] = &["reviewer", "critic"];
+
+/// Validates that `stages` is non-empty, each stage is a supported tchelvis role,
+/// and the last stage is a verdict gate (`reviewer` or `critic`).
 pub fn validate_workflow_stages(stages: &[String]) -> Result<(), String> {
     if stages.is_empty() {
         return Err("workflow must have at least one stage".to_string());
@@ -1493,6 +1496,13 @@ pub fn validate_workflow_stages(stages: &[String]) -> Result<(), String> {
             return Err(format!(
                 "invalid workflow stage '{stage}': expected one of {}",
                 SUPPORTED_LOOP_STAGES.join(", ")
+            ));
+        }
+    }
+    if let Some(last) = stages.last() {
+        if !VERDICT_GATE_ROLES.contains(&last.as_str()) {
+            return Err(format!(
+                "invalid workflow ending stage '{last}': last stage must be a verdict gate (reviewer or critic)"
             ));
         }
     }
@@ -1536,12 +1546,101 @@ pub fn validate_loop_run_id(run_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn scan_local_workflows(workspace_root: &Path) -> Vec<LoopWorkflowInfo> {
-    let dir = workspace_root.join(".loops/workflows");
-    let Ok(entries) = fs::read_dir(&dir) else {
+fn role_default_edits(role: &str) -> bool {
+    matches!(role, "worker" | "tester")
+}
+
+fn role_default_verdict_gate(role: &str) -> bool {
+    matches!(role, "reviewer" | "critic")
+}
+
+fn derive_stage_ids(roles: &[String]) -> Vec<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut ids = Vec::with_capacity(roles.len());
+    for role in roles {
+        let count = counts.entry(role.clone()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            ids.push(role.clone());
+        } else {
+            ids.push(format!("{role}-{count}"));
+        }
+    }
+    ids
+}
+
+fn parse_workflow_toml(path: &Path, stem: &str, source: &str) -> LoopWorkflowInfo {
+    let mut name = stem.to_string();
+    let mut description = String::new();
+    let mut stages = Vec::new();
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
+            if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
+                if !n.trim().is_empty() {
+                    name = n.trim().to_string();
+                }
+            }
+            if let Some(d) = val.get("description").and_then(|v| v.as_str()) {
+                description = d.trim().to_string();
+            }
+            if let Some(arr) = val.get("stages").and_then(|v| v.as_array()) {
+                let mut role_counts: HashMap<String, usize> = HashMap::new();
+                for item in arr {
+                    let Some(tbl) = item.as_table() else {
+                        continue;
+                    };
+                    let role = tbl
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "worker".to_string());
+                    let count = role_counts.entry(role.clone()).or_insert(0);
+                    *count += 1;
+                    let fallback_id = if *count == 1 {
+                        role.clone()
+                    } else {
+                        format!("{role}-{count}")
+                    };
+                    let id = tbl
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_id);
+                    let edits = tbl
+                        .get("edits")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| role_default_edits(&role));
+                    let verdict_gate = tbl
+                        .get("verdict_gate")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| role_default_verdict_gate(&role));
+                    stages.push(LoopWorkflowStageInfo {
+                        id,
+                        role,
+                        edits,
+                        verdict_gate,
+                        default_model: None,
+                        model_source: None,
+                    });
+                }
+            }
+        }
+    }
+    LoopWorkflowInfo {
+        name,
+        source: source.to_string(),
+        description,
+        stages,
+    }
+}
+
+fn scan_workflows_in_dir(dir: &Path, source: &str) -> Vec<LoopWorkflowInfo> {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut local = Vec::new();
+    let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
@@ -1553,40 +1652,93 @@ fn scan_local_workflows(workspace_root: &Path) -> Vec<LoopWorkflowInfo> {
         if validate_workflow_name(stem).is_err() {
             continue;
         }
-        let mut name = stem.to_string();
-        let mut description = String::new();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
-                if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
-                    if !n.trim().is_empty() {
-                        name = n.trim().to_string();
-                    }
-                }
-                if let Some(d) = val.get("description").and_then(|v| v.as_str()) {
-                    description = d.trim().to_string();
-                }
-            }
-        }
-        local.push(LoopWorkflowInfo {
-            name,
-            source: "local".to_string(),
-            description,
-        });
+        found.push(parse_workflow_toml(&path, stem, source));
     }
-    local.sort_by(|a, b| a.name.cmp(&b.name));
-    local
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
 }
 
-fn merge_workflows_with_local(
-    mut base: Vec<LoopWorkflowInfo>,
+fn scan_local_workflows(workspace_root: &Path) -> Vec<LoopWorkflowInfo> {
+    scan_workflows_in_dir(&workspace_root.join(".loops/workflows"), "local")
+}
+
+fn scan_global_workflows() -> Vec<LoopWorkflowInfo> {
+    let Ok(home) = std::env::var("HOME") else {
+        return Vec::new();
+    };
+    if home.trim().is_empty() {
+        return Vec::new();
+    }
+    scan_workflows_in_dir(
+        &PathBuf::from(home).join(".config/tchelvis/loops/workflows"),
+        "global",
+    )
+}
+
+fn preset_stages(name: &str) -> Vec<LoopWorkflowStageInfo> {
+    let make = |id: &str, role: &str, edits: bool, verdict_gate: bool| LoopWorkflowStageInfo {
+        id: id.to_string(),
+        role: role.to_string(),
+        edits,
+        verdict_gate,
+        default_model: None,
+        model_source: None,
+    };
+    match name {
+        "fast-worker-reviewer" => vec![
+            make("implement", "worker", true, false),
+            make("review", "reviewer", false, true),
+        ],
+        "designer-worker-reviewer" => vec![
+            make("design", "designer", false, false),
+            make("implement", "worker", true, false),
+            make("review", "reviewer", false, true),
+        ],
+        "worker-reviewer-critic" => vec![
+            make("implement", "worker", true, false),
+            make("review", "reviewer", false, false),
+            make("audit", "critic", false, true),
+        ],
+        "planner-worker-tester-critic" => vec![
+            make("plan", "planner", false, false),
+            make("implement", "worker", true, false),
+            make("test", "tester", true, false),
+            make("audit", "critic", false, true),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn merge_workflows_with_priority(
+    base: Vec<LoopWorkflowInfo>,
+    global: Vec<LoopWorkflowInfo>,
     local: Vec<LoopWorkflowInfo>,
 ) -> Vec<LoopWorkflowInfo> {
-    for lw in local {
-        if !base.iter().any(|w| w.name == lw.name) {
-            base.push(lw);
+    let mut merged: Vec<LoopWorkflowInfo> = base
+        .into_iter()
+        .map(|mut wf| {
+            if wf.stages.is_empty() {
+                wf.stages = preset_stages(&wf.name);
+            }
+            wf
+        })
+        .collect();
+
+    let apply_overlay = |list: &mut Vec<LoopWorkflowInfo>, overlay: Vec<LoopWorkflowInfo>, override_existing: bool| {
+        for item in overlay {
+            if let Some(pos) = list.iter().position(|w| w.name == item.name) {
+                if override_existing || list[pos].stages.is_empty() {
+                    list[pos] = item;
+                }
+            } else {
+                list.push(item);
+            }
         }
-    }
-    base
+    };
+
+    apply_overlay(&mut merged, global, true);
+    apply_overlay(&mut merged, local, true);
+    merged
 }
 
 fn default_preset_workflows() -> Vec<LoopWorkflowInfo> {
@@ -1595,21 +1747,25 @@ fn default_preset_workflows() -> Vec<LoopWorkflowInfo> {
             name: "fast-worker-reviewer".to_string(),
             source: "preset".to_string(),
             description: "Implementa e revisa em ciclo rápido".to_string(),
+            stages: preset_stages("fast-worker-reviewer"),
         },
         LoopWorkflowInfo {
             name: "designer-worker-reviewer".to_string(),
             source: "preset".to_string(),
             description: "Projeta a solução, implementa e revisa antes de aprovar".to_string(),
+            stages: preset_stages("designer-worker-reviewer"),
         },
         LoopWorkflowInfo {
             name: "worker-reviewer-critic".to_string(),
             source: "preset".to_string(),
             description: "Implementa, revisa e audita antes de aprovar".to_string(),
+            stages: preset_stages("worker-reviewer-critic"),
         },
         LoopWorkflowInfo {
             name: "planner-worker-tester-critic".to_string(),
             source: "preset".to_string(),
             description: "Planeja, implementa, testa e audita antes de aprovar".to_string(),
+            stages: preset_stages("planner-worker-tester-critic"),
         },
     ]
 }
@@ -1638,7 +1794,10 @@ fn parse_workflow_list_output(stdout: &str) -> Vec<LoopWorkflowInfo> {
                 let close_idx = open_idx + 1 + close_rel;
                 let src = rest_part[open_idx + 1..close_idx].trim();
                 if !src.is_empty() {
-                    source = src.to_string();
+                    source = match src {
+                        "projeto" => "local".to_string(),
+                        other => other.to_string(),
+                    };
                 }
                 let after = rest_part[close_idx + 1..].trim();
                 description = after
@@ -1651,9 +1810,79 @@ fn parse_workflow_list_output(stdout: &str) -> Vec<LoopWorkflowInfo> {
             name: name_part.to_string(),
             source,
             description,
+            stages: preset_stages(name_part),
         });
     }
     workflows
+}
+
+fn parse_loop_models_output(output: &str, workflow: &mut LoopWorkflowInfo) -> (bool, bool, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut pending_confirmation = false;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("confirmação pendente") || lower.contains("confirmacao pendente") {
+            pending_confirmation = true;
+            continue;
+        }
+        if lower.starts_with("modelos efetivos") {
+            continue;
+        }
+
+        // Missing-default error line:
+        // "Erro: etapa 'plan': provider ausente e sem padrão em [defaults.planner] para o role 'planner'"
+        let cleaned_err = trimmed.strip_prefix("Erro:").map(str::trim).unwrap_or(trimmed);
+        if cleaned_err.starts_with("etapa '") {
+            warnings.push(cleaned_err.to_string());
+            continue;
+        }
+        if trimmed.starts_with("Erro:") {
+            warnings.push(cleaned_err.to_string());
+            continue;
+        }
+
+        // Resolved stage line:
+        // "<stage_id> (<role>): <cli:model> — origem: <source>"
+        if let Some((left, right)) = trimmed.split_once("):") {
+            if let Some((stage_id_part, role_part)) = left.split_once('(') {
+                let stage_id = stage_id_part.trim();
+                let role = role_part.trim();
+                let right_trimmed = right.trim();
+                let (model_part, source_part) = if let Some((m, s)) = right_trimmed.split_once("— origem:") {
+                    (m.trim(), Some(s.trim().to_string()))
+                } else if let Some((m, s)) = right_trimmed.split_once("- origem:") {
+                    (m.trim(), Some(s.trim().to_string()))
+                } else {
+                    (right_trimmed, None)
+                };
+                if !stage_id.is_empty() && !model_part.is_empty() {
+                    if let Some(existing) = workflow.stages.iter_mut().find(|s| s.id == stage_id) {
+                        existing.default_model = Some(model_part.to_string());
+                        existing.model_source = source_part;
+                    } else {
+                        workflow.stages.push(LoopWorkflowStageInfo {
+                            id: stage_id.to_string(),
+                            role: role.to_string(),
+                            edits: role_default_edits(role),
+                            verdict_gate: role_default_verdict_gate(role),
+                            default_model: Some(model_part.to_string()),
+                            model_source: source_part,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let models_configured = !workflow.stages.is_empty()
+        && workflow.stages.iter().all(|s| s.default_model.is_some())
+        && warnings.is_empty();
+    (models_configured, pending_confirmation, warnings)
 }
 
 fn detect_auto_approve_status(output: &str) -> Option<bool> {
@@ -1757,6 +1986,13 @@ fn try_detect_started_run(
 /// Adapter boundary for `tchelvis loop`.
 pub trait TchelvisAdapter: Send + Sync {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String>;
+    fn inspect_workflow(
+        &self,
+        workspace_root: &Path,
+        workflow: &str,
+    ) -> Result<LoopWorkflowDetails, String>;
+    fn confirm_workflow_models(&self, workspace_root: &Path, workflow: &str)
+        -> Result<String, String>;
     fn create_workflow(
         &self,
         workspace_root: &Path,
@@ -1769,6 +2005,7 @@ pub trait TchelvisAdapter: Send + Sync {
         workspace_root: &Path,
         workflow: &str,
         use_overrides: &[String],
+        live: bool,
     ) -> Result<LoopCheckResult, String>;
     fn dispatch_loop(
         &self,
@@ -1790,8 +2027,13 @@ pub struct DefaultTchelvisAdapter {
 impl TchelvisAdapter for DefaultTchelvisAdapter {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String> {
         let local = scan_local_workflows(workspace_root);
+        let global = scan_global_workflows();
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
-            return Ok(merge_workflows_with_local(default_preset_workflows(), local));
+            return Ok(merge_workflows_with_priority(
+                default_preset_workflows(),
+                global,
+                local,
+            ));
         };
         let out = Command::new(bin_path)
             .current_dir(workspace_root)
@@ -1801,13 +2043,111 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             Ok(output) if output.status.success() => {
                 let parsed = parse_workflow_list_output(&String::from_utf8_lossy(&output.stdout));
                 if parsed.is_empty() {
-                    Ok(merge_workflows_with_local(default_preset_workflows(), local))
+                    Ok(merge_workflows_with_priority(
+                        default_preset_workflows(),
+                        global,
+                        local,
+                    ))
                 } else {
-                    Ok(merge_workflows_with_local(parsed, local))
+                    Ok(merge_workflows_with_priority(parsed, global, local))
                 }
             }
-            _ => Ok(merge_workflows_with_local(default_preset_workflows(), local)),
+            _ => Ok(merge_workflows_with_priority(
+                default_preset_workflows(),
+                global,
+                local,
+            )),
         }
+    }
+
+    fn inspect_workflow(
+        &self,
+        workspace_root: &Path,
+        workflow: &str,
+    ) -> Result<LoopWorkflowDetails, String> {
+        validate_workflow_name(workflow)?;
+        let workflows = self.list_workflows(workspace_root)?;
+        let mut wf = workflows
+            .into_iter()
+            .find(|w| w.name == workflow)
+            .unwrap_or_else(|| LoopWorkflowInfo {
+                name: workflow.to_string(),
+                source: "preset".to_string(),
+                description: String::new(),
+                stages: preset_stages(workflow),
+            });
+
+        let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
+            return Ok(LoopWorkflowDetails {
+                workflow: wf,
+                models_configured: false,
+                pending_confirmation: false,
+                warnings: vec!["tchelvis binary not found in $PATH".to_string()],
+                raw_models_output: String::new(),
+            });
+        };
+
+        let out = Command::new(bin_path)
+            .current_dir(workspace_root)
+            .args(["loop", "models", workflow])
+            .output()
+            .map_err(|e| format!("failed to run tchelvis loop models: {e}"))?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+            (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+            (false, true) => stdout.trim().to_string(),
+            (true, false) => stderr.trim().to_string(),
+            (true, true) => String::new(),
+        };
+        let (models_configured, pending_confirmation, warnings) =
+            parse_loop_models_output(&combined, &mut wf);
+
+        Ok(LoopWorkflowDetails {
+            workflow: wf,
+            models_configured,
+            pending_confirmation,
+            warnings,
+            raw_models_output: combined,
+        })
+    }
+
+    fn confirm_workflow_models(
+        &self,
+        workspace_root: &Path,
+        workflow: &str,
+    ) -> Result<String, String> {
+        validate_workflow_name(workflow)?;
+        let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
+            return Err("tchelvis binary not found in $PATH".to_string());
+        };
+        let out = Command::new(bin_path)
+            .current_dir(workspace_root)
+            .args(["loop", "models", "confirm", workflow])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to run tchelvis loop models confirm: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+            (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
+            (false, true) => stdout.trim().to_string(),
+            (true, false) => stderr.trim().to_string(),
+            (true, true) => String::new(),
+        };
+        if !out.status.success() {
+            return Err(if combined.is_empty() {
+                format!("tchelvis loop models confirm failed with {}", out.status)
+            } else {
+                combined
+            });
+        }
+        Ok(if combined.is_empty() {
+            format!("Confirmed models for '{workflow}'.")
+        } else {
+            combined
+        })
     }
 
     fn create_workflow(
@@ -1876,11 +2216,20 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             let mut root_table = toml::map::Map::new();
             root_table.insert("name".to_string(), toml::Value::String(name.to_string()));
             root_table.insert("description".to_string(), toml::Value::String(desc_value));
+            let stage_ids = derive_stage_ids(stages);
             let stage_tables: Vec<toml::Value> = stages
                 .iter()
-                .map(|s| {
+                .zip(stage_ids.iter())
+                .map(|(role, id)| {
                     let mut tbl = toml::map::Map::new();
-                    tbl.insert("role".to_string(), toml::Value::String(s.clone()));
+                    tbl.insert("id".to_string(), toml::Value::String(id.clone()));
+                    tbl.insert("role".to_string(), toml::Value::String(role.clone()));
+                    if role_default_edits(role) {
+                        tbl.insert("edits".to_string(), toml::Value::Boolean(true));
+                    }
+                    if role_default_verdict_gate(role) {
+                        tbl.insert("verdict_gate".to_string(), toml::Value::Boolean(true));
+                    }
                     toml::Value::Table(tbl)
                 })
                 .collect();
@@ -1891,11 +2240,33 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 .map_err(|e| format!("failed to write {rel_path}: {e}"))?;
         }
 
+        if abs_path.exists() {
+            let mut parsed = parse_workflow_toml(&abs_path, name, "local");
+            if let Some(desc) = trimmed_desc {
+                parsed.description = desc;
+            }
+            return Ok(parsed);
+        }
+
+        let stage_ids = derive_stage_ids(stages);
+        let stage_infos = stages
+            .iter()
+            .zip(stage_ids.iter())
+            .map(|(role, id)| LoopWorkflowStageInfo {
+                id: id.clone(),
+                role: role.clone(),
+                edits: role_default_edits(role),
+                verdict_gate: role_default_verdict_gate(role),
+                default_model: None,
+                model_source: None,
+            })
+            .collect();
         let final_desc = trimmed_desc.unwrap_or_else(|| stages.join(" -> "));
         Ok(LoopWorkflowInfo {
             name: name.to_string(),
             source: "local".to_string(),
             description: final_desc,
+            stages: stage_infos,
         })
     }
 
@@ -1904,6 +2275,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         workspace_root: &Path,
         workflow: &str,
         use_overrides: &[String],
+        live: bool,
     ) -> Result<LoopCheckResult, String> {
         validate_workflow_name(workflow)?;
         for entry in use_overrides {
@@ -1925,6 +2297,9 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             "check".to_string(),
             workflow.to_string(),
         ];
+        if live {
+            args.push("--live".to_string());
+        }
         for entry in use_overrides {
             args.push("--use".to_string());
             args.push(entry.clone());
@@ -2347,6 +2722,7 @@ exit 1
                 dir.path(),
                 "fast-worker-reviewer",
                 &["implement=pi:opencode-go/deepseek-v4.1-flash".to_string()],
+                false,
             )
             .unwrap();
         assert!(check.ok);
@@ -2394,7 +2770,7 @@ exit 1
             )
             .is_err());
         assert!(adapter
-            .check_loop(dir.path(), "fast-worker-reviewer", &["bad".to_string()])
+            .check_loop(dir.path(), "fast-worker-reviewer", &["bad".to_string()], false)
             .is_err());
         assert!(adapter.stop_loop(dir.path(), "../escape").is_err());
     }
@@ -2680,7 +3056,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
             .create_workflow(
                 dir.path(),
                 "combat-loop",
-                &["designer".to_string(), "worker".to_string(), "tester".to_string()],
+                &["designer".to_string(), "worker".to_string(), "reviewer".to_string()],
                 Some("Design, implement, and test combat mechanics"),
             )
             .unwrap();
@@ -2690,6 +3066,20 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
             created.description,
             "Design, implement, and test combat mechanics"
         );
+        assert_eq!(
+            created.stages.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["designer", "worker", "reviewer"]
+        );
+
+        // Last stage with edits (e.g. tester/worker) must be rejected
+        assert!(adapter
+            .create_workflow(
+                dir.path(),
+                "invalid-end-loop",
+                &["designer".to_string(), "worker".to_string(), "tester".to_string()],
+                None,
+            )
+            .is_err());
 
         let toml_path = dir.path().join(".loops/workflows/combat-loop.toml");
         assert!(toml_path.exists());
@@ -2699,11 +3089,11 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
 
         // Duplicate workflow rejection
         let dup_err = adapter
-            .create_workflow(dir.path(), "combat-loop", &["worker".to_string()], None)
+            .create_workflow(dir.path(), "combat-loop", &["worker".to_string(), "reviewer".to_string()], None)
             .unwrap_err();
         assert!(dup_err.contains("already exists"));
 
-        // Offline list_workflows includes local .loops/workflows/*.toml
+        // Offline list_workflows includes local .loops/workflows/*.toml with stages
         let workflows = adapter.list_workflows(dir.path()).unwrap();
         let found = workflows.iter().find(|w| w.name == "combat-loop").unwrap();
         assert_eq!(found.source, "local");
@@ -2711,6 +3101,9 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
             found.description,
             "Design, implement, and test combat mechanics"
         );
+        assert_eq!(found.stages.len(), 3);
+        assert!(found.stages[1].edits);
+        assert!(found.stages[2].verdict_gate);
     }
 
     #[test]
@@ -2783,5 +3176,212 @@ exit 1
         assert!(prompt.contains("kanban_create_cards"));
         assert!(prompt.contains("dispatch_loop"));
         assert!(prompt.ends_with("Create a card for jump physics"));
+    }
+
+    #[test]
+    fn parse_workflow_toml_derives_missing_stage_ids_and_defaults() {
+        let dir = TempDir::new().unwrap();
+        let wf_dir = dir.path().join(".loops/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(
+            wf_dir.join("dup-stages.toml"),
+            r#"name = "dup-stages"
+description = "Repeated worker"
+
+[[stages]]
+role = "worker"
+
+[[stages]]
+role = "worker"
+
+[[stages]]
+role = "reviewer"
+"#,
+        )
+        .unwrap();
+
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: "__nonexistent_tchelvis_bin__".to_string(),
+        };
+        let workflows = adapter.list_workflows(dir.path()).unwrap();
+        let dup = workflows.iter().find(|w| w.name == "dup-stages").unwrap();
+        assert_eq!(
+            dup.stages.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["worker", "worker-2", "reviewer"]
+        );
+        assert!(dup.stages[0].edits);
+        assert!(dup.stages[1].edits);
+        assert!(!dup.stages[2].edits);
+        assert!(dup.stages[2].verdict_gate);
+    }
+
+    #[test]
+    fn list_workflows_respects_local_over_preset_precedence() {
+        let dir = TempDir::new().unwrap();
+        let wf_dir = dir.path().join(".loops/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(
+            wf_dir.join("fast-worker-reviewer.toml"),
+            r#"name = "fast-worker-reviewer"
+description = "Local override"
+
+[[stages]]
+id = "plan"
+role = "planner"
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+
+[[stages]]
+id = "audit"
+role = "critic"
+verdict_gate = true
+"#,
+        )
+        .unwrap();
+
+        let fake_bin = dir.path().join("fake-tchelvis-prec");
+        fs::write(
+            &fake_bin,
+            r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "loop" && "${2:-}" == "list" ]]; then
+  printf "fast-worker-reviewer\t[preset] — Implementa e revisa\n"
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: fake_bin.to_string_lossy().to_string(),
+        };
+        let workflows = adapter.list_workflows(dir.path()).unwrap();
+        let fwr: Vec<_> = workflows
+            .iter()
+            .filter(|w| w.name == "fast-worker-reviewer")
+            .collect();
+        assert_eq!(fwr.len(), 1);
+        assert_eq!(fwr[0].source, "local");
+        assert_eq!(fwr[0].description, "Local override");
+        assert_eq!(
+            fwr[0].stages.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["plan", "implement", "audit"]
+        );
+    }
+
+    #[test]
+    fn inspect_workflow_parses_configured_models_and_missing_defaults_non_fatal() {
+        let dir = TempDir::new().unwrap();
+        let fake_bin = dir.path().join("fake-tchelvis-models");
+        fs::write(
+            &fake_bin,
+            r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "loop" && "${2:-}" == "models" && "${3:-}" == "designer-worker-reviewer" ]]; then
+  cat <<'EOF'
+Modelos efetivos de 'designer-worker-reviewer':
+  design (designer): pi:opencode-go/deepseek-v4.1-flash — origem: projeto (.loops/models.toml padrão) [repositório]
+  implement (worker): pi:opencode-go/deepseek-v4.1-flash — origem: global (~/.config/tchelvis/loops.toml)
+  review (reviewer): pi:opencode-go/hy4-flash-free — origem: projeto (.loops/models.toml padrão) [repositório]
+Confirmação pendente para este repositório: rode 'tchelvis loop models confirm designer-worker-reviewer'.
+EOF
+  exit 0
+fi
+if [[ "${1:-}" == "loop" && "${2:-}" == "models" && "${3:-}" == "planner-worker-tester-critic" ]]; then
+  cat >&2 <<'EOF'
+Erro: etapa 'plan': provider ausente e sem padrão em [defaults.planner] para o role 'planner'
+etapa 'implement': provider ausente e sem padrão em [defaults.worker] para o role 'worker'
+etapa 'test': provider ausente e sem padrão em [defaults.tester] para o role 'tester'
+etapa 'audit': provider ausente e sem padrão em [defaults.critic] para o role 'critic'
+EOF
+  exit 2
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: fake_bin.to_string_lossy().to_string(),
+        };
+
+        let ok_details = adapter
+            .inspect_workflow(dir.path(), "designer-worker-reviewer")
+            .unwrap();
+        assert!(ok_details.models_configured);
+        assert!(ok_details.pending_confirmation);
+        assert_eq!(ok_details.workflow.stages.len(), 3);
+        assert_eq!(
+            ok_details.workflow.stages[0].default_model.as_deref(),
+            Some("pi:opencode-go/deepseek-v4.1-flash")
+        );
+        assert_eq!(
+            ok_details.workflow.stages[2].default_model.as_deref(),
+            Some("pi:opencode-go/hy4-flash-free")
+        );
+
+        let missing_details = adapter
+            .inspect_workflow(dir.path(), "planner-worker-tester-critic")
+            .unwrap();
+        assert!(!missing_details.models_configured);
+        assert!(!missing_details.pending_confirmation);
+        assert_eq!(missing_details.workflow.stages.len(), 4);
+        assert!(missing_details.workflow.stages.iter().all(|s| s.default_model.is_none()));
+        assert_eq!(missing_details.warnings.len(), 4);
+    }
+
+    #[test]
+    fn check_loop_passes_live_flag_and_confirm_models_runs_confirm() {
+        let dir = TempDir::new().unwrap();
+        let args_log = dir.path().join("args.log");
+        let fake_bin = dir.path().join("fake-tchelvis-live");
+        fs::write(
+            &fake_bin,
+            format!(
+                r#"#!/usr/bin/env bash
+echo "$*" >> "{log}"
+if [[ "${{1:-}}" == "loop" && "${{2:-}}" == "check" ]]; then
+  echo "auto_approve_in_sandbox = true"
+  exit 0
+fi
+if [[ "${{1:-}}" == "loop" && "${{2:-}}" == "models" && "${{3:-}}" == "confirm" ]]; then
+  echo "Confirmado workflow ${{4}}"
+  exit 0
+fi
+exit 1
+"#,
+                log = args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: fake_bin.to_string_lossy().to_string(),
+        };
+
+        let res = adapter
+            .check_loop(
+                dir.path(),
+                "fast-worker-reviewer",
+                &["implement=pi:opencode-go/deepseek-v4.1-flash".to_string()],
+                true,
+            )
+            .unwrap();
+        assert!(res.ok);
+
+        let confirm_msg = adapter
+            .confirm_workflow_models(dir.path(), "fast-worker-reviewer")
+            .unwrap();
+        assert!(confirm_msg.contains("Confirmado"));
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains("loop check fast-worker-reviewer --live --use implement=pi:opencode-go/deepseek-v4.1-flash")
+            || logged.contains("--live"));
+        assert!(logged.contains("loop models confirm fast-worker-reviewer"));
     }
 }

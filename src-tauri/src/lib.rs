@@ -30,9 +30,9 @@ use types::{
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
     FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchListResult, GitSwitchBranchResult,
     GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopRunState,
-    LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult, PiAuthCheckResult,
-    PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
-    RecentWorkspace, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
+    LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult,
+    PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus,
+    ProjectConfig, RecentWorkspace, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
     WorkspaceInfo, WriteMarkdownResult,
 };
 
@@ -376,6 +376,19 @@ pub fn cmd_list_loop_workflows(state: &AppState) -> Result<Vec<LoopWorkflowInfo>
     state.tchelvis.list_workflows(&root)
 }
 
+pub fn cmd_inspect_loop_workflow(
+    state: &AppState,
+    workflow: String,
+) -> Result<LoopWorkflowDetails, String> {
+    let root = state.active_root()?;
+    state.tchelvis.inspect_workflow(&root, &workflow)
+}
+
+pub fn cmd_confirm_loop_models(state: &AppState, workflow: String) -> Result<String, String> {
+    let root = state.active_root()?;
+    state.tchelvis.confirm_workflow_models(&root, &workflow)
+}
+
 pub fn cmd_create_loop_workflow(
     state: &AppState,
     name: String,
@@ -431,11 +444,15 @@ pub fn cmd_check_loop(
     state: &AppState,
     workflow: String,
     use_overrides: Option<Vec<String>>,
+    live: Option<bool>,
 ) -> Result<LoopCheckResult, String> {
     let root = state.active_root()?;
-    state
-        .tchelvis
-        .check_loop(&root, &workflow, &use_overrides.unwrap_or_default())
+    state.tchelvis.check_loop(
+        &root,
+        &workflow,
+        &use_overrides.unwrap_or_default(),
+        live.unwrap_or(false),
+    )
 }
 
 pub fn cmd_list_loop_runs(state: &AppState) -> Result<Vec<LoopRunState>, String> {
@@ -1053,12 +1070,29 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub fn inspect_loop_workflow(
+        state: State<'_, AppState>,
+        workflow: String,
+    ) -> Result<LoopWorkflowDetails, String> {
+        cmd_inspect_loop_workflow(&state, workflow)
+    }
+
+    #[tauri::command]
+    pub fn confirm_loop_models(
+        state: State<'_, AppState>,
+        workflow: String,
+    ) -> Result<String, String> {
+        cmd_confirm_loop_models(&state, workflow)
+    }
+
+    #[tauri::command]
     pub fn check_loop(
         state: State<'_, AppState>,
         workflow: String,
         use_overrides: Option<Vec<String>>,
+        live: Option<bool>,
     ) -> Result<LoopCheckResult, String> {
-        cmd_check_loop(&state, workflow, use_overrides)
+        cmd_check_loop(&state, workflow, use_overrides, live)
     }
 
     #[tauri::command]
@@ -1535,6 +1569,8 @@ mod desktop_ipc {
                 read_lens_html,
                 publish_lens,
                 list_loop_workflows,
+                inspect_loop_workflow,
+                confirm_loop_models,
                 check_loop,
                 list_loop_runs,
                 read_loop_report,
@@ -1645,7 +1681,7 @@ mod tests {
             ..GlobalConfig::default()
         });
         let _ = cmd_open_workspace(&custom_state, dir.path().to_string_lossy().to_string()).unwrap();
-        let check = cmd_check_loop(&custom_state, "fast-worker-reviewer".into(), None).unwrap();
+        let check = cmd_check_loop(&custom_state, "fast-worker-reviewer".into(), None, None).unwrap();
         assert!(!check.tchelvis_available);
 
         let dispatched = cmd_dispatch_loop(

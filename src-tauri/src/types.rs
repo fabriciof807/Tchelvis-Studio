@@ -301,12 +301,41 @@ pub struct LoopRunState {
     pub engine_pid: Option<u32>,
 }
 
-/// Workflow preset or local `.loops/workflows/*.toml` entry returned by `tchelvis loop list`.
+/// Stage metadata inside a Tchelvis workflow definition.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoopWorkflowStageInfo {
+    pub id: String,
+    pub role: String,
+    #[serde(default)]
+    pub edits: bool,
+    #[serde(default)]
+    pub verdict_gate: bool,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub model_source: Option<String>,
+}
+
+/// Workflow preset or local/global `.loops/workflows/*.toml` entry returned by `tchelvis loop list`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct LoopWorkflowInfo {
     pub name: String,
     pub source: String,
     pub description: String,
+    #[serde(default)]
+    pub stages: Vec<LoopWorkflowStageInfo>,
+}
+
+/// Detailed workflow inspection including resolved stage models and confirmation status.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LoopWorkflowDetails {
+    pub workflow: LoopWorkflowInfo,
+    pub models_configured: bool,
+    pub pending_confirmation: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub raw_models_output: String,
 }
 
 /// Result returned by `tchelvis loop check`.
