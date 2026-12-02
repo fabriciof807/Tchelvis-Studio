@@ -11,8 +11,10 @@
 ## 核心使用场景
 
 - **创意前期制作、GDD 与世界观构建：** 在 `gdd/`、`world/`、`brainstorm/` 中撰写设计文档，支持类 Obsidian 的可编辑实时预览（*Live Preview*）、可点击 `[[wikilinks]]` 自动补全及同名冲突选择。
-- **带上下文防火墙的智能体协同开发：** 在 **Chat** 面板中对话时，自动附带当前聚焦面板、已打开标签页、未保存文件（`dirty_files`）以及通过 `Ctrl+V` 粘贴的一次性截图附件（*one-shot attachments*）；长时间代码任务则通过 `tchelvis` 在独立的 *git worktree* 中隔离运行。
-- **在项目中直接生成视觉参考图：** 使用 `/flow <路径.png> <提示词>` 命令或 `generate_flow_reference` 工具，通过 **Google Flow**（使用持久化 WebView 窗口保留已登录的 Google 会话）或 **Gemini Image API**（`GEMINI_API_KEY`）回退方案生成图片并保存至项目目录，直接在文档中预览（`![[image.png]]` 或 `![alt](image.png)`）。
+- **内置看板（Kanban）与分支感知循环（`tchelvis`）：** 在 `.hub/kanban.json` 中管理任务卡片（或使用 `/kanban`），在顶部栏直接切换/新建 Git 分支，并将任务一键发送到当前分支的 **Loops**。
+- **可自定义的多阶段循环编排：** 支持内置预设、项目本地工作流（`.loops/workflows/*.toml`）以及全局工作流（`~/.config/tchelvis/loops/workflows/*.toml`），通过引导式弹窗按阶段选择 CLI 与模型（`pi`、`claude`、`agy`、`opencode`），支持静态与 `--live` 校验、仓库模型确认，并在顶部栏、活动栏及实时横幅中醒目提示循环运行状态。
+- **带上下文防火墙的智能体协同开发：** 在 **Chat** 面板中对话时，自动附带当前聚焦面板、已打开标签页、未保存文件（`dirty_files`）、当前分支、可用工作流以及通过 `Ctrl+V` 粘贴的一次性截图附件（*one-shot attachments*）；长时间代码任务通过 `tchelvis` 隔离运行。
+- **在项目中直接生成视觉参考图与内置浏览器：** 使用 `/flow <路径.png> <提示词>` 或 `generate_flow_reference` 工具，通过 **Google Flow**（持久化 WebView 会话）或 **Gemini Image API**（`GEMINI_API_KEY`）生成图片；也可打开内置 **Browser** 面板冻结并标注网页截图发送到 Chat。
 - **快速查看 2D 图片与 3D 模型资源：** 在文件浏览器中点击图片（`.png`、`.jpg`、`.webp`、`.svg` 等）或 3D 模型（`.glb`、`.gltf`、`.obj`、`.stl`、`.fbx`），即可打开内置预览器（支持缩放/棋盘透明背景，以及 3D 轨道旋转、网格与线框模式）。
 - **Godot 4 与 Web/Three.js 原型预览：** 按 `F5` 在动态端口启动 Vite 预览（16:9 弹窗并支持在外部浏览器打开），或使用 CoW 缓存（`cp --reflink=auto`）启动 Godot 4 *staging* 预览，配合可选的 Hyprland/`grim` 集成与安全的 Git worktree 合并。
 
@@ -21,6 +23,7 @@
 ## 核心优势
 
 - **100% 本地优先（无专有数据库）：** 所有内容均以普通 Markdown、JSON 和 TOML 文件存储，天然兼容 Git、Obsidian 与 VS Code。
+- **半屏分屏友好与响应式布局：** 侧边抽屉宽度按视口比例自适应上限，工具栏支持自动换行，即使在半屏平铺窗口下也能同时使用文件浏览器、主面板与 Chat，并通过居中弹窗轻松创建工作流与循环。
 - **类 Obsidian 单一实时预览视图：** 直接在渲染后的文档上编辑（标题、粗体、斜体、行内代码、引用、列表、内嵌图片与双链），仅在光标所在行显示原始 Markdown 语法。
 - **内置图片与 3D 模型预览器：** 无需切换外部软件，直接在文件浏览器中检查贴图、概念图与 3D 网格。
 - **原生 PTY 终端 + 瞬时专注模式（Zen Mode）：** 基于 `portable-pty` 的真实 `$SHELL` 终端，支持快捷键透传（`Ctrl+B`、`Ctrl+L`、`Ctrl+J`、`F5`），切换 Zen Mode 时不销毁终端会话；支持拖动边缘自由调整各面板尺寸。
@@ -116,6 +119,57 @@ rm -rf ~/.local/state/game-hub
 | `F5` | 打开 / 聚焦项目预览 |
 | `Ctrl+S` | 保存当前 Markdown 文档 |
 | `Ctrl+V`（在 Chat 中） | 粘贴剪贴板截图作为一次性附件 |
+
+---
+
+## 开发与贡献（Pull Requests）
+
+欢迎贡献代码！无论是修复问题、优化界面还是新增集成，都可以按以下流程在本地开发并提交 PR。
+
+### 环境要求
+- **Node.js 20+**（CI 使用 Node 22）与 `npm`
+- **Rust stable** 工具链（`cargo`、`rustc`）
+- **Linux Tauri v2 系统依赖**（仅构建 `--features desktop` 桌面端时需要；无界面 Rust 核心单元测试无需安装）：
+  - Debian/Ubuntu：`libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf build-essential libssl-dev pkg-config`
+- **可选 CLI：** 将 `tchelvis` 与 `pi` 放入 `$PATH` 以测试真实循环与对话（缺省时内置 Mock 与离线回退模式可直接使用）。
+
+### 项目结构
+- `src/` — React 19 + TypeScript 前端（`components/`、`panels/`、`docking/`、`store/`、`i18n/`、含浏览器/Vitest Mock 的 `types/ipc.ts`、`__tests__/`）
+- `src-tauri/` — Rust 后端（`default` feature 可在无 GTK/WebKitGTK 环境下快速运行 `cargo test`；`desktop` feature 启用 Tauri v2 与原生 WebView）
+- `defaults/` — 默认 `config.toml`、桥接脚本、Hyprland 规则示例与内置 skills
+- `docs/DECISIONS.md` — 架构决策记录
+
+### 本地开发命令
+```bash
+# 1. 安装前端依赖
+npm ci
+
+# 2. 以浏览器 / Mock 模式运行前端（适合快速迭代 UI）
+npm run dev
+
+# 3. 运行前端单元测试与组件测试 (Vitest)
+npm test
+
+# 4. 运行无界面 Rust 核心单元测试
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 5. TypeScript 类型检查与前端生产构建
+npm run build
+
+# 6. 运行 Tauri 桌面窗口（需先启动 localhost:5173 的 Vite 服务）
+cargo run --manifest-path src-tauri/Cargo.toml --features desktop
+```
+
+### Pull Request 检查清单
+1. 从 `master` 创建功能分支（`git checkout -b feat/my-change`）。
+2. 保持改动聚焦，并补充或更新对应测试（`src/__tests__/` 与/或 Rust `#[cfg(test)]`）。
+3. 提交 PR 前在本地通过全部 CI 检查：
+   ```bash
+   npm test
+   npm run build
+   cargo test --manifest-path src-tauri/Cargo.toml
+   ```
+4. 若修改了用户可见行为，请同步更新 `docs/DECISIONS.md` 及三份 README（`README.md`、`README.pt-BR.md`、`README.zh-CN.md`）。
 
 ---
 
