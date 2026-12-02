@@ -5,6 +5,10 @@ import { useI18n } from './i18n/useI18n';
 import { DockManager } from './docking/DockManager';
 import { SettingsModal } from './components/SettingsModal';
 import { getMediaKind } from './panels/mediaUtils';
+import {
+  clearMediaBlobCache,
+  invalidateMediaBlobCache,
+} from './panels/MediaViewerPanel';
 import { FolderIcon, FolderSearchIcon, SettingsIcon } from './components/Icons';
 
 export const App: React.FC = () => {
@@ -77,19 +81,60 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!workspace) return;
 
+    let disposed = false;
     const unlisteners: Array<() => void> = [];
+    let fsTimer: ReturnType<typeof setTimeout> | null = null;
+    const pendingFs = {
+      tree: false,
+      lenses: false,
+      loops: false,
+      kanban: false,
+    };
+
+    const scheduleFsFlush = () => {
+      if (fsTimer !== null) return;
+      fsTimer = setTimeout(() => {
+        fsTimer = null;
+        if (disposed) return;
+        if (pendingFs.tree) {
+          pendingFs.tree = false;
+          void refreshFileTree();
+        }
+        if (pendingFs.lenses) {
+          pendingFs.lenses = false;
+          void refreshLenses();
+        }
+        if (pendingFs.loops) {
+          pendingFs.loops = false;
+          void refreshLoopRuns();
+        }
+        if (pendingFs.kanban) {
+          pendingFs.kanban = false;
+          void refreshKanbanBoard();
+        }
+      }, 50);
+    };
 
     void listenEvent<PiEventPayload>('pi://event', (payload) => {
       handlePiEvent(payload);
-    }).then((fn) => unlisteners.push(fn));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     void listenEvent('loops://updated', () => {
       void refreshLoopRuns();
-    }).then((fn) => unlisteners.push(fn));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     void listenEvent('kanban://updated', () => {
       void refreshKanbanBoard();
-    }).then((fn) => unlisteners.push(fn));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     void listenEvent('git://branch-changed', () => {
       void Promise.all([
@@ -99,22 +144,39 @@ export const App: React.FC = () => {
         refreshLoopRuns(),
         refreshLenses(),
       ]);
-    }).then((fn) => unlisteners.push(fn));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     void listenEvent<FsChangedPayload>('fs://changed', (payload) => {
+      let dirty = false;
+      if (payload.rel_path && (payload.kind === 'modify' || payload.kind === 'remove')) {
+        invalidateMediaBlobCache(payload.rel_path);
+      }
       if (payload.kind === 'create' || payload.kind === 'remove') {
-        void refreshFileTree();
+        pendingFs.tree = true;
+        dirty = true;
       }
       if (payload.rel_path?.startsWith('.hub/views/')) {
-        void refreshLenses();
+        pendingFs.lenses = true;
+        dirty = true;
       }
       if (payload.rel_path?.startsWith('.loops/')) {
-        void refreshLoopRuns();
+        pendingFs.loops = true;
+        dirty = true;
       }
       if (payload.rel_path === '.hub/kanban.json') {
-        void refreshKanbanBoard();
+        pendingFs.kanban = true;
+        dirty = true;
       }
-    }).then((fn) => unlisteners.push(fn));
+      if (dirty) {
+        scheduleFsFlush();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     void listenEvent<{ path: string; panel_type?: string }>('hub://ui_open', (payload) => {
       const pType =
@@ -141,9 +203,18 @@ export const App: React.FC = () => {
           requestOpenPanel('markdown', title, { relPath: payload.path });
         }
       }
-    }).then((fn) => unlisteners.push(fn));
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    });
 
     return () => {
+      disposed = true;
+      clearMediaBlobCache();
+      if (fsTimer !== null) {
+        clearTimeout(fsTimer);
+        fsTimer = null;
+      }
       for (const fn of unlisteners) fn();
     };
   }, [
@@ -199,7 +270,7 @@ export const App: React.FC = () => {
         <div className="welcome-card">
           <div className="welcome-header">
             <div className="welcome-top-row">
-              <span className="brand-mark">GAME DEV HUB</span>
+              <span className="brand-mark">Tchelvis Game Studio</span>
               <button
                 type="button"
                 className="btn-ghost-sm inline-icon-btn"

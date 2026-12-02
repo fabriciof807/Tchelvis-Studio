@@ -371,7 +371,7 @@ fn curl_get_bytes(url: &str, ctx: Option<&CheckContext>) -> Result<Option<Vec<u8
         None => UPDATE_DOWNLOAD_TIMEOUT,
     };
     let max_secs = timeout.as_secs().max(1).to_string();
-    let connect_secs = timeout.as_secs().min(8).max(1).to_string();
+    let connect_secs = timeout.as_secs().clamp(1, 8).to_string();
 
     let mut cmd = Command::new("curl");
     cmd.args([

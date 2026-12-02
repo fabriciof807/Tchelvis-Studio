@@ -57,10 +57,19 @@ export function getMimeTypeForExt(ext: string): string {
   }
 }
 
+type Uint8ArrayConstructorWithFromBase64 = Uint8ArrayConstructor & {
+  fromBase64?: (base64: string) => Uint8Array;
+};
+
 export function base64ToUint8Array(base64: string): Uint8Array {
+  const fromBase64 = (Uint8Array as Uint8ArrayConstructorWithFromBase64).fromBase64;
+  if (typeof fromBase64 === 'function') {
+    return fromBase64.call(Uint8Array, base64);
+  }
   const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;

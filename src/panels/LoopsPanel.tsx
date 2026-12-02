@@ -43,8 +43,12 @@ function formatElapsedSince(iso: string | undefined, nowMs: number): string | nu
 export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ params }) => {
   const { t } = useI18n();
   const loopRuns = useWorkspaceStore((s) => s.loopRuns);
+  const loopWorkflows = useWorkspaceStore((s) => s.loopWorkflows);
+  const tchelvisSyncStatus = useWorkspaceStore((s) => s.tchelvisSyncStatus);
+  const syncingTchelvis = useWorkspaceStore((s) => s.syncingTchelvis);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
+  const syncTchelvisLoops = useWorkspaceStore((s) => s.syncTchelvisLoops);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const capturePreviewFrame = useWorkspaceStore((s) => s.capturePreviewFrame);
@@ -85,6 +89,14 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   useEffect(() => {
     loadWorkflows();
   }, [loadWorkflows]);
+
+  useEffect(() => {
+    if (loopWorkflows.length === 0) return;
+    setWorkflows(loopWorkflows);
+    setPreferredWorkflow((curr) =>
+      loopWorkflows.some((w) => w.name === curr) ? curr : loopWorkflows[0].name
+    );
+  }, [loopWorkflows]);
 
   useEffect(() => {
     if (params?.runId && params.runId !== appliedParamRunIdRef.current) {
@@ -268,6 +280,12 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
       <div className="panel-toolbar">
         <div className="panel-toolbar-left">
           <span className="file-badge">Tchelvis-Supervisor</span>
+          {tchelvisSyncStatus?.installed_version && (
+            <span className="sandbox-badge" title={tchelvisSyncStatus.message}>
+              tchelvis v{tchelvisSyncStatus.installed_version}
+              {tchelvisSyncStatus.installed_commit ? ` (${tchelvisSyncStatus.installed_commit})` : ''}
+            </span>
+          )}
           <select
             className="select-sm"
             value={activeRun?.run_id ?? ''}
@@ -303,6 +321,14 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
           <button
             type="button"
             className="btn-ghost-sm"
+            onClick={() => void syncTchelvisLoops(true)}
+            disabled={syncingTchelvis}
+          >
+            {syncingTchelvis ? t('loops.syncingTchelvis') : t('loops.syncTchelvis')}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost-sm"
             onClick={() => void refreshLoopRuns()}
           >
             {t('loops.refresh')}
@@ -319,6 +345,9 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
         </div>
       </div>
 
+      {tchelvisSyncStatus?.auto_updated && (
+        <div className="banner-info">{t('loops.tchelvisAutoUpdated')}</div>
+      )}
       {actionMessage && <div className="banner-info">{actionMessage}</div>}
       {actionError && <div className="banner-error">{actionError}</div>}
 

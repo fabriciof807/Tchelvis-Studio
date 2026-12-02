@@ -3287,10 +3287,36 @@ button:disabled {
   position: relative;
   display: inline-flex;
   align-items: center;
+  gap: 4px;
 }
 
 .branch-trigger-btn {
   max-width: 210px;
+  border: 1px solid var(--hub-border);
+}
+
+.branch-trigger-btn:hover {
+  border-color: var(--hub-accent);
+  background: var(--hub-surface-2);
+}
+
+.branch-quick-create-btn {
+  border: 1px solid var(--hub-border);
+  padding-left: 6px;
+  padding-right: 6px;
+}
+
+.branch-quick-create-btn:hover {
+  border-color: var(--hub-accent);
+  background: var(--hub-surface-2);
+  color: var(--hub-text-bright);
+}
+
+.branch-caret {
+  font-size: 10px;
+  color: var(--hub-muted);
+  margin-left: 2px;
+  line-height: 1;
 }
 
 .branch-trigger-name {
@@ -3371,6 +3397,18 @@ button:disabled {
   background: var(--hub-surface-3);
   border-color: var(--hub-accent);
   color: var(--hub-text-bright);
+}
+
+.branch-quick-create-item {
+  color: var(--hub-accent);
+  border-color: rgba(122, 162, 247, 0.25);
+  background: rgba(122, 162, 247, 0.08);
+  font-weight: 500;
+}
+
+.branch-quick-create-item:hover {
+  background: rgba(122, 162, 247, 0.16);
+  border-color: var(--hub-accent);
 }
 
 .branch-item-name {

@@ -34,6 +34,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
   const piSetupStatus = useWorkspaceStore((s) => s.piSetupStatus);
   const theme = useWorkspaceStore((s) => s.theme);
   const setTheme = useWorkspaceStore((s) => s.setTheme);
+  const tchelvisSyncStatus = useWorkspaceStore((s) => s.tchelvisSyncStatus);
+  const syncingTchelvis = useWorkspaceStore((s) => s.syncingTchelvis);
+  const syncTchelvisLoops = useWorkspaceStore((s) => s.syncTchelvisLoops);
 
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
@@ -463,6 +466,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                 )}
               </div>
             )}
+
+            <div className="update-status-card">
+              <div className="settings-section-header">
+                <div>
+                  <h4>{t('settings.tchelvisEngineTitle')}</h4>
+                  <p className="muted-text">{t('settings.tchelvisEngineDesc')}</p>
+                </div>
+                <button
+                  type="button"
+                  className="btn-ghost-sm inline-icon-btn"
+                  onClick={() => void syncTchelvisLoops(true)}
+                  disabled={syncingTchelvis}
+                >
+                  <RefreshIcon size={13} className={syncingTchelvis ? 'spin' : undefined} />
+                  <span>
+                    {syncingTchelvis ? t('loops.syncingTchelvis') : t('settings.tchelvisSyncNow')}
+                  </span>
+                </button>
+              </div>
+              <div className="update-meta-grid">
+                <div>
+                  <span className="muted-text">{t('settings.tchelvisInstalled')}</span>{' '}
+                  <code>
+                    {tchelvisSyncStatus?.installed_version
+                      ? `v${tchelvisSyncStatus.installed_version}${
+                          tchelvisSyncStatus.installed_commit
+                            ? ` (${tchelvisSyncStatus.installed_commit})`
+                            : ''
+                        }`
+                      : '—'}
+                  </code>
+                </div>
+                <div>
+                  <span className="muted-text">{t('settings.tchelvisInternal')}</span>{' '}
+                  <code>
+                    {tchelvisSyncStatus?.internal_synced_version
+                      ? `v${tchelvisSyncStatus.internal_synced_version}${
+                          tchelvisSyncStatus.internal_synced_commit
+                            ? ` (${tchelvisSyncStatus.internal_synced_commit})`
+                            : ''
+                        }`
+                      : '—'}
+                  </code>
+                </div>
+              </div>
+              {tchelvisSyncStatus?.message && (
+                <div className="muted-text">{tchelvisSyncStatus.message}</div>
+              )}
+            </div>
           </section>
         </div>
       </div>

@@ -100,15 +100,75 @@ fn validate_column_exists(board: &KanbanBoard, column_id: &str) -> Result<(), St
     }
 }
 
-/// Loads `<workspace_root>/.hub/kanban.json`, or returns the default 5-column board if absent.
-pub fn load_kanban_board(workspace_root: &Path) -> Result<KanbanBoard, String> {
-    let path = kanban_file_path(workspace_root);
-    if !path.exists() {
-        return Ok(default_kanban_board());
+/// Mtime + size validated cache for `<workspace_root>/.hub/kanban.json`.
+#[derive(Debug, Default)]
+pub struct KanbanBoardCache {
+    cached: Option<CachedKanbanBoard>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedKanbanBoard {
+    workspace_root: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    board: KanbanBoard,
+}
+
+impl KanbanBoardCache {
+    pub fn clear(&mut self) {
+        self.cached = None;
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read {}: {e}", KANBAN_REL_PATH))?;
-    let mut board: KanbanBoard = serde_json::from_str(&raw)
+
+    pub fn load_or_read(&mut self, workspace_root: &Path) -> Result<KanbanBoard, String> {
+        let path = kanban_file_path(workspace_root);
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.cached = None;
+                return Ok(default_kanban_board());
+            }
+            Err(e) => return Err(format!("failed to stat {}: {e}", KANBAN_REL_PATH)),
+        };
+        let modified = meta.modified().ok();
+        let len = meta.len();
+        if let Some(ref entry) = self.cached {
+            if entry.workspace_root == workspace_root
+                && entry.modified.is_some()
+                && entry.modified == modified
+                && entry.len == len
+            {
+                return Ok(entry.board.clone());
+            }
+        }
+        let board = parse_kanban_file(&path)?;
+        self.cached = Some(CachedKanbanBoard {
+            workspace_root: workspace_root.to_path_buf(),
+            modified,
+            len,
+            board: board.clone(),
+        });
+        Ok(board)
+    }
+
+    pub fn update_from_disk(&mut self, workspace_root: &Path, board: KanbanBoard) {
+        let path = kanban_file_path(workspace_root);
+        if let Ok(meta) = fs::metadata(&path) {
+            self.cached = Some(CachedKanbanBoard {
+                workspace_root: workspace_root.to_path_buf(),
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                board,
+            });
+        } else {
+            self.cached = None;
+        }
+    }
+}
+
+fn parse_kanban_file(path: &Path) -> Result<KanbanBoard, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read {}: {e}", KANBAN_REL_PATH))?;
+    let mut board: KanbanBoard = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse {}: {e}", KANBAN_REL_PATH))?;
     if board.columns.is_empty() {
         board.columns = default_kanban_columns();
@@ -117,6 +177,26 @@ pub fn load_kanban_board(workspace_root: &Path) -> Result<KanbanBoard, String> {
         board.schema_version = 1;
     }
     Ok(board)
+}
+
+/// Loads `<workspace_root>/.hub/kanban.json`, or returns the default 5-column board if absent.
+pub fn load_kanban_board(workspace_root: &Path) -> Result<KanbanBoard, String> {
+    let path = kanban_file_path(workspace_root);
+    if !path.exists() {
+        return Ok(default_kanban_board());
+    }
+    parse_kanban_file(&path)
+}
+
+/// Cached variant of `load_kanban_board` validated by file mtime and byte length.
+pub fn load_kanban_board_cached(
+    workspace_root: &Path,
+    cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanBoard, String> {
+    if let Ok(mut guard) = cache.lock() {
+        return guard.load_or_read(workspace_root);
+    }
+    load_kanban_board(workspace_root)
 }
 
 /// Atomically writes `board` to `<workspace_root>/.hub/kanban.json` and records the write in `echo_cache`.
@@ -131,14 +211,13 @@ pub fn save_kanban_board(
         .ok_or_else(|| "invalid kanban path".to_string())?;
     fs::create_dir_all(hub_dir).map_err(|e| format!("failed to create .hub dir: {e}"))?;
 
-    let json = serde_json::to_string_pretty(board)
+    let bytes = serde_json::to_vec(board)
         .map_err(|e| format!("failed to serialize kanban board: {e}"))?;
-    let bytes = json.as_bytes();
-    let sha256 = sha256_hex(bytes);
+    let sha256 = sha256_hex(&bytes);
 
     let mut tmp = NamedTempFile::new_in(hub_dir)
         .map_err(|e| format!("failed to create temp file for kanban.json: {e}"))?;
-    tmp.write_all(bytes)
+    tmp.write_all(&bytes)
         .map_err(|e| format!("failed to write temp kanban.json: {e}"))?;
     tmp.flush()
         .map_err(|e| format!("failed to flush temp kanban.json: {e}"))?;
@@ -151,14 +230,58 @@ pub fn save_kanban_board(
     Ok(())
 }
 
+fn load_with_optional_cache(
+    workspace_root: &Path,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanBoard, String> {
+    match board_cache {
+        Some(cache) => load_kanban_board_cached(workspace_root, cache),
+        None => load_kanban_board(workspace_root),
+    }
+}
+
+fn save_with_optional_cache(
+    workspace_root: &Path,
+    board: KanbanBoard,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanBoard, String> {
+    save_kanban_board(workspace_root, &board, echo_cache)?;
+    if let Some(cache) = board_cache {
+        if let Ok(mut guard) = cache.lock() {
+            guard.update_from_disk(workspace_root, board.clone());
+        }
+    }
+    Ok(board)
+}
+
 /// Creates a new card on the Kanban board and persists it atomically.
 pub fn create_kanban_card(
     workspace_root: &Path,
     req: CreateKanbanCardRequest,
     echo_cache: &Mutex<EchoSuppressionCache>,
 ) -> Result<KanbanCard, String> {
+    create_kanban_card_impl(workspace_root, req, echo_cache, None)
+}
+
+/// Cached variant of `create_kanban_card`.
+pub fn create_kanban_card_cached(
+    workspace_root: &Path,
+    req: CreateKanbanCardRequest,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanCard, String> {
+    create_kanban_card_impl(workspace_root, req, echo_cache, Some(board_cache))
+}
+
+fn create_kanban_card_impl(
+    workspace_root: &Path,
+    req: CreateKanbanCardRequest,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanCard, String> {
     let title = validate_title(&req.title)?;
-    let mut board = load_kanban_board(workspace_root)?;
+    let mut board = load_with_optional_cache(workspace_root, board_cache)?;
 
     let column_id = req
         .column_id
@@ -189,7 +312,7 @@ pub fn create_kanban_card(
     };
 
     board.cards.push(card.clone());
-    save_kanban_board(workspace_root, &board, echo_cache)?;
+    save_with_optional_cache(workspace_root, board, echo_cache, board_cache)?;
     Ok(card)
 }
 
@@ -199,7 +322,26 @@ pub fn update_kanban_card(
     req: UpdateKanbanCardRequest,
     echo_cache: &Mutex<EchoSuppressionCache>,
 ) -> Result<KanbanCard, String> {
-    let mut board = load_kanban_board(workspace_root)?;
+    update_kanban_card_impl(workspace_root, req, echo_cache, None)
+}
+
+/// Cached variant of `update_kanban_card`.
+pub fn update_kanban_card_cached(
+    workspace_root: &Path,
+    req: UpdateKanbanCardRequest,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanCard, String> {
+    update_kanban_card_impl(workspace_root, req, echo_cache, Some(board_cache))
+}
+
+fn update_kanban_card_impl(
+    workspace_root: &Path,
+    req: UpdateKanbanCardRequest,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanCard, String> {
+    let mut board = load_with_optional_cache(workspace_root, board_cache)?;
 
     if let Some(ref col) = req.column_id {
         validate_column_exists(&board, col.trim())?;
@@ -250,7 +392,7 @@ pub fn update_kanban_card(
     }
 
     let updated = board.cards[idx].clone();
-    save_kanban_board(workspace_root, &board, echo_cache)?;
+    save_with_optional_cache(workspace_root, board, echo_cache, board_cache)?;
     Ok(updated)
 }
 
@@ -262,7 +404,44 @@ pub fn move_kanban_card(
     target_index: Option<usize>,
     echo_cache: &Mutex<EchoSuppressionCache>,
 ) -> Result<KanbanBoard, String> {
-    let mut board = load_kanban_board(workspace_root)?;
+    move_kanban_card_impl(
+        workspace_root,
+        card_id,
+        target_column_id,
+        target_index,
+        echo_cache,
+        None,
+    )
+}
+
+/// Cached variant of `move_kanban_card`.
+pub fn move_kanban_card_cached(
+    workspace_root: &Path,
+    card_id: &str,
+    target_column_id: &str,
+    target_index: Option<usize>,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanBoard, String> {
+    move_kanban_card_impl(
+        workspace_root,
+        card_id,
+        target_column_id,
+        target_index,
+        echo_cache,
+        Some(board_cache),
+    )
+}
+
+fn move_kanban_card_impl(
+    workspace_root: &Path,
+    card_id: &str,
+    target_column_id: &str,
+    target_index: Option<usize>,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanBoard, String> {
+    let mut board = load_with_optional_cache(workspace_root, board_cache)?;
     let target_col = target_column_id.trim();
     validate_column_exists(&board, target_col)?;
 
@@ -293,8 +472,7 @@ pub fn move_kanban_card(
         board.cards.push(card);
     }
 
-    save_kanban_board(workspace_root, &board, echo_cache)?;
-    Ok(board)
+    save_with_optional_cache(workspace_root, board, echo_cache, board_cache)
 }
 
 /// Deletes a card by `card_id` and persists the updated board.
@@ -303,15 +481,33 @@ pub fn delete_kanban_card(
     card_id: &str,
     echo_cache: &Mutex<EchoSuppressionCache>,
 ) -> Result<KanbanBoard, String> {
-    let mut board = load_kanban_board(workspace_root)?;
+    delete_kanban_card_impl(workspace_root, card_id, echo_cache, None)
+}
+
+/// Cached variant of `delete_kanban_card`.
+pub fn delete_kanban_card_cached(
+    workspace_root: &Path,
+    card_id: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanBoard, String> {
+    delete_kanban_card_impl(workspace_root, card_id, echo_cache, Some(board_cache))
+}
+
+fn delete_kanban_card_impl(
+    workspace_root: &Path,
+    card_id: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanBoard, String> {
+    let mut board = load_with_optional_cache(workspace_root, board_cache)?;
     let pos = board
         .cards
         .iter()
         .position(|c| c.id == card_id)
         .ok_or_else(|| format!("kanban card '{card_id}' not found"))?;
     board.cards.remove(pos);
-    save_kanban_board(workspace_root, &board, echo_cache)?;
-    Ok(board)
+    save_with_optional_cache(workspace_root, board, echo_cache, board_cache)
 }
 
 #[cfg(test)]

@@ -20,10 +20,16 @@ pub struct HubLock {
 
 /// Computes lowercase hex SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
     let mut hasher = Sha256::new();
     hasher.update(data);
     let result = hasher.finalize();
-    result.iter().map(|b| format!("{:02x}", b)).collect()
+    let mut out = String::with_capacity(64);
+    for &b in result.as_slice() {
+        out.push(HEX_LUT[(b >> 4) as usize] as char);
+        out.push(HEX_LUT[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// Returns `$XDG_RUNTIME_DIR/game-hub` (never `/tmp`), falling back to
@@ -109,6 +115,17 @@ fn copy_missing_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 /// Validates that `rel_path` stays strictly inside `workspace_root`, rejecting
 /// absolute paths, `..` traversal, and symlinks pointing outside `workspace_root`.
 pub fn canonicalize_in_workspace(workspace_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let canonical_root = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("failed to canonicalize workspace root: {e}"))?;
+    canonicalize_in_canonical_workspace(&canonical_root, rel_path)
+}
+
+/// Validates that `rel_path` stays strictly inside an already-canonicalized
+/// `canonical_root`, avoiding a redundant `fs::canonicalize(workspace_root)` syscall.
+pub fn canonicalize_in_canonical_workspace(
+    canonical_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
     if rel_path.trim().is_empty() {
         return Err("path must not be empty".to_string());
     }
@@ -131,17 +148,14 @@ pub fn canonicalize_in_workspace(workspace_root: &Path, rel_path: &str) -> Resul
         return Err("path resolves to workspace root".to_string());
     }
 
-    let canonical_root = fs::canonicalize(workspace_root)
-        .map_err(|e| format!("failed to canonicalize workspace root: {e}"))?;
-
     let candidate = clean_parts
         .iter()
-        .fold(canonical_root.clone(), |acc, p| acc.join(p));
+        .fold(canonical_root.to_path_buf(), |acc, p| acc.join(p));
 
     if candidate.exists() {
         let resolved = fs::canonicalize(&candidate)
             .map_err(|e| format!("failed to canonicalize path {rel_path}: {e}"))?;
-        if !resolved.starts_with(&canonical_root) {
+        if !resolved.starts_with(canonical_root) {
             return Err(format!(
                 "symlink escapes workspace root: {}",
                 resolved.display()
@@ -164,7 +178,7 @@ pub fn canonicalize_in_workspace(workspace_root: &Path, rel_path: &str) -> Resul
     }
     let resolved_ancestor = fs::canonicalize(ancestor)
         .map_err(|e| format!("failed to canonicalize ancestor for {rel_path}: {e}"))?;
-    if !resolved_ancestor.starts_with(&canonical_root) {
+    if !resolved_ancestor.starts_with(canonical_root) {
         return Err(format!(
             "target ancestor escapes workspace root: {}",
             resolved_ancestor.display()
@@ -317,7 +331,7 @@ pub fn record_recent_workspace_in(cfg_dir: &Path, workspace_root: &Path) -> Resu
 pub fn build_workspace_tree(workspace_root: &Path) -> Result<Vec<FileTreeNode>, String> {
     let canonical_root = fs::canonicalize(workspace_root)
         .map_err(|e| format!("failed to canonicalize workspace root: {e}"))?;
-    read_dir_tree(&canonical_root, &canonical_root)
+    read_dir_tree(&canonical_root, "")
 }
 
 fn should_skip_tree_entry(name: &str, rel_path: &str) -> bool {
@@ -326,24 +340,29 @@ fn should_skip_tree_entry(name: &str, rel_path: &str) -> bool {
         || rel_path == ".hub/hub.lock"
 }
 
-fn read_dir_tree(root: &Path, dir: &Path) -> Result<Vec<FileTreeNode>, String> {
+fn read_dir_tree(dir: &Path, rel_prefix: &str) -> Result<Vec<FileTreeNode>, String> {
     let mut nodes = Vec::new();
     let entries =
         fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = path
-            .strip_prefix(root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| name.clone());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            let mut s = String::with_capacity(rel_prefix.len() + 1 + name.len());
+            s.push_str(rel_prefix);
+            s.push('/');
+            s.push_str(&name);
+            s
+        };
         if should_skip_tree_entry(&name, &rel) {
             continue;
         }
-        let is_dir = path.is_dir();
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        let is_dir = ft.is_dir();
         let children = if is_dir {
-            read_dir_tree(root, &path)?
+            read_dir_tree(&entry.path(), &rel)?
         } else {
             Vec::new()
         };
@@ -366,11 +385,12 @@ pub fn read_markdown_file(
     let abs = canonicalize_in_workspace(workspace_root, rel_path)?;
     let bytes = fs::read(&abs).map_err(|e| format!("failed to read {rel_path}: {e}"))?;
     let content =
-        String::from_utf8(bytes.clone()).map_err(|e| format!("{rel_path} is not valid UTF-8: {e}"))?;
+        String::from_utf8(bytes).map_err(|e| format!("{rel_path} is not valid UTF-8: {e}"))?;
+    let sha256 = sha256_hex(content.as_bytes());
     Ok(MarkdownFilePayload {
         rel_path: rel_path.to_string(),
         content,
-        sha256: sha256_hex(&bytes),
+        sha256,
     })
 }
 

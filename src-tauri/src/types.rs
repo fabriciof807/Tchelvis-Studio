@@ -653,3 +653,24 @@ pub struct GitSwitchBranchResult {
     pub created: bool,
     pub message: String,
 }
+
+/// Status returned by `sync_tchelvis_loops` describing CLI version, update check,
+/// and internal loop workflow sync state.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TchelvisLoopSyncStatus {
+    pub tchelvis_available: bool,
+    pub tchelvis_bin: Option<String>,
+    pub installed_version: Option<String>,
+    pub installed_commit: Option<String>,
+    pub channel: Option<String>,
+    pub internal_synced_version: Option<String>,
+    pub internal_synced_commit: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_commit: Option<String>,
+    pub update_available: bool,
+    pub auto_updated: bool,
+    pub internal_loop_synced: bool,
+    pub workflows_count: usize,
+    pub synced_at: Option<String>,
+    pub message: String,
+}

@@ -92,6 +92,24 @@ export interface LoopCheckResult {
   output: string;
 }
 
+export interface TchelvisLoopSyncStatus {
+  tchelvis_available: boolean;
+  tchelvis_bin?: string | null;
+  installed_version?: string | null;
+  installed_commit?: string | null;
+  channel?: string | null;
+  internal_synced_version?: string | null;
+  internal_synced_commit?: string | null;
+  latest_version?: string | null;
+  latest_commit?: string | null;
+  update_available: boolean;
+  auto_updated: boolean;
+  internal_loop_synced: boolean;
+  workflows_count: number;
+  synced_at?: string | null;
+  message: string;
+}
+
 export interface DispatchLoopOptions {
   use_overrides?: string[];
   max_cycles?: number | null;
@@ -1049,6 +1067,28 @@ export const ipc = {
     return `Confirmed models for '${workflow}' (mock).`;
   },
 
+  async syncTchelvisLoops(autoUpdate = true): Promise<TchelvisLoopSyncStatus> {
+    if (isTauriEnv()) {
+      return invoke<TchelvisLoopSyncStatus>('sync_tchelvis_loops', { autoUpdate });
+    }
+    return {
+      tchelvis_available: true,
+      tchelvis_bin: 'tchelvis',
+      installed_version: '0.2.0',
+      installed_commit: '0a21cc7',
+      channel: 'stable',
+      internal_synced_version: '0.2.0',
+      internal_synced_commit: '0a21cc7',
+      latest_version: '0.2.0',
+      latest_commit: '0a21cc7',
+      update_available: false,
+      auto_updated: false,
+      internal_loop_synced: true,
+      workflows_count: mockWorkflows.length,
+      synced_at: new Date().toISOString(),
+      message: 'Tchelvis loops synced',
+    };
+  },
   async createLoopWorkflow(
     name: string,
     stages: string[],

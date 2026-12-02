@@ -23,6 +23,7 @@ import {
   type PiToolCall,
   type PreviewStatus,
   type RecentWorkspace,
+  type TchelvisLoopSyncStatus,
   type UpdateChannel,
   type WorkspaceInfo,
 } from '../types/ipc';
@@ -54,6 +55,7 @@ interface WorkspaceState {
   openTabs: string[];
   focusedPanel: string | null;
   dirtyFiles: string[];
+  dirtyFilesSet: ReadonlySet<string>;
 
   // One-shot attachments & captures
   oneShotAttachments: OneShotAttachment[];
@@ -71,6 +73,8 @@ interface WorkspaceState {
   // Loops, Lenses, Kanban, Git, Preview
   loopRuns: LoopRunState[];
   loopWorkflows: LoopWorkflowInfo[];
+  tchelvisSyncStatus: TchelvisLoopSyncStatus | null;
+  syncingTchelvis: boolean;
   lenses: LensInfo[];
   kanbanBoard: KanbanBoard | null;
   gitBranches: GitBranchListResult | null;
@@ -107,6 +111,7 @@ interface WorkspaceState {
   refreshLenses: () => Promise<void>;
   refreshLoopRuns: () => Promise<void>;
   refreshLoopWorkflows: () => Promise<void>;
+  syncTchelvisLoops: (autoUpdate?: boolean) => Promise<TchelvisLoopSyncStatus | null>;
   refreshKanbanBoard: () => Promise<void>;
   refreshGitBranches: () => Promise<void>;
   switchGitBranch: (branchName: string) => Promise<GitSwitchBranchResult>;
@@ -273,13 +278,207 @@ function computeZenMode(left: boolean, right: boolean, bottom: boolean): boolean
   return left && right && bottom;
 }
 
-export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
+const pendingDeltas = new Map<string, string>();
+const pendingToolCalls = new Map<string, PiToolCall[]>();
+const pendingToolResults = new Map<
+  string,
+  Map<string, { result_json: string; status: string }>
+>();
+const pendingSubagentStatuses = new Map<string, { status: string; detail?: string }>();
+let piEventRafId: number | null = null;
+let piBatchScheduled = false;
+let piBatchEpoch = 0;
+
+function cancelScheduledPiBatch(): void {
+  if (
+    piEventRafId !== null &&
+    typeof window !== 'undefined' &&
+    typeof window.cancelAnimationFrame === 'function'
+  ) {
+    window.cancelAnimationFrame(piEventRafId);
+  }
+  piEventRafId = null;
+  piBatchScheduled = false;
+  piBatchEpoch += 1;
+}
+
+function clearPendingPiEvents(): void {
+  pendingDeltas.clear();
+  pendingToolCalls.clear();
+  pendingToolResults.clear();
+  pendingSubagentStatuses.clear();
+  cancelScheduledPiBatch();
+}
+
+function findTurnIndex(
+  messages: ChatMessage[],
+  turnIndexMap: Map<string, number> | null,
+  turnId: string
+): { idx: number; map: Map<string, number> | null } {
+  if (messages.length > 0 && messages[messages.length - 1].id === turnId) {
+    return { idx: messages.length - 1, map: turnIndexMap };
+  }
+  let map = turnIndexMap;
+  if (!map) {
+    map = new Map<string, number>();
+    for (let i = 0; i < messages.length; i += 1) {
+      map.set(messages[i].id, i);
+    }
+  }
+  return { idx: map.get(turnId) ?? -1, map };
+}
+
+export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
+  const flushPendingPiEvents = (): void => {
+    cancelScheduledPiBatch();
+
+    if (
+      pendingDeltas.size === 0 &&
+      pendingToolCalls.size === 0 &&
+      pendingToolResults.size === 0 &&
+      pendingSubagentStatuses.size === 0
+    ) {
+      return;
+    }
+
+    const deltas = pendingDeltas.size > 0 ? Array.from(pendingDeltas.entries()) : null;
+    const toolCalls = pendingToolCalls.size > 0 ? Array.from(pendingToolCalls.entries()) : null;
+    const toolResults = pendingToolResults.size > 0 ? Array.from(pendingToolResults.entries()) : null;
+    const subagents =
+      pendingSubagentStatuses.size > 0 ? Array.from(pendingSubagentStatuses.entries()) : null;
+
+    pendingDeltas.clear();
+    pendingToolCalls.clear();
+    pendingToolResults.clear();
+    pendingSubagentStatuses.clear();
+
+    set((state) => {
+      const patch: Partial<WorkspaceState> = {};
+
+      if (deltas || toolCalls || toolResults) {
+        const updated = [...state.chatMessages];
+        let turnIndexMap: Map<string, number> | null = null;
+        let lastTurnId = state.activeTurnId;
+        const nowIso = new Date().toISOString();
+
+        if (deltas) {
+          for (const [turnId, deltaText] of deltas) {
+            lastTurnId = turnId;
+            const found = findTurnIndex(updated, turnIndexMap, turnId);
+            turnIndexMap = found.map;
+            if (found.idx >= 0) {
+              updated[found.idx] = {
+                ...updated[found.idx],
+                text: updated[found.idx].text + deltaText,
+              };
+            } else {
+              updated.push({
+                id: turnId,
+                role: 'assistant',
+                text: deltaText,
+                timestamp: nowIso,
+              });
+              turnIndexMap?.set(turnId, updated.length - 1);
+            }
+          }
+          patch.activeTurnId = lastTurnId;
+        }
+
+        if (toolCalls) {
+          for (const [turnId, calls] of toolCalls) {
+            const found = findTurnIndex(updated, turnIndexMap, turnId);
+            turnIndexMap = found.map;
+            if (found.idx >= 0) {
+              const existingCalls = updated[found.idx].tool_calls ?? [];
+              updated[found.idx] = {
+                ...updated[found.idx],
+                tool_calls: [...existingCalls, ...calls],
+              };
+            } else {
+              updated.push({
+                id: turnId,
+                role: 'assistant',
+                text: '',
+                timestamp: nowIso,
+                tool_calls: [...calls],
+              });
+              turnIndexMap?.set(turnId, updated.length - 1);
+            }
+          }
+        }
+
+        if (toolResults) {
+          for (const [turnId, resultsMap] of toolResults) {
+            const found = findTurnIndex(updated, turnIndexMap, turnId);
+            turnIndexMap = found.map;
+            if (found.idx < 0) continue;
+            const existingCalls = updated[found.idx].tool_calls;
+            if (!existingCalls || existingCalls.length === 0) continue;
+            let nextCalls: PiToolCall[] | null = null;
+            for (let j = 0; j < existingCalls.length; j += 1) {
+              const tc = existingCalls[j];
+              const res = resultsMap.get(tc.id);
+              if (res) {
+                if (!nextCalls) {
+                  nextCalls = [...existingCalls];
+                }
+                nextCalls[j] = {
+                  ...tc,
+                  result_json: res.result_json,
+                  status: res.status,
+                };
+              }
+            }
+            if (nextCalls) {
+              updated[found.idx] = {
+                ...updated[found.idx],
+                tool_calls: nextCalls,
+              };
+            }
+          }
+        }
+
+        patch.chatMessages = updated;
+      }
+
+      if (subagents) {
+        const nextStatuses = { ...state.subagentStatuses };
+        for (const [subagent, info] of subagents) {
+          nextStatuses[subagent] = info;
+        }
+        patch.subagentStatuses = nextStatuses;
+      }
+
+      return patch;
+    });
+  };
+
+  const schedulePiEventFlush = (): void => {
+    if (piBatchScheduled) return;
+    piBatchScheduled = true;
+    const epoch = piBatchEpoch;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      piEventRafId = window.requestAnimationFrame(() => {
+        piEventRafId = null;
+        if (epoch !== piBatchEpoch) return;
+        flushPendingPiEvents();
+      });
+    } else {
+      queueMicrotask(() => {
+        if (epoch !== piBatchEpoch) return;
+        flushPendingPiEvents();
+      });
+    }
+  };
+
+  return {
   workspace: null,
   recentWorkspaces: [],
   fileTree: [],
   openTabs: [],
   focusedPanel: null,
   dirtyFiles: [],
+  dirtyFilesSet: new Set<string>(),
 
   oneShotAttachments: [],
   totalCapturesBytes: 0,
@@ -294,6 +493,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   loopRuns: [],
   loopWorkflows: [],
+  tchelvisSyncStatus: null,
+  syncingTchelvis: false,
   lenses: [],
   kanbanBoard: null,
   gitBranches: null,
@@ -346,11 +547,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   },
 
   openWorkspace: async (path: string) => {
+    clearPendingPiEvents();
     const info = await ipc.openWorkspace(path);
     set({
       workspace: info,
       openTabs: [],
       dirtyFiles: [],
+      dirtyFilesSet: new Set<string>(),
       oneShotAttachments: [],
       chatMessages: [],
       subagentStatuses: {},
@@ -400,14 +603,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       piSetupStatus: piSetup,
       piSetupOpen: piSetup?.needs_setup === true,
     });
+
+    void get().syncTchelvisLoops(true);
   },
 
   closeWorkspace: () => {
+    clearPendingPiEvents();
     set({
       workspace: null,
       fileTree: [],
       openTabs: [],
       dirtyFiles: [],
+      dirtyFilesSet: new Set<string>(),
       oneShotAttachments: [],
       chatMessages: [],
       lenses: [],
@@ -438,6 +645,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   refreshLoopWorkflows: async () => {
     const loopWorkflows = await ipc.listLoopWorkflows();
     set({ loopWorkflows });
+  },
+
+  syncTchelvisLoops: async (autoUpdate = true) => {
+    set({ syncingTchelvis: true });
+    try {
+      const res = await ipc.syncTchelvisLoops(autoUpdate);
+      set({ tchelvisSyncStatus: res });
+      if (res.internal_loop_synced || res.auto_updated) {
+        get().refreshLoopWorkflows().catch(() => {});
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      set({ syncingTchelvis: false });
+    }
   },
 
   refreshKanbanBoard: async () => {
@@ -482,19 +705,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     })),
 
   unregisterOpenTab: (relPath) =>
-    set((state) => ({
-      openTabs: state.openTabs.filter((t) => t !== relPath),
-      dirtyFiles: state.dirtyFiles.filter((f) => f !== relPath),
-    })),
+    set((state) => {
+      const openTabs = state.openTabs.filter((t) => t !== relPath);
+      if (!state.dirtyFilesSet.has(relPath)) {
+        return { openTabs };
+      }
+      const nextSet = new Set(state.dirtyFilesSet);
+      nextSet.delete(relPath);
+      return {
+        openTabs,
+        dirtyFiles: state.dirtyFiles.filter((f) => f !== relPath),
+        dirtyFilesSet: nextSet,
+      };
+    }),
 
   markDirty: (relPath, isDirty) =>
     set((state) => {
-      const exists = state.dirtyFiles.includes(relPath);
+      const exists = state.dirtyFilesSet.has(relPath);
       if (isDirty && !exists) {
-        return { dirtyFiles: [...state.dirtyFiles, relPath] };
+        const nextSet = new Set(state.dirtyFilesSet);
+        nextSet.add(relPath);
+        return { dirtyFiles: [...state.dirtyFiles, relPath], dirtyFilesSet: nextSet };
       }
       if (!isDirty && exists) {
-        return { dirtyFiles: state.dirtyFiles.filter((f) => f !== relPath) };
+        const nextSet = new Set(state.dirtyFilesSet);
+        nextSet.delete(relPath);
+        return {
+          dirtyFiles: state.dirtyFiles.filter((f) => f !== relPath),
+          dirtyFilesSet: nextSet,
+        };
       }
       return state;
     }),
@@ -1008,6 +1247,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         mode: ack.mode,
         tool_calls: combinedToolCalls,
       };
+      flushPendingPiEvents();
       set((s) => {
         // Avoid duplicating if streaming already created this turn_id
         const existingIdx = s.chatMessages.findIndex((m) => m.id === ack.turn_id);
@@ -1030,6 +1270,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         };
       });
     } catch (err) {
+      flushPendingPiEvents();
       const errorMsg: ChatMessage = {
         id: `err-${Date.now()}`,
         role: 'system',
@@ -1048,69 +1289,121 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
   handlePiEvent: (event: PiEventPayload) => {
     if (event.kind === 'message_delta') {
-      set((state) => {
-        const idx = state.chatMessages.findIndex((m) => m.id === event.turn_id);
-        if (idx >= 0) {
-          const updated = [...state.chatMessages];
-          updated[idx] = { ...updated[idx], text: updated[idx].text + event.delta };
-          return { chatMessages: updated, activeTurnId: event.turn_id };
-        }
-        return {
-          activeTurnId: event.turn_id,
-          chatMessages: [
-            ...state.chatMessages,
-            {
-              id: event.turn_id,
-              role: 'assistant',
-              text: event.delta,
-              timestamp: new Date().toISOString(),
-            },
-          ],
-        };
-      });
-    } else if (event.kind === 'tool_call') {
-      set((state) => {
-        const idx = state.chatMessages.findIndex((m) => m.id === event.turn_id);
-        if (idx < 0) {
+      if (!piBatchScheduled) {
+        set((state) => {
+          const msgs = state.chatMessages;
+          const idx =
+            msgs.length > 0 && msgs[msgs.length - 1].id === event.turn_id
+              ? msgs.length - 1
+              : msgs.findIndex((m) => m.id === event.turn_id);
+          if (idx >= 0) {
+            const updated = [...msgs];
+            updated[idx] = { ...updated[idx], text: updated[idx].text + event.delta };
+            return { chatMessages: updated, activeTurnId: event.turn_id };
+          }
           return {
+            activeTurnId: event.turn_id,
             chatMessages: [
-              ...state.chatMessages,
+              ...msgs,
               {
                 id: event.turn_id,
                 role: 'assistant',
-                text: '',
+                text: event.delta,
                 timestamp: new Date().toISOString(),
-                tool_calls: [event.tool_call],
               },
             ],
           };
-        }
-        const updated = [...state.chatMessages];
-        const existingCalls = updated[idx].tool_calls ?? [];
-        updated[idx] = { ...updated[idx], tool_calls: [...existingCalls, event.tool_call] };
-        return { chatMessages: updated };
-      });
-    } else if (event.kind === 'tool_result') {
-      set((state) => {
-        const idx = state.chatMessages.findIndex((m) => m.id === event.turn_id);
-        if (idx < 0) return state;
-        const updated = [...state.chatMessages];
-        const calls = (updated[idx].tool_calls ?? []).map((tc) =>
-          tc.id === event.tool_id
-            ? { ...tc, result_json: event.result_json, status: event.status }
-            : tc
+        });
+        schedulePiEventFlush();
+      } else {
+        pendingDeltas.set(
+          event.turn_id,
+          (pendingDeltas.get(event.turn_id) ?? '') + event.delta
         );
-        updated[idx] = { ...updated[idx], tool_calls: calls };
-        return { chatMessages: updated };
-      });
+      }
+    } else if (event.kind === 'tool_call') {
+      if (!piBatchScheduled) {
+        set((state) => {
+          const msgs = state.chatMessages;
+          const idx =
+            msgs.length > 0 && msgs[msgs.length - 1].id === event.turn_id
+              ? msgs.length - 1
+              : msgs.findIndex((m) => m.id === event.turn_id);
+          if (idx < 0) {
+            return {
+              chatMessages: [
+                ...msgs,
+                {
+                  id: event.turn_id,
+                  role: 'assistant',
+                  text: '',
+                  timestamp: new Date().toISOString(),
+                  tool_calls: [event.tool_call],
+                },
+              ],
+            };
+          }
+          const updated = [...msgs];
+          const existingCalls = updated[idx].tool_calls ?? [];
+          updated[idx] = { ...updated[idx], tool_calls: [...existingCalls, event.tool_call] };
+          return { chatMessages: updated };
+        });
+        schedulePiEventFlush();
+      } else {
+        let list = pendingToolCalls.get(event.turn_id);
+        if (!list) {
+          list = [];
+          pendingToolCalls.set(event.turn_id, list);
+        }
+        list.push(event.tool_call);
+      }
+    } else if (event.kind === 'tool_result') {
+      if (!piBatchScheduled) {
+        set((state) => {
+          const msgs = state.chatMessages;
+          const idx =
+            msgs.length > 0 && msgs[msgs.length - 1].id === event.turn_id
+              ? msgs.length - 1
+              : msgs.findIndex((m) => m.id === event.turn_id);
+          if (idx < 0) return state;
+          const updated = [...msgs];
+          const calls = (updated[idx].tool_calls ?? []).map((tc) =>
+            tc.id === event.tool_id
+              ? { ...tc, result_json: event.result_json, status: event.status }
+              : tc
+          );
+          updated[idx] = { ...updated[idx], tool_calls: calls };
+          return { chatMessages: updated };
+        });
+        schedulePiEventFlush();
+      } else {
+        let turnResults = pendingToolResults.get(event.turn_id);
+        if (!turnResults) {
+          turnResults = new Map();
+          pendingToolResults.set(event.turn_id, turnResults);
+        }
+        turnResults.set(event.tool_id, {
+          result_json: event.result_json,
+          status: event.status,
+        });
+      }
     } else if (event.kind === 'subagent_status') {
-      set((state) => ({
-        subagentStatuses: {
-          ...state.subagentStatuses,
-          [event.subagent]: { status: event.status, detail: event.detail },
-        },
-      }));
+      if (!piBatchScheduled) {
+        set((state) => ({
+          subagentStatuses: {
+            ...state.subagentStatuses,
+            [event.subagent]: { status: event.status, detail: event.detail },
+          },
+        }));
+        schedulePiEventFlush();
+      } else {
+        pendingSubagentStatuses.set(event.subagent, {
+          status: event.status,
+          detail: event.detail,
+        });
+      }
     } else if (event.kind === 'compaction_notice') {
+      flushPendingPiEvents();
       set({ compactionNotice: event.message });
     }
   },
@@ -1216,4 +1509,5 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
     return cmd;
   },
-}));
+  };
+});

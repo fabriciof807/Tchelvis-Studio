@@ -3,9 +3,11 @@ use crate::types::{
     AmbientEnvelope, DispatchLoopOptions, LensInfo, LoopCheckResult, LoopRunState, LoopStage,
     LoopWorkflowDetails, LoopWorkflowInfo, LoopWorkflowStageInfo, PiAuthCheckResult,
     PiConfigureProviderRequest, PiProviderCatalogEntry, PiSetupStatus, PiToolCall, PiTurnAck,
+    TchelvisLoopSyncStatus,
 };
 use crate::workspace::{canonicalize_in_workspace, config_dir, current_socket_path, sha256_hex};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -384,16 +386,24 @@ fn run_command_capture_with_timeout(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!("command timed out after {}s", timeout.as_secs()));
                 }
-                thread::sleep(Duration::from_millis(20));
+                let sleep_dur = Duration::from_millis(poll_ms).min(deadline - now);
+                thread::sleep(sleep_dur);
+                poll_ms = match poll_ms {
+                    1 => 2,
+                    2 => 5,
+                    _ => 10,
+                };
             }
             Err(e) => return Err(format!("failed waiting for command: {e}")),
         }
@@ -1078,160 +1088,253 @@ impl ProcessPiAdapter {
         )
     }
 
+    #[cfg(test)]
     fn parse_pi_jsonl_output(stdout: &str) -> Result<(String, Vec<PiToolCall>), String> {
-        let mut streamed_text = String::new();
-        let mut final_text = String::new();
-        let mut tool_calls: Vec<PiToolCall> = Vec::new();
-
+        let mut parser = PiJsonlParser::new();
         for line in stdout.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                continue;
-            };
-            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            match ev_type {
-                "message_update" => {
-                    if let Some(ame) = val.get("assistantMessageEvent").and_then(|v| v.as_object())
-                    {
-                        let ame_type = ame.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if ame_type == "text_delta" {
-                            if let Some(delta) = ame.get("delta").and_then(|v| v.as_str()) {
-                                streamed_text.push_str(delta);
-                            }
-                        } else if ame_type == "toolcall_start" {
-                            let id = ame
-                                .get("id")
-                                .or_else(|| ame.get("toolCallId"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
-                            let name = ame
-                                .get("name")
-                                .or_else(|| ame.get("toolName"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool")
-                                .to_string();
-                            if !tool_calls.iter().any(|t| t.id == id) {
-                                tool_calls.push(PiToolCall {
-                                    id,
-                                    name,
-                                    arguments_json: "{}".to_string(),
-                                    result_json: None,
-                                    status: "running".to_string(),
-                                });
+            parser.push_line(line)?;
+        }
+        Ok(parser.finish())
+    }
+}
+
+#[derive(Deserialize)]
+struct PiJsonlLine<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Cow<'a, str>,
+    #[serde(rename = "assistantMessageEvent", default, borrow)]
+    assistant_message_event: Option<PiAssistantEvent<'a>>,
+    #[serde(rename = "toolCallId", default, borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(rename = "toolName", default, borrow)]
+    tool_name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default)]
+    args: Option<serde_json::Value>,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(rename = "isError", default)]
+    is_error: Option<bool>,
+    #[serde(default, borrow)]
+    message: Option<PiMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct PiAssistantEvent<'a> {
+    #[serde(rename = "type", default, borrow)]
+    event_type: Cow<'a, str>,
+    #[serde(default, borrow)]
+    delta: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(rename = "toolCallId", default, borrow)]
+    tool_call_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(rename = "toolName", default, borrow)]
+    tool_name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct PiMessage<'a> {
+    #[serde(default, borrow)]
+    role: Cow<'a, str>,
+    #[serde(rename = "stopReason", default, borrow)]
+    stop_reason: Option<Cow<'a, str>>,
+    #[serde(rename = "errorMessage", default, borrow)]
+    error_message: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    content: Option<Vec<PiContentBlock<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct PiContentBlock<'a> {
+    #[serde(rename = "type", default, borrow)]
+    block_type: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+struct PiJsonlParser {
+    streamed_text: String,
+    final_text: String,
+    tool_calls: Vec<PiToolCall>,
+    tool_index: std::collections::HashMap<String, usize>,
+}
+
+impl PiJsonlParser {
+    fn new() -> Self {
+        Self {
+            streamed_text: String::with_capacity(4096),
+            final_text: String::new(),
+            tool_calls: Vec::new(),
+            tool_index: std::collections::HashMap::new(),
+        }
+    }
+
+    fn push_line(&mut self, line: &str) -> Result<(), String> {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            return Ok(());
+        }
+        let Ok(ev) = serde_json::from_str::<PiJsonlLine<'_>>(trimmed) else {
+            return Ok(());
+        };
+        match ev.event_type.as_ref() {
+            "message_update" => {
+                if let Some(ame) = ev.assistant_message_event {
+                    if ame.event_type == "text_delta" {
+                        if let Some(delta) = ame.delta {
+                            self.streamed_text.push_str(&delta);
+                        }
+                    } else if ame.event_type == "toolcall_start" {
+                        let id_cow = ame.id.or(ame.tool_call_id);
+                        if let Some(ref s) = id_cow {
+                            if self.tool_index.contains_key(s.as_ref()) {
+                                return Ok(());
                             }
                         }
-                    }
-                }
-                "tool_execution_start" => {
-                    let id = val
-                        .get("toolCallId")
-                        .or_else(|| val.get("id"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
-                    let name = val
-                        .get("toolName")
-                        .or_else(|| val.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("tool")
-                        .to_string();
-                    let arguments_json = truncate_utf8(
-                        &val.get("args")
-                            .or_else(|| val.get("arguments"))
-                            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
-                            .unwrap_or_else(|| "{}".to_string()),
-                        MAX_TOOL_PAYLOAD_BYTES,
-                    );
-                    if let Some(existing) = tool_calls.iter_mut().find(|t| t.id == id) {
-                        existing.name = name;
-                        existing.arguments_json = arguments_json;
-                        existing.status = "running".to_string();
-                    } else {
-                        tool_calls.push(PiToolCall {
+                        let id = match id_cow {
+                            Some(s) => s.into_owned(),
+                            None => format!("tool-{}", self.tool_calls.len()),
+                        };
+                        let name = ame
+                            .name
+                            .or(ame.tool_name)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| "tool".to_string());
+                        let idx = self.tool_calls.len();
+                        self.tool_index.insert(id.clone(), idx);
+                        self.tool_calls.push(PiToolCall {
                             id,
                             name,
-                            arguments_json,
+                            arguments_json: "{}".to_string(),
                             result_json: None,
                             status: "running".to_string(),
                         });
                     }
                 }
-                "tool_execution_end" => {
-                    let id = val
-                        .get("toolCallId")
-                        .or_else(|| val.get("id"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("tool-{}", tool_calls.len()));
-                    let is_error = val
-                        .get("isError")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let result_json = val
-                        .get("result")
-                        .map(|v| truncate_utf8(&serde_json::to_string(v).unwrap_or_default(), MAX_TOOL_PAYLOAD_BYTES));
-                    let status = if is_error { "error" } else { "completed" }.to_string();
-                    if let Some(existing) = tool_calls.iter_mut().find(|t| t.id == id) {
-                        existing.result_json = result_json;
-                        existing.status = status;
-                    } else {
-                        let name = val
-                            .get("toolName")
-                            .or_else(|| val.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_string();
-                        tool_calls.push(PiToolCall {
-                            id,
-                            name,
-                            arguments_json: "{}".to_string(),
-                            result_json,
-                            status,
-                        });
+            }
+            "tool_execution_start" => {
+                let id_cow = ev.tool_call_id.or(ev.id);
+                let existing_idx = id_cow
+                    .as_deref()
+                    .and_then(|s| self.tool_index.get(s).copied());
+                let name = ev
+                    .tool_name
+                    .or(ev.name)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|| "tool".to_string());
+                let arguments_json = match ev.args.or(ev.arguments) {
+                    Some(v) => truncate_utf8(
+                        &serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string()),
+                        MAX_TOOL_PAYLOAD_BYTES,
+                    ),
+                    None => "{}".to_string(),
+                };
+                if let Some(idx) = existing_idx {
+                    let existing = &mut self.tool_calls[idx];
+                    existing.name = name;
+                    existing.arguments_json = arguments_json;
+                    if existing.status != "running" {
+                        existing.status = "running".to_string();
                     }
+                } else {
+                    let id = id_cow
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| format!("tool-{}", self.tool_calls.len()));
+                    let idx = self.tool_calls.len();
+                    self.tool_index.insert(id.clone(), idx);
+                    self.tool_calls.push(PiToolCall {
+                        id,
+                        name,
+                        arguments_json,
+                        result_json: None,
+                        status: "running".to_string(),
+                    });
                 }
-                "message_end" => {
-                    if let Some(msg) = val.get("message").and_then(|v| v.as_object()) {
-                        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                        if role == "assistant" {
-                            if msg.get("stopReason").and_then(|v| v.as_str()) == Some("error") {
-                                let err_msg = msg
-                                    .get("errorMessage")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Unknown Pi assistant error");
-                                return Err(err_msg.to_string());
-                            }
-                            if let Some(content) = msg.get("content").and_then(|v| v.as_array()) {
-                                let mut parts = Vec::new();
-                                for block in content {
-                                    if block.get("type").and_then(|v| v.as_str()) == Some("text") {
-                                        if let Some(t) = block.get("text").and_then(|v| v.as_str())
-                                        {
-                                            parts.push(t);
+            }
+            "tool_execution_end" => {
+                let id_cow = ev.tool_call_id.or(ev.id);
+                let existing_idx = id_cow
+                    .as_deref()
+                    .and_then(|s| self.tool_index.get(s).copied());
+                let is_error = ev.is_error.unwrap_or(false);
+                let result_json = ev.result.map(|v| {
+                    truncate_utf8(
+                        &serde_json::to_string(&v).unwrap_or_default(),
+                        MAX_TOOL_PAYLOAD_BYTES,
+                    )
+                });
+                let status = if is_error { "error" } else { "completed" }.to_string();
+                if let Some(idx) = existing_idx {
+                    let existing = &mut self.tool_calls[idx];
+                    existing.result_json = result_json;
+                    existing.status = status;
+                } else {
+                    let id = id_cow
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| format!("tool-{}", self.tool_calls.len()));
+                    let name = ev
+                        .tool_name
+                        .or(ev.name)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|| "tool".to_string());
+                    let idx = self.tool_calls.len();
+                    self.tool_index.insert(id.clone(), idx);
+                    self.tool_calls.push(PiToolCall {
+                        id,
+                        name,
+                        arguments_json: "{}".to_string(),
+                        result_json,
+                        status,
+                    });
+                }
+            }
+            "message_end" => {
+                if let Some(msg) = ev.message {
+                    if msg.role == "assistant" {
+                        if msg.stop_reason.as_deref() == Some("error") {
+                            let err_msg = msg
+                                .error_message
+                                .as_deref()
+                                .unwrap_or("Unknown Pi assistant error");
+                            return Err(err_msg.to_string());
+                        }
+                        if let Some(content) = msg.content {
+                            let mut saw_text = false;
+                            for block in content {
+                                if block.block_type == "text" {
+                                    if let Some(t) = block.text {
+                                        if !saw_text {
+                                            self.final_text.clear();
+                                            saw_text = true;
                                         }
+                                        self.final_text.push_str(&t);
                                     }
-                                }
-                                if !parts.is_empty() {
-                                    final_text = parts.join("");
                                 }
                             }
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
+        Ok(())
+    }
 
-        let reply = if !final_text.trim().is_empty() {
-            final_text
+    fn finish(self) -> (String, Vec<PiToolCall>) {
+        let reply = if !self.final_text.trim().is_empty() {
+            self.final_text
         } else {
-            streamed_text
+            self.streamed_text
         };
-        Ok((reply, tool_calls))
+        (reply, self.tool_calls)
     }
 }
 
@@ -1325,20 +1428,26 @@ impl PiSidecarAdapter for ProcessPiAdapter {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let stdout_handle = thread::spawn(move || {
-            let mut buf = String::new();
+        let stdout_handle = thread::spawn(move || -> Result<(String, Vec<PiToolCall>), String> {
+            let mut parser = PiJsonlParser::new();
             if let Some(r) = stdout_pipe {
                 let mut reader = BufReader::new(r);
-                let mut raw_line = Vec::new();
+                let mut raw_line = Vec::with_capacity(1024);
                 while let Ok(n) = reader.read_until(b'\n', &mut raw_line) {
                     if n == 0 {
                         break;
                     }
-                    buf.push_str(&String::from_utf8_lossy(&raw_line));
+                    match std::str::from_utf8(&raw_line) {
+                        Ok(s) => parser.push_line(s)?,
+                        Err(_) => {
+                            let lossy = String::from_utf8_lossy(&raw_line);
+                            parser.push_line(&lossy)?;
+                        }
+                    }
                     raw_line.clear();
                 }
             }
-            buf
+            Ok(parser.finish())
         });
         let stderr_handle = thread::spawn(move || {
             let mut buf = String::new();
@@ -1352,6 +1461,7 @@ impl PiSidecarAdapter for ProcessPiAdapter {
 
         let timeout = Duration::from_secs(180);
         let deadline = Instant::now() + timeout;
+        let mut poll_ms = 1u64;
         let status = loop {
             let Some(ref mut c) = self.child else {
                 return Err("pi process was terminated".to_string());
@@ -1362,14 +1472,21 @@ impl PiSidecarAdapter for ProcessPiAdapter {
                     break st;
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         unsafe {
                             libc::killpg(pid, libc::SIGTERM);
                         }
                         self.shutdown();
                         return Err("pi timed out after 180s".to_string());
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    let sleep_dur = Duration::from_millis(poll_ms).min(deadline - now);
+                    thread::sleep(sleep_dur);
+                    poll_ms = match poll_ms {
+                        1 => 2,
+                        2 => 5,
+                        _ => 10,
+                    };
                 }
                 Err(e) => {
                     self.child = None;
@@ -1378,13 +1495,10 @@ impl PiSidecarAdapter for ProcessPiAdapter {
             }
         };
 
-        let stdout = stdout_handle.join().unwrap_or_default();
+        let (reply_text, tool_calls) = stdout_handle
+            .join()
+            .map_err(|_| "pi stdout reader thread panicked".to_string())??;
         let stderr = stderr_handle.join().unwrap_or_default();
-
-        let (reply_text, tool_calls) = match Self::parse_pi_jsonl_output(&stdout) {
-            Ok(parsed) => parsed,
-            Err(err_msg) => return Err(err_msg),
-        };
 
         if !status.success() && reply_text.trim().is_empty() {
             let detail = stderr.trim();
@@ -1983,6 +2097,282 @@ fn try_detect_started_run(
     None
 }
 
+const TCHELVIS_LOOP_STATE_FILE: &str = "tchelvis-loop-state.json";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
+struct TchelvisLoopSyncRecord {
+    synced_version: Option<String>,
+    synced_commit: Option<String>,
+    channel: Option<String>,
+    synced_at: Option<String>,
+    workflows: Vec<LoopWorkflowInfo>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct TchelvisUpdateCheckJson {
+    current_version: Option<String>,
+    current_commit: Option<String>,
+    channel: Option<String>,
+    latest_version: Option<String>,
+    latest_commit: Option<String>,
+    update_available: bool,
+}
+
+/// Parses `tchelvis --version` output into `(version, channel, commit)`.
+/// Examples:
+/// - `tchelvis 0.2.0 (nightly 0a21cc7)` -> `(Some("0.2.0"), Some("nightly"), Some("0a21cc7"))`
+/// - `tchelvis 0.2.0` -> `(Some("0.2.0"), None, None)`
+pub fn parse_tchelvis_version_output(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return (None, None, None);
+    };
+    let Some(rest) = line.strip_prefix("tchelvis") else {
+        return (None, None, None);
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return (None, None, None);
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return (None, None, None);
+    }
+    let (version_str, tail) = match rest.split_once(char::is_whitespace) {
+        Some((v, t)) => (v.trim(), t.trim()),
+        None => (rest, ""),
+    };
+    if version_str.is_empty() {
+        return (None, None, None);
+    }
+    let version = Some(version_str.to_string());
+    if tail.is_empty() {
+        return (version, None, None);
+    }
+    if let (Some(open), Some(close)) = (tail.find('('), tail.rfind(')')) {
+        if close > open + 1 {
+            let inner = tail[open + 1..close].trim();
+            let mut parts = inner.split_whitespace();
+            let first = parts.next().map(|s| s.to_string());
+            let second = parts.next().map(|s| s.to_string());
+            return match (first, second) {
+                (Some(ch), Some(cm)) => (version, Some(ch), Some(cm)),
+                (Some(only), None) => (version, Some(only), None),
+                _ => (version, None, None),
+            };
+        }
+    }
+    (version, None, None)
+}
+
+fn parse_tchelvis_update_check_json(raw: &str) -> Option<TchelvisUpdateCheckJson> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<TchelvisUpdateCheckJson>(trimmed).ok()
+}
+
+fn read_tchelvis_loop_state(hub_config_dir: &Path) -> TchelvisLoopSyncRecord {
+    let path = hub_config_dir.join(TCHELVIS_LOOP_STATE_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<TchelvisLoopSyncRecord>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn cached_or_default_workflows(hub_config_dir: &Path) -> Vec<LoopWorkflowInfo> {
+    let record = read_tchelvis_loop_state(hub_config_dir);
+    if record.workflows.is_empty() {
+        default_preset_workflows()
+    } else {
+        record.workflows
+    }
+}
+
+fn current_rfc3339_timestamp() -> Option<String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| format_epoch_ms_rfc3339(d.as_millis() as u64))
+}
+
+fn run_tchelvis_version(bin: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    match run_command_capture_with_timeout(&mut cmd, Duration::from_secs(5)) {
+        Ok((status, stdout, stderr)) if status.success() => {
+            let parsed = parse_tchelvis_version_output(&stdout);
+            if parsed.0.is_some() {
+                parsed
+            } else {
+                parse_tchelvis_version_output(&stderr)
+            }
+        }
+        _ => (None, None, None),
+    }
+}
+
+/// Checks installed `tchelvis` version, checks for updates, auto-updates when safe
+/// (no running loops), and syncs internal loop workflows into `<hub_config_dir>/tchelvis-loop-state.json`.
+pub fn sync_tchelvis_loop_in(
+    bin_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    hub_config_dir: &Path,
+    auto_update: bool,
+    has_running_loops: bool,
+) -> Result<TchelvisLoopSyncStatus, String> {
+    let state_path = hub_config_dir.join(TCHELVIS_LOOP_STATE_FILE);
+    let mut record = read_tchelvis_loop_state(hub_config_dir);
+
+    let Some(bin) = bin_path else {
+        return Ok(TchelvisLoopSyncStatus {
+            tchelvis_available: false,
+            tchelvis_bin: None,
+            installed_version: None,
+            installed_commit: None,
+            channel: record.channel.clone(),
+            internal_synced_version: record.synced_version.clone(),
+            internal_synced_commit: record.synced_commit.clone(),
+            latest_version: None,
+            latest_commit: None,
+            update_available: false,
+            auto_updated: false,
+            internal_loop_synced: false,
+            workflows_count: record.workflows.len(),
+            synced_at: record.synced_at.clone(),
+            message: "tchelvis binary not found on PATH; using cached or preset workflows."
+                .to_string(),
+        });
+    };
+
+    let tchelvis_bin = Some(bin.to_string_lossy().to_string());
+    let (mut installed_version, mut channel, mut installed_commit) = run_tchelvis_version(bin);
+
+    let mut update_cmd = Command::new(bin);
+    update_cmd.args(["update", "--check", "--json"]);
+    let mut latest_version = None;
+    let mut latest_commit = None;
+    let mut update_available = false;
+    if let Ok((status, stdout, _stderr)) =
+        run_command_capture_with_timeout(&mut update_cmd, Duration::from_secs(10))
+    {
+        if status.success() {
+            if let Some(info) = parse_tchelvis_update_check_json(&stdout) {
+                if installed_version.is_none() {
+                    installed_version = info.current_version.filter(|s| !s.trim().is_empty());
+                }
+                if installed_commit.is_none() {
+                    installed_commit = info.current_commit.filter(|s| !s.trim().is_empty());
+                }
+                if channel.is_none() {
+                    channel = info.channel.filter(|s| !s.trim().is_empty());
+                }
+                latest_version = info.latest_version.filter(|s| !s.trim().is_empty());
+                latest_commit = info.latest_commit.filter(|s| !s.trim().is_empty());
+                update_available = info.update_available;
+            }
+        }
+    }
+
+    let mut auto_updated = false;
+    let mut deferred_update = false;
+    if auto_update && update_available {
+        if has_running_loops {
+            deferred_update = true;
+        } else {
+            let mut apply_cmd = Command::new(bin);
+            apply_cmd.args(["update", "--no-setup"]);
+            if let Ok((status, _stdout, _stderr)) =
+                run_command_capture_with_timeout(&mut apply_cmd, Duration::from_secs(60))
+            {
+                if status.success() {
+                    auto_updated = true;
+                    update_available = false;
+                    let (new_ver, new_ch, new_commit) = run_tchelvis_version(bin);
+                    if new_ver.is_some() {
+                        installed_version = new_ver;
+                    }
+                    if new_ch.is_some() {
+                        channel = new_ch;
+                    }
+                    if new_commit.is_some() {
+                        installed_commit = new_commit;
+                    }
+                }
+            }
+        }
+    }
+
+    let version_changed =
+        installed_version != record.synced_version || installed_commit != record.synced_commit;
+    let needs_sync = version_changed || auto_updated || record.workflows.is_empty();
+    let mut internal_loop_synced = false;
+
+    if needs_sync {
+        let mut list_cmd = Command::new(bin);
+        if let Some(ws) = workspace_root {
+            list_cmd.current_dir(ws);
+        }
+        list_cmd.args(["loop", "list"]);
+        if let Ok((status, stdout, _stderr)) =
+            run_command_capture_with_timeout(&mut list_cmd, Duration::from_secs(5))
+        {
+            if status.success() {
+                let parsed = parse_workflow_list_output(&stdout);
+                record.synced_version = installed_version.clone();
+                record.synced_commit = installed_commit.clone();
+                if channel.is_some() {
+                    record.channel = channel.clone();
+                }
+                record.synced_at = current_rfc3339_timestamp();
+                record.workflows = parsed;
+                let value = serde_json::to_value(&record)
+                    .map_err(|e| format!("failed to serialize tchelvis loop state: {e}"))?;
+                write_json_atomic(&state_path, &value, 0o600)?;
+                internal_loop_synced = true;
+            }
+        }
+    }
+
+    let message = if auto_updated && internal_loop_synced {
+        "Updated tchelvis and synced internal loop workflows.".to_string()
+    } else if auto_updated {
+        "Updated tchelvis binary.".to_string()
+    } else if deferred_update && internal_loop_synced {
+        "Synced internal loop workflows; tchelvis update deferred while loops are running."
+            .to_string()
+    } else if deferred_update {
+        "tchelvis update available; binary update deferred while loops are running.".to_string()
+    } else if update_available && internal_loop_synced {
+        "Synced internal loop workflows; tchelvis update available.".to_string()
+    } else if update_available {
+        "tchelvis update available.".to_string()
+    } else if internal_loop_synced {
+        "Synced internal loop workflows with tchelvis.".to_string()
+    } else {
+        "tchelvis and internal loop workflows are up to date.".to_string()
+    };
+
+    Ok(TchelvisLoopSyncStatus {
+        tchelvis_available: true,
+        tchelvis_bin,
+        installed_version,
+        installed_commit,
+        channel: channel.or_else(|| record.channel.clone()),
+        internal_synced_version: record.synced_version.clone(),
+        internal_synced_commit: record.synced_commit.clone(),
+        latest_version,
+        latest_commit,
+        update_available,
+        auto_updated,
+        internal_loop_synced,
+        workflows_count: record.workflows.len(),
+        synced_at: record.synced_at.clone(),
+        message,
+    })
+}
+
 /// Adapter boundary for `tchelvis loop`.
 pub trait TchelvisAdapter: Send + Sync {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String>;
@@ -1993,6 +2383,12 @@ pub trait TchelvisAdapter: Send + Sync {
     ) -> Result<LoopWorkflowDetails, String>;
     fn confirm_workflow_models(&self, workspace_root: &Path, workflow: &str)
         -> Result<String, String>;
+    fn sync_tchelvis_loops(
+        &self,
+        workspace_root: Option<&Path>,
+        auto_update: bool,
+        has_running_loops: bool,
+    ) -> Result<TchelvisLoopSyncStatus, String>;
     fn create_workflow(
         &self,
         workspace_root: &Path,
@@ -2028,9 +2424,13 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String> {
         let local = scan_local_workflows(workspace_root);
         let global = scan_global_workflows();
+        let fallback_workflows = || match config_dir() {
+            Ok(dir) => cached_or_default_workflows(&dir),
+            Err(_) => default_preset_workflows(),
+        };
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
             return Ok(merge_workflows_with_priority(
-                default_preset_workflows(),
+                fallback_workflows(),
                 global,
                 local,
             ));
@@ -2044,7 +2444,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 let parsed = parse_workflow_list_output(&String::from_utf8_lossy(&output.stdout));
                 if parsed.is_empty() {
                     Ok(merge_workflows_with_priority(
-                        default_preset_workflows(),
+                        fallback_workflows(),
                         global,
                         local,
                     ))
@@ -2053,7 +2453,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 }
             }
             _ => Ok(merge_workflows_with_priority(
-                default_preset_workflows(),
+                fallback_workflows(),
                 global,
                 local,
             )),
@@ -2148,6 +2548,23 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         } else {
             combined
         })
+    }
+
+    fn sync_tchelvis_loops(
+        &self,
+        workspace_root: Option<&Path>,
+        auto_update: bool,
+        has_running_loops: bool,
+    ) -> Result<TchelvisLoopSyncStatus, String> {
+        let cfg_dir = config_dir()?;
+        let bin_path = find_binary_in_path(&self.bin_name);
+        sync_tchelvis_loop_in(
+            bin_path.as_deref(),
+            workspace_root,
+            &cfg_dir,
+            auto_update,
+            has_running_loops,
+        )
     }
 
     fn create_workflow(
@@ -3383,5 +3800,142 @@ exit 1
         assert!(logged.contains("loop check fast-worker-reviewer --live --use implement=pi:opencode-go/deepseek-v4.1-flash")
             || logged.contains("--live"));
         assert!(logged.contains("loop models confirm fast-worker-reviewer"));
+    }
+
+    #[test]
+    fn parse_tchelvis_version_output_handles_nightly_stable_and_malformed() {
+        assert_eq!(
+            parse_tchelvis_version_output("tchelvis 0.2.0 (nightly 0a21cc7)\n"),
+            (
+                Some("0.2.0".to_string()),
+                Some("nightly".to_string()),
+                Some("0a21cc7".to_string())
+            )
+        );
+        assert_eq!(
+            parse_tchelvis_version_output("tchelvis 0.2.0"),
+            (Some("0.2.0".to_string()), None, None)
+        );
+        assert_eq!(parse_tchelvis_version_output(""), (None, None, None));
+        assert_eq!(parse_tchelvis_version_output("other 1.2.3"), (None, None, None));
+        assert_eq!(parse_tchelvis_version_output("tchelvis"), (None, None, None));
+    }
+
+    #[test]
+    fn sync_tchelvis_loop_in_auto_updates_and_persists_state_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+
+        // Seed an older synced version in tchelvis-loop-state.json
+        let seed_state = serde_json::json!({
+            "synced_version": "0.1.0",
+            "synced_commit": "old1111",
+            "channel": "nightly",
+            "synced_at": "2026-01-01T00:00:00Z",
+            "workflows": []
+        });
+        write_json_atomic(&cfg.join(TCHELVIS_LOOP_STATE_FILE), &seed_state, 0o600).unwrap();
+
+        let version_marker = dir.path().join("updated_marker");
+        let fake_bin = dir.path().join("tchelvis");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               if [ -f \"{marker}\" ]; then\n\
+                 echo \"tchelvis 0.3.0 (nightly new9999)\"\n\
+               else\n\
+                 echo \"tchelvis 0.2.0 (nightly mid2222)\"\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--check\" ]; then\n\
+               echo '{{\"current_version\":\"0.2.0\",\"current_commit\":\"mid2222\",\"channel\":\"nightly\",\"latest_version\":\"0.3.0\",\"latest_commit\":\"new9999\",\"update_available\":true}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--no-setup\" ]; then\n\
+               touch \"{marker}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"loop\" ] && [ \"${{2:-}}\" = \"list\" ]; then\n\
+               printf \"fast-worker-reviewer\\t[preset] Fast loop\\n\"\n\
+               printf \"critic-loop\\t[preset] Critic loop\\n\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            marker = version_marker.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = sync_tchelvis_loop_in(Some(&fake_bin), Some(&ws), &cfg, true, false).unwrap();
+        assert!(status.tchelvis_available);
+        assert!(status.auto_updated);
+        assert!(!status.update_available);
+        assert!(status.internal_loop_synced);
+        assert_eq!(status.installed_version.as_deref(), Some("0.3.0"));
+        assert_eq!(status.installed_commit.as_deref(), Some("new9999"));
+        assert_eq!(status.internal_synced_version.as_deref(), Some("0.3.0"));
+        assert_eq!(status.internal_synced_commit.as_deref(), Some("new9999"));
+        assert_eq!(status.workflows_count, 2);
+
+        let persisted = read_tchelvis_loop_state(&cfg);
+        assert_eq!(persisted.synced_version.as_deref(), Some("0.3.0"));
+        assert_eq!(persisted.workflows.len(), 2);
+        assert_eq!(persisted.workflows[0].name, "fast-worker-reviewer");
+    }
+
+    #[test]
+    fn sync_tchelvis_loop_in_defers_update_when_loops_running_and_handles_missing_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        let update_marker = dir.path().join("should_not_exist");
+        let fake_bin = dir.path().join("tchelvis");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"tchelvis 0.2.0 (nightly abc1234)\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--check\" ]; then\n\
+               echo '{{\"current_version\":\"0.2.0\",\"current_commit\":\"abc1234\",\"channel\":\"nightly\",\"latest_version\":\"0.3.0\",\"latest_commit\":\"def5678\",\"update_available\":true}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--no-setup\" ]; then\n\
+               touch \"{marker}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"loop\" ] && [ \"${{2:-}}\" = \"list\" ]; then\n\
+               printf \"fast-worker-reviewer\\t[preset] Fast loop\\n\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            marker = update_marker.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = sync_tchelvis_loop_in(Some(&fake_bin), None, &cfg, true, true).unwrap();
+        assert!(status.tchelvis_available);
+        assert!(status.update_available);
+        assert!(!status.auto_updated);
+        assert!(!update_marker.exists());
+        assert!(status.message.contains("deferred"));
+        assert!(status.internal_loop_synced);
+        assert_eq!(status.workflows_count, 1);
+
+        // Missing binary preserves synced metadata and reports unavailable
+        let missing = sync_tchelvis_loop_in(None, None, &cfg, true, false).unwrap();
+        assert!(!missing.tchelvis_available);
+        assert!(!missing.internal_loop_synced);
+        assert_eq!(missing.internal_synced_version.as_deref(), Some("0.2.0"));
+        assert_eq!(missing.internal_synced_commit.as_deref(), Some("abc1234"));
+        assert_eq!(missing.workflows_count, 1);
     }
 }
