@@ -23,6 +23,7 @@ import {
   type PiToolCall,
   type PreviewStatus,
   type RecentWorkspace,
+  type TchelvisLoopSyncStatus,
   type UpdateChannel,
   type WorkspaceInfo,
 } from '../types/ipc';
@@ -72,6 +73,8 @@ interface WorkspaceState {
   // Loops, Lenses, Kanban, Git, Preview
   loopRuns: LoopRunState[];
   loopWorkflows: LoopWorkflowInfo[];
+  tchelvisSyncStatus: TchelvisLoopSyncStatus | null;
+  syncingTchelvis: boolean;
   lenses: LensInfo[];
   kanbanBoard: KanbanBoard | null;
   gitBranches: GitBranchListResult | null;
@@ -108,6 +111,7 @@ interface WorkspaceState {
   refreshLenses: () => Promise<void>;
   refreshLoopRuns: () => Promise<void>;
   refreshLoopWorkflows: () => Promise<void>;
+  syncTchelvisLoops: (autoUpdate?: boolean) => Promise<TchelvisLoopSyncStatus | null>;
   refreshKanbanBoard: () => Promise<void>;
   refreshGitBranches: () => Promise<void>;
   switchGitBranch: (branchName: string) => Promise<GitSwitchBranchResult>;
@@ -489,6 +493,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
   loopRuns: [],
   loopWorkflows: [],
+  tchelvisSyncStatus: null,
+  syncingTchelvis: false,
   lenses: [],
   kanbanBoard: null,
   gitBranches: null,
@@ -597,6 +603,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       piSetupStatus: piSetup,
       piSetupOpen: piSetup?.needs_setup === true,
     });
+
+    void get().syncTchelvisLoops(true);
   },
 
   closeWorkspace: () => {
@@ -637,6 +645,22 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   refreshLoopWorkflows: async () => {
     const loopWorkflows = await ipc.listLoopWorkflows();
     set({ loopWorkflows });
+  },
+
+  syncTchelvisLoops: async (autoUpdate = true) => {
+    set({ syncingTchelvis: true });
+    try {
+      const res = await ipc.syncTchelvisLoops(autoUpdate);
+      set({ tchelvisSyncStatus: res });
+      if (res.internal_loop_synced || res.auto_updated) {
+        get().refreshLoopWorkflows().catch(() => {});
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      set({ syncingTchelvis: false });
+    }
   },
 
   refreshKanbanBoard: async () => {
