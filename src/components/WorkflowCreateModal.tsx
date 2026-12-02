@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ipc, type LoopWorkflowInfo } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
@@ -28,12 +28,15 @@ export const WorkflowCreateModal: React.FC<WorkflowCreateModalProps> = ({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
     incrementModalCount();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -41,7 +44,7 @@ export const WorkflowCreateModal: React.FC<WorkflowCreateModalProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       decrementModalCount();
     };
-  }, [open, onClose, incrementModalCount, decrementModalCount]);
+  }, [open, incrementModalCount, decrementModalCount]);
 
   if (!open) return null;
 
@@ -62,7 +65,7 @@ export const WorkflowCreateModal: React.FC<WorkflowCreateModalProps> = ({
         wfStages,
         wfDescription.trim() || null
       );
-      await refreshLoopWorkflows().catch(() => {});
+      void refreshLoopWorkflows().catch(() => {});
       setWfName('');
       setWfDescription('');
       setWfStages(['worker', 'reviewer']);

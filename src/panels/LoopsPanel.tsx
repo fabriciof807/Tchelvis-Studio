@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import {
   ipc,
@@ -58,13 +58,16 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
 
   const [workflows, setWorkflows] = useState<LoopWorkflowInfo[]>([]);
   const [preferredWorkflow, setPreferredWorkflow] = useState<string>(DEFAULT_WORKFLOW);
+  const [draftData, setDraftData] = useState<{ title?: string; spec?: string }>({});
   const [loopModalOpen, setLoopModalOpen] = useState<boolean>(
     () => Boolean(params?.draftTitle || params?.draftSpec)
   );
   const [workflowModalOpen, setWorkflowModalOpen] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const appliedParamRunIdRef = useRef<string | undefined>(undefined);
+  const appliedDraftKeyRef = useRef<string>('');
 
-  const loadWorkflows = () => {
+  const loadWorkflows = useCallback(() => {
     void ipc
       .listLoopWorkflows()
       .then((list) => {
@@ -77,14 +80,15 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
       .catch(() => {
         // Keep fallback option
       });
-  };
-
-  useEffect(() => {
-    loadWorkflows();
   }, []);
 
   useEffect(() => {
-    if (params?.runId) {
+    loadWorkflows();
+  }, [loadWorkflows]);
+
+  useEffect(() => {
+    if (params?.runId && params.runId !== appliedParamRunIdRef.current) {
+      appliedParamRunIdRef.current = params.runId;
       setSelectedRunId(params.runId);
     } else if (!selectedRunId && loopRuns.length > 0) {
       setSelectedRunId(loopRuns[0].run_id);
@@ -93,9 +97,23 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
 
   useEffect(() => {
     if (params?.draftTitle || params?.draftSpec) {
-      setLoopModalOpen(true);
+      const draftKey = `${params.draftTitle ?? ''}::${params.draftSpec ?? ''}`;
+      if (draftKey !== appliedDraftKeyRef.current) {
+        appliedDraftKeyRef.current = draftKey;
+        setDraftData({ title: params.draftTitle, spec: params.draftSpec });
+        setLoopModalOpen(true);
+      }
     }
   }, [params?.draftTitle, params?.draftSpec]);
+
+  const handleCloseLoopModal = useCallback(() => {
+    setLoopModalOpen(false);
+    setDraftData({});
+  }, []);
+
+  const handleCloseWorkflowModal = useCallback(() => {
+    setWorkflowModalOpen(false);
+  }, []);
 
   const activeRun: LoopRunState | undefined = useMemo(
     () => loopRuns.find((r) => r.run_id === selectedRunId) ?? loopRuns[0],
@@ -518,12 +536,13 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
         open={loopModalOpen}
         workflows={workflows}
         initialWorkflow={preferredWorkflow}
-        initialTitle={params?.draftTitle}
-        initialSpec={params?.draftSpec}
-        onClose={() => setLoopModalOpen(false)}
+        initialTitle={draftData.title}
+        initialSpec={draftData.spec}
+        onClose={handleCloseLoopModal}
         onOpenCreateWorkflow={() => setWorkflowModalOpen(true)}
         onCreated={(run) => {
           setSelectedRunId(run.run_id);
+          setDraftData({});
           setActionError(null);
           setActionMessage(`Loop iniciado: ${run.run_id} (${run.status}).`);
         }}
@@ -531,10 +550,15 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
 
       <WorkflowCreateModal
         open={workflowModalOpen}
-        onClose={() => setWorkflowModalOpen(false)}
+        onClose={handleCloseWorkflowModal}
         onCreated={(created) => {
-          loadWorkflows();
+          setWorkflows((prev) =>
+            prev.some((w) => w.name === created.name)
+              ? prev.map((w) => (w.name === created.name ? created : w))
+              : [...prev, created]
+          );
           setPreferredWorkflow(created.name);
+          loadWorkflows();
           setLoopModalOpen(true);
           setActionError(null);
           setActionMessage(t('loops.workflowCreated', { name: created.name }));

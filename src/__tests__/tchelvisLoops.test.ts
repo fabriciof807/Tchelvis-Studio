@@ -387,8 +387,17 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
   it('clamps drawer widths proportionally on half-screen viewports', () => {
     const clamped = clampDrawerSizesForViewport({ left: 320, right: 420, bottom: 220 }, 760);
     expect(760 - 44 - clamped.left - clamped.right).toBeGreaterThanOrEqual(280);
+    expect(760 - 44 - 8 - clamped.left - clamped.right).toBeGreaterThanOrEqual(280);
     expect(clamped.left).toBeGreaterThanOrEqual(160);
     expect(clamped.right).toBeGreaterThanOrEqual(220);
+
+    const rightOnly = clampDrawerSizesForViewport(
+      { left: 320, right: 420, bottom: 220 },
+      760,
+      { leftCollapsed: true, rightCollapsed: false }
+    );
+    expect(760 - 44 - 4 - rightOnly.right).toBeGreaterThanOrEqual(280);
+    expect(rightOnly.right).toBe(420);
 
     const wide = clampDrawerSizesForViewport({ left: 260, right: 360, bottom: 220 }, 1600);
     expect(wide.left).toBe(260);
@@ -678,5 +687,215 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     });
 
     createWfSpy.mockRestore();
+  });
+
+  it('prevents stale workflow inspection race and keeps newly created workflow selected', async () => {
+    useWorkspaceStore.setState({ loopRuns: [], activeModalCount: 0 });
+
+    const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValue([
+      {
+        name: 'fast-worker-reviewer',
+        source: 'preset',
+        description: 'Rápido',
+        stages: [
+          { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+        ],
+      },
+      {
+        name: 'custom-flow',
+        source: 'local',
+        description: 'Custom',
+        stages: [
+          { id: 'planner', role: 'planner', edits: false, verdict_gate: false },
+          { id: 'reviewer', role: 'reviewer', edits: false, verdict_gate: true },
+        ],
+      },
+    ]);
+
+    let resolveSlowA!: (val: Awaited<ReturnType<typeof ipc.inspectLoopWorkflow>>) => void;
+    let resolveB!: (val: Awaited<ReturnType<typeof ipc.inspectLoopWorkflow>>) => void;
+
+    const inspectSpy = vi.spyOn(ipc, 'inspectLoopWorkflow').mockImplementation((wf) => {
+      if (wf === 'fast-worker-reviewer') {
+        return new Promise((res) => {
+          resolveSlowA = res;
+        });
+      }
+      return new Promise((res) => {
+        resolveB = res;
+      });
+    });
+
+    render(
+      React.createElement(LoopsPanel, {
+        params: {},
+        api: {} as never,
+        containerApi: {} as never,
+      })
+    );
+
+    fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
+    await screen.findByRole('option', { name: /custom-flow/i });
+
+    // While fast-worker-reviewer is still inspecting, submit must be disabled
+    const startBtnWhileInspecting = screen.getByRole('button', {
+      name: 'Iniciar Loop',
+    }) as HTMLButtonElement;
+    expect(startBtnWhileInspecting.disabled).toBe(true);
+
+    // Switch immediately to custom-flow before fast-worker-reviewer resolves
+    const wfSelect = screen.getByLabelText('Workflow') as HTMLSelectElement;
+    fireEvent.change(wfSelect, { target: { value: 'custom-flow' } });
+
+    // Even before resolveB, stale fast-worker-reviewer stages must NOT stay visible
+    expect(screen.queryByTestId('stage-model-row-implement')).toBeNull();
+    expect(screen.getByTestId('stage-model-row-planner')).toBeTruthy();
+
+    // Resolve B first, then resolve slower A out of order
+    await act(async () => {
+      resolveB({
+        workflow: {
+          name: 'custom-flow',
+          source: 'local',
+          description: 'Custom',
+          stages: [
+            { id: 'planner', role: 'planner', edits: false, verdict_gate: false },
+            { id: 'reviewer', role: 'reviewer', edits: false, verdict_gate: true },
+          ],
+        },
+        models_configured: false,
+        pending_confirmation: false,
+        warnings: [],
+        raw_models_output: '',
+      });
+    });
+
+    await act(async () => {
+      resolveSlowA({
+        workflow: {
+          name: 'fast-worker-reviewer',
+          source: 'preset',
+          description: 'Rápido',
+          stages: [
+            { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+            { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+          ],
+        },
+        models_configured: false,
+        pending_confirmation: false,
+        warnings: [],
+        raw_models_output: '',
+      });
+    });
+
+    // Slower A response must be ignored; custom-flow stages stay active
+    expect(screen.getByTestId('stage-model-row-planner')).toBeTruthy();
+    expect(screen.queryByTestId('stage-model-row-implement')).toBeNull();
+
+    // Now test creating a new workflow stays selected even if listLoopWorkflows is slow
+    const createWfSpy = vi.spyOn(ipc, 'createLoopWorkflow').mockResolvedValue({
+      name: 'brand-new-wf',
+      source: 'local',
+      description: 'New',
+      stages: [
+        { id: 'worker', role: 'worker', edits: true, verdict_gate: false },
+        { id: 'reviewer', role: 'reviewer', edits: false, verdict_gate: true },
+      ],
+    });
+    listWfSpy.mockImplementation(
+      () =>
+        new Promise(() => {
+          // Never resolves during this check
+        })
+    );
+
+    fireEvent.click(screen.getAllByRole('button', { name: /\+ Criar Workflow/i })[0]);
+    fireEvent.change(screen.getByPlaceholderText('fast-gameplay-loop'), {
+      target: { value: 'brand-new-wf' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Salvar Workflow Local' }));
+
+    await waitFor(() => {
+      const selectAfterCreate = screen.getByLabelText('Workflow') as HTMLSelectElement;
+      expect(selectAfterCreate.value).toBe('brand-new-wf');
+    });
+
+    listWfSpy.mockRestore();
+    inspectSpy.mockRestore();
+    createWfSpy.mockRestore();
+  });
+
+  it('keeps activeModalCount stable during 1s timer ticks, preserves selected run on polling, and clears Kanban draft after close', async () => {
+    const run1: LoopRunState = {
+      run_id: 'run-1',
+      workflow: 'fast-worker-reviewer',
+      title: 'Run Um',
+      status: 'running',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      stages: [],
+    };
+    const run2: LoopRunState = {
+      run_id: 'run-2',
+      workflow: 'fast-worker-reviewer',
+      title: 'Run Dois',
+      status: 'completed',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      stages: [],
+    };
+
+    useWorkspaceStore.setState({ loopRuns: [run1, run2], activeModalCount: 0 });
+    const modalCountsObserved: number[] = [];
+    const unsub = useWorkspaceStore.subscribe((st) => {
+      modalCountsObserved.push(st.activeModalCount);
+    });
+
+    vi.useFakeTimers();
+    try {
+      render(
+        React.createElement(LoopsPanel, {
+          params: { runId: 'run-1', draftTitle: 'Draft Card', draftSpec: 'Draft Spec' },
+          api: {} as never,
+          containerApi: {} as never,
+        })
+      );
+
+      // Modal opened from Kanban draft; activeModalCount should be 1
+      expect(useWorkspaceStore.getState().activeModalCount).toBe(1);
+      expect((screen.getByPlaceholderText('Ex: Implementar dash do jogador') as HTMLInputElement).value).toBe('Draft Card');
+
+      modalCountsObserved.length = 0;
+      act(() => {
+        vi.advanceTimersByTime(3100);
+      });
+      // Elapsed 1s timer ticks must NOT drop activeModalCount to 0
+      expect(modalCountsObserved.some((c) => c === 0)).toBe(false);
+      expect(useWorkspaceStore.getState().activeModalCount).toBe(1);
+
+      // Close modal and reopen via + Novo Loop: Kanban draft must be cleared
+      fireEvent.click(screen.getByRole('button', { name: 'Fechar' }));
+      expect(useWorkspaceStore.getState().activeModalCount).toBe(0);
+      fireEvent.click(screen.getByRole('button', { name: '+ Novo Loop' }));
+      expect((screen.getByPlaceholderText('Ex: Implementar dash do jogador') as HTMLInputElement).value).toBe('');
+      fireEvent.click(screen.getByRole('button', { name: 'Fechar' }));
+
+      // Switch selected run to run-2, then simulate 3s loopRuns refresh
+      const runSelector = screen.getAllByRole('combobox')[0] as HTMLSelectElement;
+      fireEvent.change(runSelector, { target: { value: 'run-2' } });
+      expect(screen.getByText('Run Dois')).toBeTruthy();
+
+      act(() => {
+        useWorkspaceStore.setState({
+          loopRuns: [{ ...run1, updated_at: new Date().toISOString() }, run2],
+        });
+      });
+      // Must NOT snap back to run-1!
+      expect(screen.getByText('Run Dois')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+      unsub();
+    }
   });
 });

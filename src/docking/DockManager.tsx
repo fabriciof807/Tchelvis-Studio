@@ -47,6 +47,7 @@ interface DrawerSizes {
 
 const DEFAULT_DRAWER_SIZES: DrawerSizes = { left: 240, right: 340, bottom: 220 };
 const ACTIVITY_BAR_WIDTH = 44;
+const SPLITTER_WIDTH = 4;
 const MIN_CENTER_WIDTH = 280;
 
 function clamp(val: number, min: number, max: number): number {
@@ -55,7 +56,8 @@ function clamp(val: number, min: number, max: number): number {
 
 export function clampDrawerSizesForViewport(
   sizes: DrawerSizes,
-  viewportWidth: number
+  viewportWidth: number,
+  options?: { leftCollapsed?: boolean; rightCollapsed?: boolean }
 ): DrawerSizes {
   let left = clamp(sizes.left, 160, 520);
   let right = clamp(sizes.right, 220, 680);
@@ -63,7 +65,27 @@ export function clampDrawerSizesForViewport(
   if (viewportWidth <= 0) {
     return { left, right, bottom };
   }
-  const available = Math.max(0, viewportWidth - ACTIVITY_BAR_WIDTH - MIN_CENTER_WIDTH);
+  const leftCollapsed = options?.leftCollapsed ?? false;
+  const rightCollapsed = options?.rightCollapsed ?? false;
+  const activeSplitters =
+    (!leftCollapsed ? SPLITTER_WIDTH : 0) + (!rightCollapsed ? SPLITTER_WIDTH : 0);
+  const available = Math.max(
+    0,
+    viewportWidth - ACTIVITY_BAR_WIDTH - activeSplitters - MIN_CENTER_WIDTH
+  );
+
+  if (leftCollapsed && !rightCollapsed) {
+    right = Math.min(right, Math.max(220, available));
+    return { left, right, bottom };
+  }
+  if (rightCollapsed && !leftCollapsed) {
+    left = Math.min(left, Math.max(160, available));
+    return { left, right, bottom };
+  }
+  if (leftCollapsed && rightCollapsed) {
+    return { left, right, bottom };
+  }
+
   if (left + right > available) {
     if (available >= 160 + 220) {
       const ratio = available / (left + right);
@@ -219,7 +241,10 @@ export const DockManager: React.FC = () => {
       const root = hubRootRef.current;
       if (!root) return;
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-      const effective = clampDrawerSizesForViewport(sizesRef.current, vw);
+      const effective = clampDrawerSizesForViewport(sizesRef.current, vw, {
+        leftCollapsed,
+        rightCollapsed,
+      });
       root.style.setProperty('--left-drawer-width', `${effective.left}px`);
       root.style.setProperty('--right-drawer-width', `${effective.right}px`);
       root.style.setProperty('--bottom-drawer-height', `${effective.bottom}px`);
@@ -227,7 +252,7 @@ export const DockManager: React.FC = () => {
     syncDrawerVars();
     window.addEventListener('resize', syncDrawerVars);
     return () => window.removeEventListener('resize', syncDrawerVars);
-  }, []);
+  }, [leftCollapsed, rightCollapsed]);
 
   const startResize = useCallback(
     (which: 'left' | 'right' | 'bottom', e: React.PointerEvent<HTMLDivElement>) => {
@@ -251,13 +276,16 @@ export const DockManager: React.FC = () => {
           const root = hubRootRef.current;
           if (!root) return;
           const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-          const effective = clampDrawerSizesForViewport(sizesRef.current, vw);
-          if (which === 'left') {
-            root.style.setProperty('--left-drawer-width', `${effective.left}px`);
-          } else if (which === 'right') {
-            root.style.setProperty('--right-drawer-width', `${effective.right}px`);
-          } else {
+          const { leftCollapsed: lc, rightCollapsed: rc } = useWorkspaceStore.getState();
+          const effective = clampDrawerSizesForViewport(sizesRef.current, vw, {
+            leftCollapsed: lc,
+            rightCollapsed: rc,
+          });
+          if (which === 'bottom') {
             root.style.setProperty('--bottom-drawer-height', `${effective.bottom}px`);
+          } else {
+            root.style.setProperty('--left-drawer-width', `${effective.left}px`);
+            root.style.setProperty('--right-drawer-width', `${effective.right}px`);
           }
         });
       };

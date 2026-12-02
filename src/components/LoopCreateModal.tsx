@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ipc,
   type LoopCheckResult,
@@ -158,13 +158,18 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [dispatching, setDispatching] = useState<boolean>(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const inspectReqIdRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
+    setFeedbackMsg(null);
+    setErrorMsg(null);
     incrementModalCount();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -172,13 +177,13 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       decrementModalCount();
     };
-  }, [open, onClose, incrementModalCount, decrementModalCount]);
+  }, [open, incrementModalCount, decrementModalCount]);
 
   useEffect(() => {
     if (!open) return;
     if (initialWorkflow) setWorkflow(initialWorkflow);
-    if (initialTitle !== undefined) setTitle(initialTitle);
-    if (initialSpec !== undefined) setSpecMarkdown(initialSpec);
+    setTitle(initialTitle ?? '');
+    setSpecMarkdown(initialSpec ?? '');
   }, [open, initialWorkflow, initialTitle, initialSpec]);
 
   useEffect(() => {
@@ -189,11 +194,22 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   }, [open, workflows, workflow]);
 
   const loadWorkflowDetails = async (targetWf: string) => {
+    const reqId = ++inspectReqIdRef.current;
     setInspecting(true);
+    setDetails(null);
     setCheckResult(null);
     setErrorMsg(null);
+
+    const cachedStages = workflows.find((w) => w.name === targetWf)?.stages ?? [];
+    const seededSelections: Record<string, StageModelSelection> = {};
+    for (const stage of cachedStages) {
+      seededSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
+    }
+    setStageSelections(seededSelections);
+
     try {
       const inspected = await ipc.inspectLoopWorkflow(targetWf);
+      if (reqId !== inspectReqIdRef.current) return;
       setDetails(inspected);
       const nextSelections: Record<string, StageModelSelection> = {};
       for (const stage of inspected.workflow.stages ?? []) {
@@ -201,16 +217,12 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       }
       setStageSelections(nextSelections);
     } catch {
-      const fallbackWf = workflows.find((w) => w.name === targetWf);
-      const fallbackStages = fallbackWf?.stages ?? [];
-      const nextSelections: Record<string, StageModelSelection> = {};
-      for (const stage of fallbackStages) {
-        nextSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
-      }
+      if (reqId !== inspectReqIdRef.current) return;
       setDetails(null);
-      setStageSelections(nextSelections);
     } finally {
-      setInspecting(false);
+      if (reqId === inspectReqIdRef.current) {
+        setInspecting(false);
+      }
     }
   };
 
@@ -223,8 +235,9 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
   if (!open) return null;
 
+  const matchedDetails = details?.workflow.name === workflow ? details : null;
   const activeStages: LoopWorkflowStageInfo[] =
-    details?.workflow.stages ??
+    matchedDetails?.workflow.stages ??
     workflows.find((w) => w.name === workflow)?.stages ??
     [];
 
@@ -413,7 +426,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
               {inspecting && <span className="muted-text">{t('loops.stageModelsLoading')}</span>}
             </div>
 
-            {details?.pending_confirmation && (
+            {matchedDetails?.pending_confirmation && (
               <div className="banner-warning">
                 <span>{t('loops.pendingConfirmWarning')}</span>
                 <button
@@ -597,7 +610,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
               <button
                 type="submit"
                 className="btn-primary-sm"
-                disabled={dispatching || !specMarkdown.trim()}
+                disabled={dispatching || inspecting || !specMarkdown.trim()}
               >
                 {dispatching ? t('loops.starting') : t('loops.start')}
               </button>
