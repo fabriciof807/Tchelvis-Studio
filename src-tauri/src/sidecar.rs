@@ -2,7 +2,7 @@ use crate::fs_watcher::{format_epoch_ms_rfc3339, parse_loop_run_state};
 use crate::types::{
     AmbientEnvelope, DispatchLoopOptions, LensInfo, LoopCheckResult, LoopRunState, LoopStage,
     LoopWorkflowInfo, PiAuthCheckResult, PiConfigureProviderRequest, PiProviderCatalogEntry,
-    PiSetupStatus, PiToolCall, PiTurnAck,
+    PiSetupStatus, PiToolCall, PiTurnAck, TchelvisLoopSyncStatus,
 };
 use crate::workspace::{canonicalize_in_workspace, config_dir, current_socket_path, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -1867,9 +1867,291 @@ fn try_detect_started_run(
     None
 }
 
+const TCHELVIS_LOOP_STATE_FILE: &str = "tchelvis-loop-state.json";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
+struct TchelvisLoopSyncRecord {
+    synced_version: Option<String>,
+    synced_commit: Option<String>,
+    channel: Option<String>,
+    synced_at: Option<String>,
+    workflows: Vec<LoopWorkflowInfo>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+struct TchelvisUpdateCheckJson {
+    current_version: Option<String>,
+    current_commit: Option<String>,
+    channel: Option<String>,
+    latest_version: Option<String>,
+    latest_commit: Option<String>,
+    update_available: bool,
+}
+
+/// Parses `tchelvis --version` output into `(version, channel, commit)`.
+/// Examples:
+/// - `tchelvis 0.2.0 (nightly 0a21cc7)` -> `(Some("0.2.0"), Some("nightly"), Some("0a21cc7"))`
+/// - `tchelvis 0.2.0` -> `(Some("0.2.0"), None, None)`
+pub fn parse_tchelvis_version_output(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return (None, None, None);
+    };
+    let Some(rest) = line.strip_prefix("tchelvis") else {
+        return (None, None, None);
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return (None, None, None);
+    }
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return (None, None, None);
+    }
+    let (version_str, tail) = match rest.split_once(char::is_whitespace) {
+        Some((v, t)) => (v.trim(), t.trim()),
+        None => (rest, ""),
+    };
+    if version_str.is_empty() {
+        return (None, None, None);
+    }
+    let version = Some(version_str.to_string());
+    if tail.is_empty() {
+        return (version, None, None);
+    }
+    if let (Some(open), Some(close)) = (tail.find('('), tail.rfind(')')) {
+        if close > open + 1 {
+            let inner = tail[open + 1..close].trim();
+            let mut parts = inner.split_whitespace();
+            let first = parts.next().map(|s| s.to_string());
+            let second = parts.next().map(|s| s.to_string());
+            return match (first, second) {
+                (Some(ch), Some(cm)) => (version, Some(ch), Some(cm)),
+                (Some(only), None) => (version, Some(only), None),
+                _ => (version, None, None),
+            };
+        }
+    }
+    (version, None, None)
+}
+
+fn parse_tchelvis_update_check_json(raw: &str) -> Option<TchelvisUpdateCheckJson> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<TchelvisUpdateCheckJson>(trimmed).ok()
+}
+
+fn read_tchelvis_loop_state(hub_config_dir: &Path) -> TchelvisLoopSyncRecord {
+    let path = hub_config_dir.join(TCHELVIS_LOOP_STATE_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<TchelvisLoopSyncRecord>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn cached_or_default_workflows(hub_config_dir: &Path) -> Vec<LoopWorkflowInfo> {
+    let record = read_tchelvis_loop_state(hub_config_dir);
+    if record.workflows.is_empty() {
+        default_preset_workflows()
+    } else {
+        record.workflows
+    }
+}
+
+fn current_rfc3339_timestamp() -> Option<String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| format_epoch_ms_rfc3339(d.as_millis() as u64))
+}
+
+fn run_tchelvis_version(bin: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    match run_command_capture_with_timeout(&mut cmd, Duration::from_secs(5)) {
+        Ok((status, stdout, stderr)) if status.success() => {
+            let parsed = parse_tchelvis_version_output(&stdout);
+            if parsed.0.is_some() {
+                parsed
+            } else {
+                parse_tchelvis_version_output(&stderr)
+            }
+        }
+        _ => (None, None, None),
+    }
+}
+
+/// Checks installed `tchelvis` version, checks for updates, auto-updates when safe
+/// (no running loops), and syncs internal loop workflows into `<hub_config_dir>/tchelvis-loop-state.json`.
+pub fn sync_tchelvis_loop_in(
+    bin_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    hub_config_dir: &Path,
+    auto_update: bool,
+    has_running_loops: bool,
+) -> Result<TchelvisLoopSyncStatus, String> {
+    let state_path = hub_config_dir.join(TCHELVIS_LOOP_STATE_FILE);
+    let mut record = read_tchelvis_loop_state(hub_config_dir);
+
+    let Some(bin) = bin_path else {
+        return Ok(TchelvisLoopSyncStatus {
+            tchelvis_available: false,
+            tchelvis_bin: None,
+            installed_version: None,
+            installed_commit: None,
+            channel: record.channel.clone(),
+            internal_synced_version: record.synced_version.clone(),
+            internal_synced_commit: record.synced_commit.clone(),
+            latest_version: None,
+            latest_commit: None,
+            update_available: false,
+            auto_updated: false,
+            internal_loop_synced: false,
+            workflows_count: record.workflows.len(),
+            synced_at: record.synced_at.clone(),
+            message: "tchelvis binary not found on PATH; using cached or preset workflows."
+                .to_string(),
+        });
+    };
+
+    let tchelvis_bin = Some(bin.to_string_lossy().to_string());
+    let (mut installed_version, mut channel, mut installed_commit) = run_tchelvis_version(bin);
+
+    let mut update_cmd = Command::new(bin);
+    update_cmd.args(["update", "--check", "--json"]);
+    let mut latest_version = None;
+    let mut latest_commit = None;
+    let mut update_available = false;
+    if let Ok((status, stdout, _stderr)) =
+        run_command_capture_with_timeout(&mut update_cmd, Duration::from_secs(10))
+    {
+        if status.success() {
+            if let Some(info) = parse_tchelvis_update_check_json(&stdout) {
+                if installed_version.is_none() {
+                    installed_version = info.current_version.filter(|s| !s.trim().is_empty());
+                }
+                if installed_commit.is_none() {
+                    installed_commit = info.current_commit.filter(|s| !s.trim().is_empty());
+                }
+                if channel.is_none() {
+                    channel = info.channel.filter(|s| !s.trim().is_empty());
+                }
+                latest_version = info.latest_version.filter(|s| !s.trim().is_empty());
+                latest_commit = info.latest_commit.filter(|s| !s.trim().is_empty());
+                update_available = info.update_available;
+            }
+        }
+    }
+
+    let mut auto_updated = false;
+    let mut deferred_update = false;
+    if auto_update && update_available {
+        if has_running_loops {
+            deferred_update = true;
+        } else {
+            let mut apply_cmd = Command::new(bin);
+            apply_cmd.args(["update", "--no-setup"]);
+            if let Ok((status, _stdout, _stderr)) =
+                run_command_capture_with_timeout(&mut apply_cmd, Duration::from_secs(60))
+            {
+                if status.success() {
+                    auto_updated = true;
+                    update_available = false;
+                    let (new_ver, new_ch, new_commit) = run_tchelvis_version(bin);
+                    if new_ver.is_some() {
+                        installed_version = new_ver;
+                    }
+                    if new_ch.is_some() {
+                        channel = new_ch;
+                    }
+                    if new_commit.is_some() {
+                        installed_commit = new_commit;
+                    }
+                }
+            }
+        }
+    }
+
+    let version_changed =
+        installed_version != record.synced_version || installed_commit != record.synced_commit;
+    let needs_sync = version_changed || auto_updated || record.workflows.is_empty();
+    let mut internal_loop_synced = false;
+
+    if needs_sync {
+        let mut list_cmd = Command::new(bin);
+        if let Some(ws) = workspace_root {
+            list_cmd.current_dir(ws);
+        }
+        list_cmd.args(["loop", "list"]);
+        if let Ok((status, stdout, _stderr)) =
+            run_command_capture_with_timeout(&mut list_cmd, Duration::from_secs(5))
+        {
+            if status.success() {
+                let parsed = parse_workflow_list_output(&stdout);
+                record.synced_version = installed_version.clone();
+                record.synced_commit = installed_commit.clone();
+                if channel.is_some() {
+                    record.channel = channel.clone();
+                }
+                record.synced_at = current_rfc3339_timestamp();
+                record.workflows = parsed;
+                let value = serde_json::to_value(&record)
+                    .map_err(|e| format!("failed to serialize tchelvis loop state: {e}"))?;
+                write_json_atomic(&state_path, &value, 0o600)?;
+                internal_loop_synced = true;
+            }
+        }
+    }
+
+    let message = if auto_updated && internal_loop_synced {
+        "Updated tchelvis and synced internal loop workflows.".to_string()
+    } else if auto_updated {
+        "Updated tchelvis binary.".to_string()
+    } else if deferred_update && internal_loop_synced {
+        "Synced internal loop workflows; tchelvis update deferred while loops are running."
+            .to_string()
+    } else if deferred_update {
+        "tchelvis update available; binary update deferred while loops are running.".to_string()
+    } else if update_available && internal_loop_synced {
+        "Synced internal loop workflows; tchelvis update available.".to_string()
+    } else if update_available {
+        "tchelvis update available.".to_string()
+    } else if internal_loop_synced {
+        "Synced internal loop workflows with tchelvis.".to_string()
+    } else {
+        "tchelvis and internal loop workflows are up to date.".to_string()
+    };
+
+    Ok(TchelvisLoopSyncStatus {
+        tchelvis_available: true,
+        tchelvis_bin,
+        installed_version,
+        installed_commit,
+        channel: channel.or_else(|| record.channel.clone()),
+        internal_synced_version: record.synced_version.clone(),
+        internal_synced_commit: record.synced_commit.clone(),
+        latest_version,
+        latest_commit,
+        update_available,
+        auto_updated,
+        internal_loop_synced,
+        workflows_count: record.workflows.len(),
+        synced_at: record.synced_at.clone(),
+        message,
+    })
+}
+
 /// Adapter boundary for `tchelvis loop`.
 pub trait TchelvisAdapter: Send + Sync {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String>;
+    fn sync_tchelvis_loops(
+        &self,
+        workspace_root: Option<&Path>,
+        auto_update: bool,
+        has_running_loops: bool,
+    ) -> Result<TchelvisLoopSyncStatus, String>;
     fn create_workflow(
         &self,
         workspace_root: &Path,
@@ -1903,8 +2185,12 @@ pub struct DefaultTchelvisAdapter {
 impl TchelvisAdapter for DefaultTchelvisAdapter {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String> {
         let local = scan_local_workflows(workspace_root);
+        let fallback_workflows = || match config_dir() {
+            Ok(dir) => cached_or_default_workflows(&dir),
+            Err(_) => default_preset_workflows(),
+        };
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
-            return Ok(merge_workflows_with_local(default_preset_workflows(), local));
+            return Ok(merge_workflows_with_local(fallback_workflows(), local));
         };
         let out = Command::new(bin_path)
             .current_dir(workspace_root)
@@ -1914,13 +2200,30 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             Ok(output) if output.status.success() => {
                 let parsed = parse_workflow_list_output(&String::from_utf8_lossy(&output.stdout));
                 if parsed.is_empty() {
-                    Ok(merge_workflows_with_local(default_preset_workflows(), local))
+                    Ok(merge_workflows_with_local(fallback_workflows(), local))
                 } else {
                     Ok(merge_workflows_with_local(parsed, local))
                 }
             }
-            _ => Ok(merge_workflows_with_local(default_preset_workflows(), local)),
+            _ => Ok(merge_workflows_with_local(fallback_workflows(), local)),
         }
+    }
+
+    fn sync_tchelvis_loops(
+        &self,
+        workspace_root: Option<&Path>,
+        auto_update: bool,
+        has_running_loops: bool,
+    ) -> Result<TchelvisLoopSyncStatus, String> {
+        let cfg_dir = config_dir()?;
+        let bin_path = find_binary_in_path(&self.bin_name);
+        sync_tchelvis_loop_in(
+            bin_path.as_deref(),
+            workspace_root,
+            &cfg_dir,
+            auto_update,
+            has_running_loops,
+        )
     }
 
     fn create_workflow(
@@ -2896,5 +3199,142 @@ exit 1
         assert!(prompt.contains("kanban_create_cards"));
         assert!(prompt.contains("dispatch_loop"));
         assert!(prompt.ends_with("Create a card for jump physics"));
+    }
+
+    #[test]
+    fn parse_tchelvis_version_output_handles_nightly_stable_and_malformed() {
+        assert_eq!(
+            parse_tchelvis_version_output("tchelvis 0.2.0 (nightly 0a21cc7)\n"),
+            (
+                Some("0.2.0".to_string()),
+                Some("nightly".to_string()),
+                Some("0a21cc7".to_string())
+            )
+        );
+        assert_eq!(
+            parse_tchelvis_version_output("tchelvis 0.2.0"),
+            (Some("0.2.0".to_string()), None, None)
+        );
+        assert_eq!(parse_tchelvis_version_output(""), (None, None, None));
+        assert_eq!(parse_tchelvis_version_output("other 1.2.3"), (None, None, None));
+        assert_eq!(parse_tchelvis_version_output("tchelvis"), (None, None, None));
+    }
+
+    #[test]
+    fn sync_tchelvis_loop_in_auto_updates_and_persists_state_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+
+        // Seed an older synced version in tchelvis-loop-state.json
+        let seed_state = serde_json::json!({
+            "synced_version": "0.1.0",
+            "synced_commit": "old1111",
+            "channel": "nightly",
+            "synced_at": "2026-01-01T00:00:00Z",
+            "workflows": []
+        });
+        write_json_atomic(&cfg.join(TCHELVIS_LOOP_STATE_FILE), &seed_state, 0o600).unwrap();
+
+        let version_marker = dir.path().join("updated_marker");
+        let fake_bin = dir.path().join("tchelvis");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               if [ -f \"{marker}\" ]; then\n\
+                 echo \"tchelvis 0.3.0 (nightly new9999)\"\n\
+               else\n\
+                 echo \"tchelvis 0.2.0 (nightly mid2222)\"\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--check\" ]; then\n\
+               echo '{{\"current_version\":\"0.2.0\",\"current_commit\":\"mid2222\",\"channel\":\"nightly\",\"latest_version\":\"0.3.0\",\"latest_commit\":\"new9999\",\"update_available\":true}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--no-setup\" ]; then\n\
+               touch \"{marker}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"loop\" ] && [ \"${{2:-}}\" = \"list\" ]; then\n\
+               printf \"fast-worker-reviewer\\t[preset] Fast loop\\n\"\n\
+               printf \"critic-loop\\t[preset] Critic loop\\n\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            marker = version_marker.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = sync_tchelvis_loop_in(Some(&fake_bin), Some(&ws), &cfg, true, false).unwrap();
+        assert!(status.tchelvis_available);
+        assert!(status.auto_updated);
+        assert!(!status.update_available);
+        assert!(status.internal_loop_synced);
+        assert_eq!(status.installed_version.as_deref(), Some("0.3.0"));
+        assert_eq!(status.installed_commit.as_deref(), Some("new9999"));
+        assert_eq!(status.internal_synced_version.as_deref(), Some("0.3.0"));
+        assert_eq!(status.internal_synced_commit.as_deref(), Some("new9999"));
+        assert_eq!(status.workflows_count, 2);
+
+        let persisted = read_tchelvis_loop_state(&cfg);
+        assert_eq!(persisted.synced_version.as_deref(), Some("0.3.0"));
+        assert_eq!(persisted.workflows.len(), 2);
+        assert_eq!(persisted.workflows[0].name, "fast-worker-reviewer");
+    }
+
+    #[test]
+    fn sync_tchelvis_loop_in_defers_update_when_loops_running_and_handles_missing_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        let update_marker = dir.path().join("should_not_exist");
+        let fake_bin = dir.path().join("tchelvis");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"tchelvis 0.2.0 (nightly abc1234)\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--check\" ]; then\n\
+               echo '{{\"current_version\":\"0.2.0\",\"current_commit\":\"abc1234\",\"channel\":\"nightly\",\"latest_version\":\"0.3.0\",\"latest_commit\":\"def5678\",\"update_available\":true}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"update\" ] && [ \"${{2:-}}\" = \"--no-setup\" ]; then\n\
+               touch \"{marker}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"loop\" ] && [ \"${{2:-}}\" = \"list\" ]; then\n\
+               printf \"fast-worker-reviewer\\t[preset] Fast loop\\n\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+            marker = update_marker.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = sync_tchelvis_loop_in(Some(&fake_bin), None, &cfg, true, true).unwrap();
+        assert!(status.tchelvis_available);
+        assert!(status.update_available);
+        assert!(!status.auto_updated);
+        assert!(!update_marker.exists());
+        assert!(status.message.contains("deferred"));
+        assert!(status.internal_loop_synced);
+        assert_eq!(status.workflows_count, 1);
+
+        // Missing binary preserves synced metadata and reports unavailable
+        let missing = sync_tchelvis_loop_in(None, None, &cfg, true, false).unwrap();
+        assert!(!missing.tchelvis_available);
+        assert!(!missing.internal_loop_synced);
+        assert_eq!(missing.internal_synced_version.as_deref(), Some("0.2.0"));
+        assert_eq!(missing.internal_synced_commit.as_deref(), Some("abc1234"));
+        assert_eq!(missing.workflows_count, 1);
     }
 }
