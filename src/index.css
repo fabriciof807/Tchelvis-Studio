@@ -2008,6 +2008,125 @@ button:disabled {
   font-size: 12px;
 }
 
+.loop-modal {
+  width: min(700px, 94vw);
+  max-height: 88vh;
+}
+
+.loop-live-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  background: rgba(59, 130, 246, 0.12);
+  color: var(--hub-text-bright);
+  font-size: 12.5px;
+}
+
+.loop-live-banner-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.loop-live-elapsed {
+  font-size: 12px;
+  color: var(--hub-muted);
+}
+
+.stage-models-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stage-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stage-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--hub-bg);
+  border: 1px solid var(--hub-border);
+}
+
+.stage-model-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.stage-model-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--hub-text-bright);
+  font-size: 12.5px;
+}
+
+.stage-model-hint {
+  font-size: 11px;
+  color: var(--hub-muted);
+}
+
+.stage-model-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.loop-launcher-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.loop-check-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.workflow-preview-bar {
+  font-size: 12px;
+  font-family: var(--hub-font-mono);
+  color: var(--hub-accent);
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--hub-bg);
+  border: 1px solid var(--hub-border);
+}
+
+.workflow-gate-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fcd34d;
+  font-size: 12px;
+}
+
 /* Terminal */
 .terminal-container {
   width: 100%;

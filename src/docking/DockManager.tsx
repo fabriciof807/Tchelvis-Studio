@@ -242,10 +242,8 @@ export const DockManager: React.FC = () => {
       document.body.dataset.resizeAxis = which === 'bottom' ? 'y' : 'x';
 
       let rafId: number | null = null;
-      let latestSize = initial[which];
 
       const applySize = (nextSize: number) => {
-        latestSize = nextSize;
         sizesRef.current[which] = nextSize;
         if (rafId !== null) return;
         rafId = window.requestAnimationFrame(() => {

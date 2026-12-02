@@ -3,13 +3,14 @@ import type { IDockviewPanelProps } from 'dockview-react';
 import {
   ipc,
   type GitMergeCheckResult,
-  type LoopCheckResult,
   type LoopRunState,
   type LoopWorkflowInfo,
 } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { injectLensCsp } from './CustomLensPanel';
+import { LoopCreateModal } from '../components/LoopCreateModal';
+import { WorkflowCreateModal } from '../components/WorkflowCreateModal';
 
 export interface LoopsPanelParams {
   runId?: string;
@@ -17,11 +18,7 @@ export interface LoopsPanelParams {
   draftSpec?: string;
 }
 
-const TCHELVIS_ROLES = ['planner', 'designer', 'worker', 'reviewer', 'tester', 'critic'] as const;
-
 const DEFAULT_WORKFLOW = 'fast-worker-reviewer';
-const DEFAULT_IMPLEMENT_MODEL = 'pi:opencode-go/deepseek-v4.1-flash';
-const DEFAULT_REVIEW_MODEL = 'pi:opencode-go/hy4-flash-free';
 
 function formatDurationMs(ms?: number | null): string | null {
   if (typeof ms !== 'number' || Number.isNaN(ms)) return null;
@@ -29,12 +26,25 @@ function formatDurationMs(ms?: number | null): string | null {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+function formatElapsedSince(iso: string | undefined, nowMs: number): string | null {
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return null;
+  const totalSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(mins).padStart(2, '0')}m`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ params }) => {
   const { t } = useI18n();
   const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
-  const refreshLoopWorkflows = useWorkspaceStore((s) => s.refreshLoopWorkflows);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const capturePreviewFrame = useWorkspaceStore((s) => s.capturePreviewFrame);
@@ -46,44 +56,31 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
 
-  // Launcher form state
-  const [launcherOpen, setLauncherOpen] = useState<boolean>(() => loopRuns.length === 0);
   const [workflows, setWorkflows] = useState<LoopWorkflowInfo[]>([]);
-  const [workflow, setWorkflow] = useState<string>(DEFAULT_WORKFLOW);
-  const [title, setTitle] = useState<string>('');
-  const [specMarkdown, setSpecMarkdown] = useState<string>('');
-  const [implementModel, setImplementModel] = useState<string>(DEFAULT_IMPLEMENT_MODEL);
-  const [reviewModel, setReviewModel] = useState<string>(DEFAULT_REVIEW_MODEL);
-  const [maxCycles, setMaxCycles] = useState<number>(3);
-  const [fromHead, setFromHead] = useState<boolean>(true);
-  const [checkResult, setCheckResult] = useState<LoopCheckResult | null>(null);
-  const [checking, setChecking] = useState<boolean>(false);
-  const [dispatching, setDispatching] = useState<boolean>(false);
+  const [preferredWorkflow, setPreferredWorkflow] = useState<string>(DEFAULT_WORKFLOW);
+  const [loopModalOpen, setLoopModalOpen] = useState<boolean>(
+    () => Boolean(params?.draftTitle || params?.draftSpec)
+  );
+  const [workflowModalOpen, setWorkflowModalOpen] = useState<boolean>(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  // Create project-local workflow state
-  const [createWorkflowOpen, setCreateWorkflowOpen] = useState<boolean>(false);
-  const [wfName, setWfName] = useState<string>('');
-  const [wfStages, setWfStages] = useState<string[]>(['worker', 'reviewer']);
-  const [wfDescription, setWfDescription] = useState<string>('');
-  const [creatingWf, setCreatingWf] = useState<boolean>(false);
-
-  useEffect(() => {
-    let mounted = true;
+  const loadWorkflows = () => {
     void ipc
       .listLoopWorkflows()
       .then((list) => {
-        if (!mounted || list.length === 0) return;
+        if (list.length === 0) return;
         setWorkflows(list);
-        if (!list.some((w) => w.name === workflow)) {
-          setWorkflow(list[0].name);
-        }
+        setPreferredWorkflow((curr) =>
+          list.some((w) => w.name === curr) ? curr : list[0].name
+        );
       })
       .catch(() => {
-        // Keep default fallback option
+        // Keep fallback option
       });
-    return () => {
-      mounted = false;
-    };
+  };
+
+  useEffect(() => {
+    loadWorkflows();
   }, []);
 
   useEffect(() => {
@@ -96,9 +93,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
 
   useEffect(() => {
     if (params?.draftTitle || params?.draftSpec) {
-      if (params.draftTitle) setTitle(params.draftTitle);
-      if (params.draftSpec) setSpecMarkdown(params.draftSpec);
-      setLauncherOpen(true);
+      setLoopModalOpen(true);
     }
   }, [params?.draftTitle, params?.draftSpec]);
 
@@ -107,88 +102,14 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     [loopRuns, selectedRunId]
   );
 
-  const buildUseOverrides = (): string[] => {
-    const overrides: string[] = [];
-    const impl = implementModel.trim();
-    const rev = reviewModel.trim();
-    if (impl) overrides.push(`implement=${impl}`);
-    if (rev) overrides.push(`review=${rev}`);
-    return overrides;
-  };
-
-  const wfNameValid = /^[a-z0-9-]{1,64}$/.test(wfName.trim());
-
-  const handleCreateWorkflow = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanName = wfName.trim();
-    if (!wfNameValid || wfStages.length === 0 || creatingWf) return;
-    setCreatingWf(true);
-    setActionError(null);
-    setActionMessage(null);
-    try {
-      const created = await ipc.createLoopWorkflow(
-        cleanName,
-        wfStages,
-        wfDescription.trim() || null
-      );
-      const list = await ipc.listLoopWorkflows();
-      setWorkflows(list);
-      await refreshLoopWorkflows().catch(() => {});
-      setWorkflow(created.name);
-      setCreateWorkflowOpen(false);
-      setLauncherOpen(true);
-      setWfName('');
-      setWfStages(['worker', 'reviewer']);
-      setWfDescription('');
-      setActionMessage(t('loops.workflowCreated', { name: created.name }));
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCreatingWf(false);
-    }
-  };
-
-  const handleCheckLoop = async () => {
-    setChecking(true);
-    setActionError(null);
-    setCheckResult(null);
-    try {
-      const res = await ipc.checkLoop(workflow, buildUseOverrides());
-      setCheckResult(res);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  const handleDispatchLoop = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanSpec = specMarkdown.trim();
-    const cleanTitle = title.trim() || cleanSpec.split('\n')[0]?.slice(0, 60) || workflow;
-    if (!cleanSpec) return;
-
-    setDispatching(true);
-    setActionError(null);
-    setActionMessage(null);
-    try {
-      const run = await ipc.dispatchLoop(workflow, cleanTitle, cleanSpec, {
-        use_overrides: buildUseOverrides(),
-        max_cycles: Math.max(1, Math.min(20, Number(maxCycles) || 3)),
-        from_head: fromHead,
-      });
-      await refreshLoopRuns();
-      setSelectedRunId(run.run_id);
-      setTitle('');
-      setSpecMarkdown('');
-      setLauncherOpen(false);
-      setActionMessage(`Loop iniciado: ${run.run_id} (${run.status}).`);
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDispatching(false);
-    }
-  };
+  useEffect(() => {
+    if (activeRun?.status !== 'running') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeRun?.status, activeRun?.run_id]);
 
   const handleStopLoop = async () => {
     if (!activeRun) return;
@@ -321,6 +242,9 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     activeRun?.status === 'completed' &&
     Boolean(activeRun?.branch || activeRun?.worktree_path);
 
+  const elapsedStr =
+    activeRun?.status === 'running' ? formatElapsedSince(activeRun.created_at, nowMs) : null;
+
   return (
     <div className="panel-shell">
       <div className="panel-toolbar">
@@ -346,15 +270,15 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
         <div className="panel-toolbar-right">
           <button
             type="button"
-            className={createWorkflowOpen ? 'btn-primary-sm' : 'btn-ghost-sm'}
-            onClick={() => setCreateWorkflowOpen((v) => !v)}
+            className="btn-ghost-sm"
+            onClick={() => setWorkflowModalOpen(true)}
           >
             + {t('loops.newWorkflow')}
           </button>
           <button
             type="button"
-            className={launcherOpen ? 'btn-primary-sm' : 'btn-ghost-sm'}
-            onClick={() => setLauncherOpen((v) => !v)}
+            className="btn-primary-sm"
+            onClick={() => setLoopModalOpen(true)}
           >
             + {t('loops.newLoop')}
           </button>
@@ -412,258 +336,43 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
       )}
 
       <div className="loops-content">
-        {createWorkflowOpen && (
-          <form className="loop-launcher-card" onSubmit={(e) => void handleCreateWorkflow(e)}>
-            <div className="loop-launcher-header">
-              <strong>+ {t('loops.newWorkflow')}</strong>
-              <span className="loop-local-badge">
-                {t('loops.localWorkflowBadge', { name: wfName.trim() || '<name>' })}
-              </span>
-            </div>
-
-            <div className="loop-launcher-grid">
-              <label className="loop-field">
-                <span>{t('loops.workflowName')}</span>
-                <input
-                  type="text"
-                  className="loop-input-sm"
-                  value={wfName}
-                  onChange={(e) => setWfName(e.target.value.toLowerCase())}
-                  placeholder="fast-gameplay-loop"
-                  required
-                />
-                {wfName.length > 0 && !wfNameValid && (
-                  <span className="field-error-text">{t('loops.workflowNameInvalid')}</span>
-                )}
-              </label>
-
-              <label className="loop-field">
-                <span>{t('loops.workflowDescription')}</span>
-                <input
-                  type="text"
-                  className="loop-input-sm"
-                  value={wfDescription}
-                  onChange={(e) => setWfDescription(e.target.value)}
-                  placeholder={t('loops.workflowDescriptionPlaceholder')}
-                />
-              </label>
-            </div>
-
-            <div className="loop-field">
-              <span>{t('loops.workflowStages')}</span>
-              <div className="workflow-stages-builder">
-                {wfStages.map((stage, idx) => (
-                  <div key={`${stage}-${idx}`} className="workflow-stage-chip">
-                    <span>
-                      {idx + 1}. {stage}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn-icon-xs"
-                      disabled={idx === 0}
-                      onClick={() => {
-                        const next = [...wfStages];
-                        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-                        setWfStages(next);
-                      }}
-                      title="Move up"
-                    >
-                      ↑
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-icon-xs"
-                      disabled={idx === wfStages.length - 1}
-                      onClick={() => {
-                        const next = [...wfStages];
-                        [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
-                        setWfStages(next);
-                      }}
-                      title="Move down"
-                    >
-                      ↓
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-icon-xs"
-                      disabled={wfStages.length <= 1}
-                      onClick={() => setWfStages((prev) => prev.filter((_, i) => i !== idx))}
-                      title="Remove"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <div className="workflow-role-palette">
-                {TCHELVIS_ROLES.map((role) => (
-                  <button
-                    key={role}
-                    type="button"
-                    className="btn-ghost-sm"
-                    onClick={() => setWfStages((prev) => [...prev, role])}
-                  >
-                    + {role}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="loop-launcher-footer">
-              <span />
-              <div className="loop-launcher-actions">
-                <button
-                  type="button"
-                  className="btn-ghost-sm"
-                  onClick={() => setCreateWorkflowOpen(false)}
-                >
-                  {t('kanban.cancel')}
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary-sm"
-                  disabled={creatingWf || !wfNameValid || wfStages.length === 0}
-                >
-                  {creatingWf ? t('loops.creatingWorkflow') : t('loops.createWorkflowSubmit')}
-                </button>
-              </div>
-            </div>
-          </form>
-        )}
-
-        {launcherOpen && (
-          <form className="loop-launcher-card" onSubmit={(e) => void handleDispatchLoop(e)}>
-            <div className="loop-launcher-header">
-              <strong>+ {t('loops.newLoop')}</strong>
-            </div>
-
-            <div className="loop-launcher-grid">
-              <label className="loop-field">
-                <span>{t('loops.workflow')}</span>
-                <select
-                  className="select-sm"
-                  value={workflow}
-                  onChange={(e) => setWorkflow(e.target.value)}
-                >
-                  {(workflows.length > 0
-                    ? workflows
-                    : [{ name: DEFAULT_WORKFLOW, source: 'preset', description: '' }]
-                  ).map((wf) => (
-                    <option key={wf.name} value={wf.name}>
-                      {wf.name} [{wf.source}]
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="loop-field">
-                <span>{t('loops.maxCycles')}</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  className="loop-input-sm"
-                  value={maxCycles}
-                  onChange={(e) => setMaxCycles(Number(e.target.value) || 1)}
-                />
-              </label>
-            </div>
-
-            <label className="loop-field">
-              <span>{t('loops.titleLabel')}</span>
-              <input
-                type="text"
-                className="loop-input-sm"
-                placeholder={t('loops.titlePlaceholder')}
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-            </label>
-
-            <label className="loop-field">
-              <span>{t('loops.promptLabel')}</span>
-              <textarea
-                className="loop-textarea"
-                rows={4}
-                placeholder={t('loops.promptPlaceholder')}
-                value={specMarkdown}
-                onChange={(e) => setSpecMarkdown(e.target.value)}
-              />
-            </label>
-
-            <div className="loop-launcher-grid">
-              <label className="loop-field">
-                <span>{t('loops.implementModel')}</span>
-                <input
-                  type="text"
-                  className="loop-input-sm"
-                  value={implementModel}
-                  onChange={(e) => setImplementModel(e.target.value)}
-                />
-              </label>
-              <label className="loop-field">
-                <span>{t('loops.reviewModel')}</span>
-                <input
-                  type="text"
-                  className="loop-input-sm"
-                  value={reviewModel}
-                  onChange={(e) => setReviewModel(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <div className="loop-launcher-footer">
-              <label className="loop-checkbox">
-                <input
-                  type="checkbox"
-                  checked={fromHead}
-                  onChange={(e) => setFromHead(e.target.checked)}
-                />
-                <span>{t('loops.fromHead')}</span>
-              </label>
-
-              <div className="loop-launcher-actions">
-                <button
-                  type="button"
-                  className="btn-ghost-sm"
-                  disabled={checking || dispatching}
-                  onClick={() => void handleCheckLoop()}
-                >
-                  {checking ? t('loops.checking') : t('loops.check')}
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary-sm"
-                  disabled={dispatching || !specMarkdown.trim()}
-                >
-                  {dispatching ? t('loops.starting') : t('loops.start')}
-                </button>
-              </div>
-            </div>
-
-            {checkResult && (
-              <div className={`loop-check-box ${checkResult.ok ? 'check-ok' : 'check-fail'}`}>
-                <div className="loop-check-header">
-                  <strong>
-                    {checkResult.ok ? 'OK' : 'Erro'} · {checkResult.workflow}
-                  </strong>
-                  {checkResult.auto_approve_enabled !== null &&
-                    checkResult.auto_approve_enabled !== undefined && (
-                      <span>
-                        auto_approve_in_sandbox={String(checkResult.auto_approve_enabled)}
-                      </span>
-                    )}
-                </div>
-                <pre className="loop-check-output">{checkResult.output}</pre>
-              </div>
-            )}
-          </form>
-        )}
-
         {!activeRun ? (
-          <div className="panel-empty">{t('loops.noRunsHint')}</div>
+          <div className="panel-empty">
+            <div>{t('loops.noRunsHint')}</div>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              style={{ marginTop: 12 }}
+              onClick={() => setLoopModalOpen(true)}
+            >
+              + {t('loops.newLoop')}
+            </button>
+          </div>
         ) : (
           <>
+            {activeRun.status === 'running' && (
+              <div data-testid="loop-live-banner" className="loop-live-banner">
+                <div className="loop-live-banner-left">
+                  <span className="running-pulse-dot" aria-hidden="true" />
+                  <strong>{t('loops.runningBannerTitle')}</strong>
+                  {activeRun.current_stage && (
+                    <span className="stage-chip">{activeRun.current_stage}</span>
+                  )}
+                  {activeRun.current_cycle != null && (
+                    <span className="loop-cycle-pill">
+                      {t('loops.cycle')} {activeRun.current_cycle}
+                      {activeRun.max_cycles ? `/${activeRun.max_cycles}` : ''}
+                    </span>
+                  )}
+                </div>
+                {elapsedStr && (
+                  <span className="loop-live-elapsed">
+                    {t('loops.elapsed')}: <code>{elapsedStr}</code>
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="loop-header-card">
               <div className="loop-title-row">
                 <h3>{activeRun.title}</h3>
@@ -804,6 +513,33 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
           </>
         )}
       </div>
+
+      <LoopCreateModal
+        open={loopModalOpen}
+        workflows={workflows}
+        initialWorkflow={preferredWorkflow}
+        initialTitle={params?.draftTitle}
+        initialSpec={params?.draftSpec}
+        onClose={() => setLoopModalOpen(false)}
+        onOpenCreateWorkflow={() => setWorkflowModalOpen(true)}
+        onCreated={(run) => {
+          setSelectedRunId(run.run_id);
+          setActionError(null);
+          setActionMessage(`Loop iniciado: ${run.run_id} (${run.status}).`);
+        }}
+      />
+
+      <WorkflowCreateModal
+        open={workflowModalOpen}
+        onClose={() => setWorkflowModalOpen(false)}
+        onCreated={(created) => {
+          loadWorkflows();
+          setPreferredWorkflow(created.name);
+          setLoopModalOpen(true);
+          setActionError(null);
+          setActionMessage(t('loops.workflowCreated', { name: created.name }));
+        }}
+      />
     </div>
   );
 };

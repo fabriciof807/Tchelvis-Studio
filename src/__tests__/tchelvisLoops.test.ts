@@ -1,5 +1,5 @@
 import React from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ipc, type LoopRunState } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
@@ -8,6 +8,10 @@ import { PresetsBar } from '../docking/PresetsBar';
 import { clampDrawerSizesForViewport } from '../docking/DockManager';
 
 describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   beforeEach(() => {
     cleanup();
     useWorkspaceStore.setState({
@@ -169,7 +173,8 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     );
 
     expect(screen.getByText('Loop em execução')).toBeTruthy();
-    expect(screen.getByText('Ciclo 1/2')).toBeTruthy();
+    expect(screen.getByTestId('loop-live-banner')).toBeTruthy();
+    expect(screen.getAllByText('Ciclo 1/2').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('loop/fast-worker-reviewer-20261125-031000-live')).toBeTruthy();
     expect(screen.getByText('README.md')).toBeTruthy();
     expect(screen.getByText('pi:opencode-go/deepseek-v4.1-flash')).toBeTruthy();
@@ -184,6 +189,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     // Open launcher and run checkLoop
     const newLoopBtn = screen.getByRole('button', { name: '+ Novo Loop' });
     fireEvent.click(newLoopBtn);
+    await screen.findByTestId('stage-model-row-implement');
     const verifyBtn = screen.getByRole('button', { name: 'Verificar' });
     fireEvent.click(verifyBtn);
     await waitFor(() => {
@@ -437,5 +443,240 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(useWorkspaceStore.getState().pendingPanelRequest?.params).toEqual({
       runId: 'run-active-1',
     });
+  });
+
+  it('dynamically builds per-stage model selectors for non-default workflows and supports --live + repo confirm in LoopCreateModal', async () => {
+    useWorkspaceStore.setState({
+      loopRuns: [],
+      piSetupStatus: {
+        pi_available: true,
+        pi_bin: 'pi',
+        first_run_completed: true,
+        needs_setup: false,
+        active_provider: 'anthropic',
+        active_model: 'claude-sonnet-4-5',
+        provider_ready: true,
+        configured_providers: ['anthropic'],
+        providers: [
+          {
+            id: 'anthropic',
+            label: 'Anthropic',
+            supports_api_key: true,
+            supports_oauth: true,
+            configured: true,
+            auth_type: 'api_key',
+            env_var_hint: 'ANTHROPIC_API_KEY',
+            suggested_models: ['claude-sonnet-4-5', 'claude-haiku-5-5'],
+          },
+        ],
+        available_models: ['claude-sonnet-4-5', 'claude-haiku-5-5'],
+      },
+    });
+
+    const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValue([
+      {
+        name: 'fast-worker-reviewer',
+        source: 'preset',
+        description: 'Rápido',
+        stages: [
+          { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+        ],
+      },
+      {
+        name: 'my-custom-flow',
+        source: 'local',
+        description: 'Custom',
+        stages: [
+          { id: 'planner', role: 'planner', edits: false, verdict_gate: false },
+          { id: 'worker', role: 'worker', edits: true, verdict_gate: false },
+          { id: 'reviewer', role: 'reviewer', edits: false, verdict_gate: true },
+        ],
+      },
+    ]);
+
+    const inspectSpy = vi.spyOn(ipc, 'inspectLoopWorkflow').mockImplementation(async (wf) => {
+      if (wf === 'my-custom-flow') {
+        return {
+          workflow: {
+            name: 'my-custom-flow',
+            source: 'local',
+            description: 'Custom',
+            stages: [
+              { id: 'planner', role: 'planner', edits: false, verdict_gate: false },
+              {
+                id: 'worker',
+                role: 'worker',
+                edits: true,
+                verdict_gate: false,
+                default_model: 'pi:anthropic/claude-sonnet-4-5',
+                model_source: 'projeto',
+              },
+              { id: 'reviewer', role: 'reviewer', edits: false, verdict_gate: true },
+            ],
+          },
+          models_configured: false,
+          pending_confirmation: true,
+          warnings: [],
+          raw_models_output: 'Confirmação pendente',
+        };
+      }
+      return {
+        workflow: {
+          name: 'fast-worker-reviewer',
+          source: 'preset',
+          description: 'Rápido',
+          stages: [
+            { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+            { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+          ],
+        },
+        models_configured: false,
+        pending_confirmation: false,
+        warnings: [],
+        raw_models_output: '',
+      };
+    });
+
+    const checkSpy = vi.spyOn(ipc, 'checkLoop').mockResolvedValue({
+      ok: true,
+      tchelvis_available: true,
+      auto_approve_enabled: true,
+      workflow: 'my-custom-flow',
+      output: 'Validado com --live',
+    });
+    const confirmSpy = vi.spyOn(ipc, 'confirmLoopModels').mockResolvedValue('Confirmado!');
+    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop').mockResolvedValue({
+      run_id: 'custom-run-1',
+      workflow: 'my-custom-flow',
+      title: 'Custom task',
+      status: 'running',
+      created_at: '2026-12-02T00:00:00Z',
+      updated_at: '2026-12-02T00:00:00Z',
+      stages: [],
+    });
+
+    render(
+      React.createElement(LoopsPanel, {
+        params: {},
+        api: {} as never,
+        containerApi: {} as never,
+      })
+    );
+
+    const newLoopBtn = screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0];
+    fireEvent.click(newLoopBtn);
+
+    const wfSelect = await screen.findByLabelText('Workflow');
+    fireEvent.change(wfSelect, { target: { value: 'my-custom-flow' } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('stage-model-row-planner')).toBeTruthy();
+      expect(screen.getByTestId('stage-model-row-worker')).toBeTruthy();
+      expect(screen.getByTestId('stage-model-row-reviewer')).toBeTruthy();
+    });
+
+    // Pending confirmation quick-action button should appear and call confirmLoopModels
+    const confirmBtn = screen.getByRole('button', { name: 'Confirmar Modelos do Repo' });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith('my-custom-flow');
+    });
+
+    // Toggle --live and click Verificar
+    const liveCheckbox = screen.getByLabelText(/Teste live/i);
+    fireEvent.click(liveCheckbox);
+    const verifyBtn = screen.getByRole('button', { name: 'Verificar' });
+    fireEvent.click(verifyBtn);
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith(
+        'my-custom-flow',
+        expect.arrayContaining([
+          'planner=pi:anthropic/claude-sonnet-4-5',
+          'reviewer=pi:anthropic/claude-sonnet-4-5',
+        ]),
+        true
+      );
+      expect(screen.getByText('tchelvis disponível')).toBeTruthy();
+      expect(screen.getByText('auto_approve_in_sandbox: ativo')).toBeTruthy();
+    });
+
+    // Fill prompt and dispatch: must NOT send implement= or review=
+    const promptInput = screen.getByPlaceholderText('Descreva a tarefa em Markdown...');
+    fireEvent.change(promptInput, { target: { value: 'Implementar sistema de save' } });
+    const startBtn = screen.getByRole('button', { name: 'Iniciar Loop' });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'my-custom-flow',
+        'Implementar sistema de save',
+        'Implementar sistema de save',
+        expect.objectContaining({
+          use_overrides: [
+            'planner=pi:anthropic/claude-sonnet-4-5',
+            'reviewer=pi:anthropic/claude-sonnet-4-5',
+          ],
+        })
+      );
+    });
+
+    listWfSpy.mockRestore();
+    inspectSpy.mockRestore();
+    checkSpy.mockRestore();
+    confirmSpy.mockRestore();
+    dispatchSpy.mockRestore();
+  });
+
+  it('enforces verdict-gate last stage in WorkflowCreateModal', async () => {
+    useWorkspaceStore.setState({ loopRuns: [] });
+    const createWfSpy = vi.spyOn(ipc, 'createLoopWorkflow').mockResolvedValue({
+      name: 'gated-flow',
+      source: 'local',
+      description: 'Fluxo',
+      stages: [
+        { id: 'worker', role: 'worker', edits: true, verdict_gate: false },
+        { id: 'reviewer', role: 'reviewer', edits: false, verdict_gate: true },
+      ],
+    });
+
+    render(
+      React.createElement(LoopsPanel, {
+        params: {},
+        api: {} as never,
+        containerApi: {} as never,
+      })
+    );
+
+    const newWfBtn = screen.getByRole('button', { name: /\+ Criar Workflow/i });
+    fireEvent.click(newWfBtn);
+
+    const slugInput = await screen.findByPlaceholderText('fast-gameplay-loop');
+    fireEvent.change(slugInput, { target: { value: 'gated-flow' } });
+
+    // Remove the default reviewer stage so last stage becomes 'worker' (invalid)
+    const removeButtons = screen.getAllByTitle('Remove');
+    fireEvent.click(removeButtons[removeButtons.length - 1]);
+
+    expect(
+      screen.getByText('A última etapa precisa ser um portão de veredito (reviewer ou critic).')
+    ).toBeTruthy();
+    const submitBtn = screen.getByRole('button', {
+      name: 'Salvar Workflow Local',
+    }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    // Click quick "+ Adicionar Reviewer no fim" helper
+    const addGateBtn = screen.getByRole('button', { name: '+ Adicionar Reviewer no fim' });
+    fireEvent.click(addGateBtn);
+
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(createWfSpy).toHaveBeenCalledWith('gated-flow', ['worker', 'reviewer'], null);
+    });
+
+    createWfSpy.mockRestore();
   });
 });

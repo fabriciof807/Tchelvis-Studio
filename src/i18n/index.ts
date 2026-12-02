@@ -306,7 +306,7 @@ export const translations = {
     'loops.noRunsHint': 'Nenhuma execução em .loops/runs/*/state.json. Use "+ Novo Loop" para iniciar um loop.',
     'loops.runningBadgeSingle': 'Loop rodando',
     'loops.runningBadgeMulti': '{count} loops rodando',
-    'loops.runningBannerTitle': 'Loop em execução',
+    'loops.runningBannerTitle': 'Executando agora',
     'loops.elapsed': 'Tempo',
     'loops.stageModelsTitle': 'Modelos por Etapa',
     'loops.stageModelsLoading': 'Inspecionando etapas do workflow...',
