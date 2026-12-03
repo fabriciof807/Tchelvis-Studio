@@ -8,14 +8,25 @@ import {
 import { applyTheme, getInitialTheme, type ThemeId } from '../themes';
 import {
   ipc,
+  MCP_PRESET_TEMPLATES,
+  parseMcpConfigJson,
   type AmbientEnvelope,
+  type AssetTagMetadata,
+  type ConsoleLogEntry,
+  type ConsoleLogLevel,
+  type ConsoleLogSource,
   type FileTreeNode,
+  type GameEngineId,
   type GitBranchListResult,
   type GitSwitchBranchResult,
   type KanbanBoard,
   type LensInfo,
   type LoopRunState,
   type LoopWorkflowInfo,
+  type McpServerConfig,
+  type McpServerState,
+  type McpToolInvocationResult,
+  type NativeRunResult,
   type OneShotAttachment,
   type PiConfigureProviderRequest,
   type PiEventPayload,
@@ -40,12 +51,26 @@ export interface ChatMessage {
 
 export interface PanelOpenRequest {
   requestId: string;
-  panelType: 'markdown' | 'loops' | 'terminal' | 'lens' | 'media' | 'kanban' | 'browser';
+  panelType:
+    | 'markdown'
+    | 'code'
+    | 'gamedata'
+    | 'assets'
+    | 'preview'
+    | 'loops'
+    | 'terminal'
+    | 'lens'
+    | 'media'
+    | 'kanban'
+    | 'browser'
+    | 'mcp';
   title: string;
   params: Record<string, unknown>;
 }
 
 export type LeftSection = 'explorer' | 'loops' | 'lenses';
+export type ExplorerViewMode = 'tree' | 'grid';
+export type BottomDrawerTab = 'console' | 'terminal';
 
 interface WorkspaceState {
   // Workspace & Files
@@ -67,8 +92,18 @@ interface WorkspaceState {
   leftCollapsed: boolean;
   rightCollapsed: boolean;
   bottomCollapsed: boolean;
+  bottomTab: BottomDrawerTab;
   zenMode: boolean;
   activeLeftSection: LeftSection;
+  explorerViewMode: ExplorerViewMode;
+  selectedExplorerPath: string | null;
+  inspectorOpen: boolean;
+  commandPaletteOpen: boolean;
+
+  // Allusion Asset Tags, Visual Console & Live Data Sync
+  assetTags: Record<string, AssetTagMetadata>;
+  consoleLogs: ConsoleLogEntry[];
+  dataVersion: number;
 
   // Loops, Lenses, Kanban, Git, Preview
   loopRuns: LoopRunState[];
@@ -98,7 +133,23 @@ interface WorkspaceState {
   subagentStatuses: Record<string, { status: string; detail?: string }>;
   compactionNotice: string | null;
   isSendingChat: boolean;
+  chatThinkingStage: string | null;
+  chatThinkingStartedAt: number | null;
   activeTurnId: string | null;
+
+  // Neovim Hybrid Editor Preferences
+  editorVimMode: boolean;
+  editorRelativeLineNumbers: boolean;
+  editorVimPointerIndicator: boolean;
+  setEditorVimMode: (enabled: boolean) => void;
+  toggleEditorVimMode: () => void;
+  setEditorRelativeLineNumbers: (enabled: boolean) => void;
+  setEditorVimPointerIndicator: (enabled: boolean) => void;
+
+  // Native Runner & MCP Bridges
+  nativeRunning: boolean;
+  lastNativeRun: NativeRunResult | null;
+  mcpServers: McpServerState[];
 
   // Panel open bridge for DockManager
   pendingPanelRequest: PanelOpenRequest | null;
@@ -106,8 +157,18 @@ interface WorkspaceState {
   // Actions
   loadRecentWorkspaces: () => Promise<void>;
   openWorkspace: (path: string) => Promise<void>;
+  createProject: (
+    name: string,
+    engine: GameEngineId,
+    customRunCommand?: string
+  ) => Promise<void>;
   closeWorkspace: () => void;
+  updateProjectRunCommand: (runCommand: string, buildCommand?: string) => void;
+  runProjectCommand: (commandOverride?: string) => Promise<NativeRunResult>;
+  openCommandInTerminal: (command: string) => void;
   refreshFileTree: () => Promise<void>;
+  createWorkspaceFile: (relPath: string, content: string) => Promise<void>;
+  deleteWorkspaceFile: (relPath: string) => Promise<void>;
   refreshLenses: () => Promise<void>;
   refreshLoopRuns: () => Promise<void>;
   refreshLoopWorkflows: () => Promise<void>;
@@ -116,6 +177,19 @@ interface WorkspaceState {
   refreshGitBranches: () => Promise<void>;
   switchGitBranch: (branchName: string) => Promise<GitSwitchBranchResult>;
   createGitBranch: (branchName: string, fromRef?: string | null) => Promise<GitSwitchBranchResult>;
+
+  // MCP Bridges Actions
+  refreshMcpServers: () => Promise<void>;
+  upsertMcpServer: (config: McpServerConfig) => Promise<void>;
+  removeMcpServer: (id: string) => Promise<void>;
+  toggleMcpServer: (id: string) => Promise<void>;
+  importMcpJson: (rawJson: string) => Promise<number>;
+  testMcpServer: (id: string) => Promise<McpServerState | null>;
+  invokeMcpTool: (
+    serverId: string,
+    toolName: string,
+    argsJson?: string
+  ) => Promise<McpToolInvocationResult>;
 
   setFocusedPanel: (panelId: string | null) => void;
   registerOpenTab: (relPath: string) => void;
@@ -131,10 +205,27 @@ interface WorkspaceState {
   decrementModalCount: () => void;
 
   setActiveLeftSection: (section: LeftSection) => void;
+  setExplorerViewMode: (mode: ExplorerViewMode) => void;
+  setSelectedExplorerPath: (relPath: string | null) => void;
+  setInspectorOpen: (open: boolean) => void;
+  setBottomTab: (tab: BottomDrawerTab) => void;
+  openBottomTab: (tab: BottomDrawerTab) => void;
+  setCommandPaletteOpen: (open: boolean) => void;
   toggleLeft: () => void;
   toggleRight: () => void;
   toggleBottom: () => void;
   toggleZenMode: () => void;
+
+  loadAssetTags: () => Promise<void>;
+  updateAssetTags: (relPath: string, tags: string[], notes?: string) => Promise<void>;
+  appendConsoleLog: (
+    level: ConsoleLogLevel,
+    source: ConsoleLogSource,
+    message: string,
+    detail?: string
+  ) => void;
+  clearConsoleLogs: () => void;
+  bumpDataVersion: () => void;
 
   requestOpenPanel: (
     panelType: PanelOpenRequest['panelType'],
@@ -161,6 +252,22 @@ interface WorkspaceState {
 }
 
 const UPDATE_CHANNEL_KEY = 'game-hub:update-channel';
+const VIM_MODE_KEY = 'game-hub:editor-vim-mode';
+const REL_LINE_NUMBERS_KEY = 'game-hub:editor-relative-line-numbers';
+const VIM_POINTER_INDICATOR_KEY = 'game-hub:editor-vim-pointer-indicator';
+
+function getInitialBoolPref(key: string, fallback: boolean): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(key);
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return fallback;
+}
 
 function getInitialUpdateChannel(): UpdateChannel {
   if (typeof window !== 'undefined') {
@@ -253,6 +360,24 @@ export function parseLoopSlashCommand(
   const firstLine = prompt.split('\n')[0]?.trim() ?? prompt;
   const title = firstLine.length > 64 ? `${firstLine.slice(0, 61)}...` : firstLine;
   return { workflow, title, prompt };
+}
+
+export function parseMcpSlashCommand(
+  trimmed: string
+): { serverId: string; toolName: string; argsJson: string } | null {
+  if (!trimmed.startsWith('/mcp ')) return null;
+  const rest = trimmed.slice(5).trim();
+  if (!rest) return null;
+  const firstSpace = rest.search(/\s/);
+  const target = firstSpace >= 0 ? rest.slice(0, firstSpace).trim() : rest;
+  const argsJson = firstSpace >= 0 ? rest.slice(firstSpace + 1).trim() || '{}' : '{}';
+  const dotIdx = target.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === target.length - 1) return null;
+  return {
+    serverId: target.slice(0, dotIdx),
+    toolName: target.slice(dotIdx + 1),
+    argsJson,
+  };
 }
 
 export function parseHubActionBlocks(text: string): Array<Record<string, unknown>> {
@@ -487,9 +612,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   activeModalCount: 0,
   leftCollapsed: false,
   rightCollapsed: false,
-  bottomCollapsed: false,
+  bottomCollapsed: true,
+  bottomTab: 'console',
   zenMode: false,
   activeLeftSection: 'explorer',
+  explorerViewMode: 'tree',
+  selectedExplorerPath: 'assets/concepts/forja-knight.jpg',
+  inspectorOpen: true,
+  commandPaletteOpen: false,
+
+  assetTags: {},
+  consoleLogs: [],
+  dataVersion: 0,
 
   loopRuns: [],
   loopWorkflows: [],
@@ -533,7 +667,45 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   subagentStatuses: {},
   compactionNotice: null,
   isSendingChat: false,
+  chatThinkingStage: null,
+  chatThinkingStartedAt: null,
   activeTurnId: null,
+
+  editorVimMode: getInitialBoolPref(VIM_MODE_KEY, false),
+  editorRelativeLineNumbers: getInitialBoolPref(REL_LINE_NUMBERS_KEY, false),
+  editorVimPointerIndicator: getInitialBoolPref(VIM_POINTER_INDICATOR_KEY, true),
+  setEditorVimMode: (enabled) => {
+    try {
+      window.localStorage.setItem(VIM_MODE_KEY, String(enabled));
+    } catch {
+      // ignore storage errors
+    }
+    set({ editorVimMode: enabled });
+  },
+  toggleEditorVimMode: () => {
+    const next = !get().editorVimMode;
+    get().setEditorVimMode(next);
+  },
+  setEditorRelativeLineNumbers: (enabled) => {
+    try {
+      window.localStorage.setItem(REL_LINE_NUMBERS_KEY, String(enabled));
+    } catch {
+      // ignore storage errors
+    }
+    set({ editorRelativeLineNumbers: enabled });
+  },
+  setEditorVimPointerIndicator: (enabled) => {
+    try {
+      window.localStorage.setItem(VIM_POINTER_INDICATOR_KEY, String(enabled));
+    } catch {
+      // ignore storage errors
+    }
+    set({ editorVimPointerIndicator: enabled });
+  },
+
+  nativeRunning: false,
+  lastNativeRun: null,
+  mcpServers: [],
 
   pendingPanelRequest: null,
 
@@ -562,22 +734,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       previewLightboxOpen: false,
     });
 
-    const [tree, lenses, runs, workflows, kanbanBoard, gitBranches, piSetup] = await Promise.all([
-      ipc.getWorkspaceTree().catch(() => []),
-      ipc.listLenses().catch(() => []),
-      ipc.listLoopRuns().catch(() => []),
-      ipc.listLoopWorkflows().catch(() => []),
-      ipc.kanbanGetBoard().catch(() => null),
-      ipc.gitListBranches().catch(() => null),
-      ipc.piGetSetupStatus().catch(() => null),
-    ]);
+    const [tree, lenses, runs, workflows, kanbanBoard, gitBranches, piSetup, assetTags, mcpServers] =
+      await Promise.all([
+        ipc.getWorkspaceTree().catch(() => []),
+        ipc.listLenses().catch(() => []),
+        ipc.listLoopRuns().catch(() => []),
+        ipc.listLoopWorkflows().catch(() => []),
+        ipc.kanbanGetBoard().catch(() => null),
+        ipc.gitListBranches().catch(() => null),
+        ipc.piGetSetupStatus().catch(() => null),
+        ipc.listAssetTags().catch(() => ({})),
+        ipc.listMcpServers().catch(() => []),
+      ]);
 
     const systemNotes: ChatMessage[] = [];
     if (info.is_uninitialized) {
       systemNotes.push({
         id: `sys-init-${Date.now()}`,
         role: 'system',
-        text: 'Diretório não inicializado detectado. Skill `init-game-project` pronta para estruturar o projeto (escolha engine: godot ou web).',
+        text: 'Diretório não inicializado detectado. Skill `init-game-project` pronta para estruturar o projeto (escolha engine: godot, web, love, raylib, bevy ou custom).',
         timestamp: new Date().toISOString(),
       });
     }
@@ -592,6 +767,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       });
     }
 
+    const nowIso = new Date().toISOString();
+    const initialLogs: ConsoleLogEntry[] = [
+      {
+        id: `log-ws-${Date.now()}`,
+        timestamp: nowIso,
+        level: 'success',
+        source: 'workspace',
+        message: `Workspace "${info.name}" carregado`,
+        detail: info.root_path,
+      },
+      {
+        id: `log-data-${Date.now() + 1}`,
+        timestamp: nowIso,
+        level: 'info',
+        source: 'data',
+        message: `Engine ativa: ${info.project_config?.engine ?? 'web'} · branch ${gitBranches?.current_branch ?? 'main'}`,
+      },
+    ];
+
     set({
       fileTree: tree,
       lenses,
@@ -599,12 +793,95 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       loopWorkflows: workflows,
       kanbanBoard,
       gitBranches,
+      assetTags,
+      mcpServers,
+      lastNativeRun: null,
+      nativeRunning: false,
+      consoleLogs: initialLogs,
       chatMessages: systemNotes,
       piSetupStatus: piSetup,
       piSetupOpen: piSetup?.needs_setup === true,
     });
 
     void get().syncTchelvisLoops(true);
+  },
+
+  createProject: async (name: string, engine: GameEngineId, customRunCommand?: string) => {
+    const info = await ipc.createNewProject(name, engine, customRunCommand);
+    await get().loadRecentWorkspaces();
+    await get().openWorkspace(info.root_path);
+    get().appendConsoleLog(
+      'success',
+      'workspace',
+      `Novo projeto "${info.name}" inicializado (${engine}).`,
+      info.project_config?.run_command ?? undefined
+    );
+  },
+
+  updateProjectRunCommand: (runCommand: string, buildCommand?: string) => {
+    set((state) => {
+      if (!state.workspace) return state;
+      const prevCfg = state.workspace.project_config ?? {
+        schema_version: 1,
+        engine: 'custom',
+        game_dir: '.',
+        default_branch: 'main',
+      };
+      return {
+        workspace: {
+          ...state.workspace,
+          project_config: {
+            ...prevCfg,
+            run_command: runCommand.trim(),
+            build_command: buildCommand !== undefined ? buildCommand.trim() : prevCfg.build_command,
+          },
+        },
+      };
+    });
+  },
+
+  runProjectCommand: async (commandOverride?: string) => {
+    const ws = get().workspace;
+    const engine = ws?.project_config?.engine ?? 'custom';
+    const cmd = (commandOverride ?? ws?.project_config?.run_command ?? '').trim();
+    set({ nativeRunning: true });
+    get().appendConsoleLog('info', 'build', `Executando comando: ${cmd || '(vazio)'}`);
+    try {
+      const res = await ipc.runNativeProjectCommand(cmd, engine);
+      for (const item of res.logs) {
+        get().appendConsoleLog(item.level, 'build', item.line);
+      }
+      get().appendConsoleLog(
+        res.ok ? 'success' : 'error',
+        'build',
+        `Processo finalizado (exit ${res.exit_code}) em ${res.duration_ms}ms`
+      );
+      set({ lastNativeRun: res, nativeRunning: false });
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const fallback: NativeRunResult = {
+        ok: false,
+        command: cmd,
+        exit_code: 1,
+        duration_ms: 0,
+        logs: [{ level: 'error', line: msg }],
+      };
+      get().appendConsoleLog('error', 'build', `Erro ao executar comando: ${msg}`);
+      set({ lastNativeRun: fallback, nativeRunning: false });
+      return fallback;
+    }
+  },
+
+  openCommandInTerminal: (command: string) => {
+    const clean = command.trim();
+    if (!clean) return;
+    set((state) => ({
+      bottomCollapsed: false,
+      bottomTab: 'terminal',
+      zenMode: computeZenMode(state.leftCollapsed, state.rightCollapsed, false),
+      pendingTerminalCommand: `${clean}\r`,
+    }));
   },
 
   closeWorkspace: () => {
@@ -617,19 +894,173 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       dirtyFilesSet: new Set<string>(),
       oneShotAttachments: [],
       chatMessages: [],
+      isSendingChat: false,
+      chatThinkingStage: null,
+      chatThinkingStartedAt: null,
       lenses: [],
       loopRuns: [],
       loopWorkflows: [],
       kanbanBoard: null,
       gitBranches: null,
+      assetTags: {},
+      mcpServers: [],
+      lastNativeRun: null,
+      nativeRunning: false,
+      consoleLogs: [],
+      commandPaletteOpen: false,
       previewStatus: null,
       previewLightboxOpen: false,
     });
   },
 
+  refreshMcpServers: async () => {
+    const mcpServers = await ipc.listMcpServers().catch(() => []);
+    set({ mcpServers });
+  },
+
+  upsertMcpServer: async (config: McpServerConfig) => {
+    const current = get().mcpServers;
+    const idx = current.findIndex((s) => s.id === config.id);
+    const presetDefaults = config.preset ? MCP_PRESET_TEMPLATES[config.preset] : null;
+    const nextItem: McpServerState = {
+      ...(idx >= 0 ? current[idx] : {}),
+      ...config,
+      status: idx >= 0 ? current[idx].status : 'disconnected',
+      tools:
+        idx >= 0 && current[idx].tools.length > 0
+          ? current[idx].tools
+          : structuredClone(presetDefaults?.tools ?? []),
+      addon_hint: config.preset ? presetDefaults?.addon_hint ?? null : current[idx]?.addon_hint ?? null,
+    };
+    const nextList =
+      idx >= 0
+        ? current.map((s, i) => (i === idx ? nextItem : s))
+        : [...current, nextItem];
+    set({ mcpServers: nextList });
+    await ipc.saveMcpServers(nextList);
+    get().appendConsoleLog('info', 'mcp', `Servidor MCP salvo: ${nextItem.name} (${nextItem.id})`);
+  },
+
+  removeMcpServer: async (id: string) => {
+    const nextList = get().mcpServers.filter((s) => s.id !== id);
+    set({ mcpServers: nextList });
+    await ipc.saveMcpServers(nextList);
+    get().appendConsoleLog('warn', 'mcp', `Servidor MCP removido: ${id}`);
+  },
+
+  toggleMcpServer: async (id: string) => {
+    const nextList = get().mcpServers.map((s) =>
+      s.id === id
+        ? {
+            ...s,
+            enabled: !s.enabled,
+            status: !s.enabled ? s.status : ('disconnected' as const),
+          }
+        : s
+    );
+    set({ mcpServers: nextList });
+    await ipc.saveMcpServers(nextList);
+  },
+
+  importMcpJson: async (rawJson: string) => {
+    const imported = parseMcpConfigJson(rawJson);
+    const map = new Map<string, McpServerState>();
+    for (const existing of get().mcpServers) {
+      map.set(existing.id, existing);
+    }
+    for (const srv of imported) {
+      map.set(srv.id, srv);
+    }
+    const merged = Array.from(map.values());
+    set({ mcpServers: merged });
+    await ipc.saveMcpServers(merged);
+    get().appendConsoleLog(
+      'success',
+      'mcp',
+      `${imported.length} servidor(es) MCP importado(s) para .hub/mcp.json`
+    );
+    return imported.length;
+  },
+
+  testMcpServer: async (id: string) => {
+    const target = get().mcpServers.find((s) => s.id === id);
+    if (!target) return null;
+    set((state) => ({
+      mcpServers: state.mcpServers.map((s) =>
+        s.id === id ? { ...s, status: 'connecting', last_error: null } : s
+      ),
+    }));
+    const updated = await ipc.testMcpServer(target);
+    const nextList = get().mcpServers.map((s) => (s.id === id ? updated : s));
+    set({ mcpServers: nextList });
+    await ipc.saveMcpServers(nextList).catch(() => {});
+    get().appendConsoleLog(
+      updated.status === 'connected' ? 'success' : 'error',
+      'mcp',
+      updated.status === 'connected'
+        ? `MCP "${updated.name}" conectado · ${updated.tools.length} ferramenta(s) descoberta(s)`
+        : `Falha ao conectar MCP "${updated.name}"`,
+      updated.last_error ?? undefined
+    );
+    return updated;
+  },
+
+  invokeMcpTool: async (serverId: string, toolName: string, argsJson = '{}') => {
+    const server = get().mcpServers.find((s) => s.id === serverId);
+    if (!server) {
+      const errRes: McpToolInvocationResult = {
+        ok: false,
+        server_id: serverId,
+        tool_name: toolName,
+        duration_ms: 0,
+        output: '',
+        error: `Servidor MCP '${serverId}' não encontrado.`,
+      };
+      get().appendConsoleLog('error', 'mcp', errRes.error!);
+      return errRes;
+    }
+    if (!server.enabled) {
+      const errRes: McpToolInvocationResult = {
+        ok: false,
+        server_id: serverId,
+        tool_name: toolName,
+        duration_ms: 0,
+        output: '',
+        error: `Servidor MCP '${server.name}' está desabilitado.`,
+      };
+      get().appendConsoleLog('warn', 'mcp', errRes.error!);
+      return errRes;
+    }
+    const res = await ipc.invokeMcpTool(server, toolName, argsJson);
+    get().appendConsoleLog(
+      res.ok ? 'success' : 'error',
+      'mcp',
+      `mcp:${server.id}.${toolName} (${res.duration_ms}ms)`,
+      res.error ?? undefined
+    );
+    return res;
+  },
+
   refreshFileTree: async () => {
     const tree = await ipc.getWorkspaceTree();
     set({ fileTree: tree });
+  },
+
+  createWorkspaceFile: async (relPath: string, content: string) => {
+    await ipc.createWorkspaceFile(relPath, content);
+    await get().refreshFileTree();
+    set({ selectedExplorerPath: relPath });
+    get().appendConsoleLog('success', 'workspace', `Arquivo criado: ${relPath}`);
+  },
+
+  deleteWorkspaceFile: async (relPath: string) => {
+    await ipc.deleteWorkspaceFile(relPath);
+    await get().refreshFileTree();
+    set((state) => ({
+      selectedExplorerPath:
+        state.selectedExplorerPath === relPath ? null : state.selectedExplorerPath,
+    }));
+    get().appendConsoleLog('warn', 'workspace', `Arquivo removido: ${relPath}`);
   },
 
   refreshLenses: async () => {
@@ -762,6 +1193,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   setActiveLeftSection: (section) =>
     set({ activeLeftSection: section, leftCollapsed: false, zenMode: false }),
 
+  setExplorerViewMode: (explorerViewMode) => set({ explorerViewMode }),
+
+  setSelectedExplorerPath: (selectedExplorerPath) => set({ selectedExplorerPath }),
+
+  setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
+
+  setBottomTab: (bottomTab) => set({ bottomTab }),
+
+  openBottomTab: (bottomTab) =>
+    set((state) => ({
+      bottomTab,
+      bottomCollapsed: false,
+      zenMode: computeZenMode(state.leftCollapsed, state.rightCollapsed, false),
+    })),
+
+  setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+
   toggleLeft: () =>
     set((state) => {
       const leftCollapsed = !state.leftCollapsed;
@@ -802,6 +1250,51 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       };
     }),
 
+  loadAssetTags: async () => {
+    const assetTags = await ipc.listAssetTags().catch(() => ({}));
+    set({ assetTags });
+  },
+
+  updateAssetTags: async (relPath: string, tags: string[], notes?: string) => {
+    const cleaned = Array.from(
+      new Set(
+        tags
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    const current = get().assetTags;
+    const prev = current[relPath] ?? { tags: [] };
+    const nextMap: Record<string, AssetTagMetadata> = {
+      ...current,
+      [relPath]: {
+        ...prev,
+        tags: cleaned,
+        notes: notes !== undefined ? notes : prev.notes,
+      },
+    };
+    set({ assetTags: nextMap });
+    await ipc.saveAssetTags(nextMap).catch(() => {});
+  },
+
+  appendConsoleLog: (level, source, message, detail) =>
+    set((state) => {
+      const entry: ConsoleLogEntry = {
+        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        level,
+        source,
+        message,
+        detail,
+      };
+      const nextLogs = [...state.consoleLogs, entry];
+      return { consoleLogs: nextLogs.length > 200 ? nextLogs.slice(-200) : nextLogs };
+    }),
+
+  clearConsoleLogs: () => set({ consoleLogs: [] }),
+
+  bumpDataVersion: () => set((state) => ({ dataVersion: state.dataVersion + 1 })),
+
   requestOpenPanel: (panelType, title, params) =>
     set({
       pendingPanelRequest: {
@@ -821,6 +1314,46 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     // Atomically consume one_shot_attachments before async IPC call
     const state = get();
     const attachmentsToSend = [...state.oneShotAttachments];
+
+    // Collect workspace file paths to resolve @file mentions typed or selected
+    const allProjectPaths = new Set<string>();
+    const collectPaths = (nodes: FileTreeNode[]) => {
+      for (const n of nodes) {
+        if (n.is_dir) {
+          if (n.children) collectPaths(n.children);
+        } else {
+          allProjectPaths.add(n.rel_path);
+        }
+      }
+    };
+    collectPaths(state.fileTree);
+
+    const referencedSet = new Set<string>();
+    for (const att of attachmentsToSend) {
+      if (att.type === 'project_file' && att.image_path) {
+        referencedSet.add(att.image_path);
+      }
+    }
+
+    const mentionRegex = /(?:^|\s)@([^\s@,;!?()[\]{}"']+)/g;
+    let match: RegExpExecArray | null;
+    while ((match = mentionRegex.exec(trimmed)) !== null) {
+      const candidate = match[1].replace(/[.:]+$/, '');
+      if (!candidate) continue;
+      if (allProjectPaths.has(candidate)) {
+        if (!referencedSet.has(candidate)) {
+          referencedSet.add(candidate);
+          attachmentsToSend.push({
+            type: 'project_file',
+            image_path: candidate,
+            user_note: candidate.split('/').pop() ?? candidate,
+          });
+        }
+      }
+    }
+
+    const referencedFiles = Array.from(referencedSet);
+
     const latestRun = state.loopRuns[0]
       ? {
           run_id: state.loopRuns[0].run_id,
@@ -835,6 +1368,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         focused_panel: state.focusedPanel,
         open_tabs: [...state.openTabs],
         dirty_files: [...state.dirtyFiles],
+        referenced_files: referencedFiles,
         latest_loop: latestRun,
         current_branch: state.gitBranches?.current_branch ?? null,
         available_workflows: state.loopWorkflows.map((w) => w.name),
@@ -853,8 +1387,73 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     set((s) => ({
       oneShotAttachments: [],
       isSendingChat: true,
+      chatThinkingStage: translate(s.locale, 'chat.thinking'),
+      chatThinkingStartedAt: Date.now(),
       chatMessages: [...s.chatMessages, userMsg],
     }));
+
+    const mcpCmd = parseMcpSlashCommand(trimmed);
+    if (mcpCmd) {
+      const turnId = `mcp-turn-${Date.now()}`;
+      const toolId = `mcp-tool-${Date.now()}`;
+      const runningTool: PiToolCall = {
+        id: toolId,
+        name: `mcp:${mcpCmd.serverId}.${mcpCmd.toolName}`,
+        arguments_json: mcpCmd.argsJson,
+        status: 'running',
+      };
+      set((s) => ({
+        chatThinkingStage: translate(s.locale, 'chat.queryingMcp', {
+          server: mcpCmd.serverId,
+          tool: mcpCmd.toolName,
+        }),
+        chatMessages: [
+          ...s.chatMessages,
+          {
+            id: turnId,
+            role: 'assistant',
+            text: translate(s.locale, 'chat.runningMcpTool', {
+              server: mcpCmd.serverId,
+              tool: mcpCmd.toolName,
+            }),
+            timestamp: new Date().toISOString(),
+            tool_calls: [runningTool],
+          },
+        ],
+      }));
+      const res = await get().invokeMcpTool(mcpCmd.serverId, mcpCmd.toolName, mcpCmd.argsJson);
+      set((s) => ({
+        isSendingChat: false,
+        chatThinkingStage: null,
+        chatThinkingStartedAt: null,
+        chatMessages: s.chatMessages.map((m) =>
+          m.id === turnId
+            ? {
+                ...m,
+                text: res.ok
+                  ? `${translate(s.locale, 'chat.mcpResult', {
+                      server: res.server_id,
+                      tool: res.tool_name,
+                      ms: res.duration_ms,
+                    })}\n\n\`\`\`json\n${res.output}\n\`\`\``
+                  : translate(s.locale, 'chat.mcpError', {
+                      server: res.server_id,
+                      tool: res.tool_name,
+                      error: res.error ?? 'unknown error',
+                    }),
+                tool_calls: [
+                  {
+                    ...runningTool,
+                    status: res.ok ? 'completed' : 'error',
+                    result_json: res.ok ? res.output : (res.error ?? 'error'),
+                  },
+                ],
+              }
+            : m
+        ),
+      }));
+      return;
+    }
 
     const flowCmd = parseFlowSlashCommand(trimmed);
     if (flowCmd) {
@@ -884,6 +1483,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         await get().refreshFileTree().catch(() => {});
         set((s) => ({
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           chatMessages: s.chatMessages.map((m) =>
             m.id === turnId
               ? {
@@ -904,6 +1505,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         const msg = err instanceof Error ? err.message : String(err);
         set((s) => ({
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           chatMessages: s.chatMessages.map((m) =>
             m.id === turnId
               ? {
@@ -960,6 +1563,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         get().requestOpenPanel('kanban', 'Kanban', {});
         set((s) => ({
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           chatMessages: s.chatMessages.map((m) =>
             m.id === turnId
               ? {
@@ -980,6 +1585,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         const msg = err instanceof Error ? err.message : String(err);
         set((s) => ({
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           chatMessages: s.chatMessages.map((m) =>
             m.id === turnId
               ? {
@@ -1075,6 +1682,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         get().requestOpenPanel('loops', 'Loops', { runId: run.run_id });
         set((s) => ({
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           chatMessages: s.chatMessages.map((m) =>
             m.id === turnId
               ? {
@@ -1095,6 +1704,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         const msg = err instanceof Error ? err.message : String(err);
         set((s) => ({
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           chatMessages: s.chatMessages.map((m) =>
             m.id === turnId
               ? {
@@ -1119,6 +1730,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       const hint = translate(get().locale, 'piSetup.chatBlockedHint');
       set((s) => ({
         isSendingChat: false,
+        chatThinkingStage: null,
+        chatThinkingStartedAt: null,
         piSetupOpen: true,
         chatMessages: [
           ...s.chatMessages,
@@ -1261,11 +1874,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             tool_calls:
               combinedToolCalls.length > 0 ? combinedToolCalls : existingTools,
           };
-          return { chatMessages: updated, isSendingChat: false, activeTurnId: null };
+          return {
+            chatMessages: updated,
+            isSendingChat: false,
+            chatThinkingStage: null,
+            chatThinkingStartedAt: null,
+            activeTurnId: null,
+          };
         }
         return {
           chatMessages: [...s.chatMessages, assistantMsg],
           isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
           activeTurnId: null,
         };
       });
@@ -1282,6 +1903,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       set((s) => ({
         chatMessages: [...s.chatMessages, errorMsg],
         isSendingChat: false,
+        chatThinkingStage: null,
+        chatThinkingStartedAt: null,
         activeTurnId: null,
       }));
     }
@@ -1299,10 +1922,15 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           if (idx >= 0) {
             const updated = [...msgs];
             updated[idx] = { ...updated[idx], text: updated[idx].text + event.delta };
-            return { chatMessages: updated, activeTurnId: event.turn_id };
+            return {
+              chatMessages: updated,
+              activeTurnId: event.turn_id,
+              chatThinkingStage: translate(state.locale, 'chat.writingResponse'),
+            };
           }
           return {
             activeTurnId: event.turn_id,
+            chatThinkingStage: translate(state.locale, 'chat.writingResponse'),
             chatMessages: [
               ...msgs,
               {
@@ -1331,6 +1959,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               : msgs.findIndex((m) => m.id === event.turn_id);
           if (idx < 0) {
             return {
+              chatThinkingStage: translate(state.locale, 'chat.runningTool', {
+                tool: event.tool_call.name,
+              }),
               chatMessages: [
                 ...msgs,
                 {
@@ -1346,7 +1977,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           const updated = [...msgs];
           const existingCalls = updated[idx].tool_calls ?? [];
           updated[idx] = { ...updated[idx], tool_calls: [...existingCalls, event.tool_call] };
-          return { chatMessages: updated };
+          return {
+            chatMessages: updated,
+            chatThinkingStage: translate(state.locale, 'chat.runningTool', {
+              tool: event.tool_call.name,
+            }),
+          };
         });
         schedulePiEventFlush();
       } else {
@@ -1497,6 +2133,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     if (!clean) return;
     set((state) => ({
       bottomCollapsed: false,
+      bottomTab: 'terminal',
       zenMode: computeZenMode(state.leftCollapsed, state.rightCollapsed, false),
       pendingTerminalCommand: `pi auth login ${clean}\r`,
     }));

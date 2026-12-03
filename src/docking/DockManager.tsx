@@ -1,40 +1,56 @@
-import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DockviewReact,
   type DockviewApi,
   type DockviewReadyEvent,
 } from 'dockview-react';
 import 'dockview-react/dist/styles/dockview.css';
-import { ipc, type FileTreeNode } from '../types/ipc';
+import {
+  getEngineProfile,
+  ipc,
+  resolveAssetPreviewUrl,
+  type FileTreeNode,
+} from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { PANEL_COMPONENTS } from './panelRegistry';
 import { PresetsBar } from './PresetsBar';
 import { ChatPanel } from '../panels/ChatPanel';
 import { TerminalPanel } from '../panels/TerminalPanel';
+import { ConsolePanel } from '../panels/ConsolePanel';
 import { PreviewLightbox } from '../panels/PreviewLightbox';
 import { SettingsModal } from '../components/SettingsModal';
-import { getMediaKind } from '../panels/mediaUtils';
+import { CommandPalette } from '../components/CommandPalette';
+import { getFileKind, getLanguageLabel, getMediaKind } from '../panels/mediaUtils';
 import {
+  ActivityIcon,
   BoxIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
   CloseIcon,
+  CodeIcon,
+  CopyIcon,
+  FilePlusIcon,
   FileTextIcon,
   FolderIcon,
+  GamepadIcon,
   GlobeIcon,
   ImageIcon,
   KanbanIcon,
   LayersIcon,
+  LayoutGridIcon,
+  ListTreeIcon,
   MessageSquareIcon,
-  PlayIcon,
+  PlugIcon,
   PlusIcon,
   RefreshIcon,
   RepeatIcon,
   SettingsIcon,
+  SlidersIcon,
   TerminalIcon,
+  TrashIcon,
 } from '../components/Icons';
 
 const DRAWER_SIZES_KEY = 'game-hub:drawer-sizes';
@@ -45,10 +61,13 @@ interface DrawerSizes {
   bottom: number;
 }
 
-const DEFAULT_DRAWER_SIZES: DrawerSizes = { left: 240, right: 340, bottom: 220 };
+const DEFAULT_DRAWER_SIZES: DrawerSizes = { left: 264, right: 340, bottom: 220 };
 const ACTIVITY_BAR_WIDTH = 44;
 const SPLITTER_WIDTH = 4;
 const MIN_CENTER_WIDTH = 280;
+
+type ExplorerFormatFilter = 'all' | 'media' | 'gamedata' | 'code' | 'markdown';
+type NewFileTemplate = 'gdd' | 'ts' | 'gd' | 'lua' | 'rs' | 'c' | 'json';
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -108,13 +127,99 @@ function loadDrawerSizes(): DrawerSizes {
     if (!raw) return DEFAULT_DRAWER_SIZES;
     const parsed = JSON.parse(raw) as Partial<DrawerSizes>;
     return {
-      left: typeof parsed.left === 'number' ? clamp(parsed.left, 160, 520) : 240,
+      left: typeof parsed.left === 'number' ? clamp(parsed.left, 160, 520) : 264,
       right: typeof parsed.right === 'number' ? clamp(parsed.right, 220, 680) : 340,
       bottom: typeof parsed.bottom === 'number' ? clamp(parsed.bottom, 100, 600) : 220,
     };
   } catch {
     return DEFAULT_DRAWER_SIZES;
   }
+}
+
+function flattenFiles(nodes: FileTreeNode[]): FileTreeNode[] {
+  const out: FileTreeNode[] = [];
+  for (const node of nodes) {
+    if (node.is_dir) {
+      out.push(...flattenFiles(node.children ?? []));
+    } else {
+      out.push(node);
+    }
+  }
+  return out;
+}
+
+function filterTreeNodes(
+  nodes: FileTreeNode[],
+  query: string,
+  format: ExplorerFormatFilter,
+  assetTags: Record<string, { tags: string[]; notes?: string }>
+): FileTreeNode[] {
+  const out: FileTreeNode[] = [];
+  for (const node of nodes) {
+    if (node.is_dir) {
+      const children = filterTreeNodes(node.children ?? [], query, format, assetTags);
+      if (children.length > 0) {
+        out.push({ ...node, children });
+      }
+    } else {
+      const kind = getFileKind(node.rel_path);
+      const matchesFormat =
+        format === 'all' ||
+        (format === 'media' && (kind === 'image' || kind === 'model3d')) ||
+        (format === 'gamedata' && kind === 'data') ||
+        (format === 'code' && kind === 'code') ||
+        (format === 'markdown' && kind === 'markdown');
+      if (!matchesFormat) continue;
+      if (query) {
+        const meta = assetTags[node.rel_path];
+        const hay = `${node.name} ${node.rel_path} ${(meta?.tags ?? []).join(' ')}`.toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+      out.push(node);
+    }
+  }
+  return out;
+}
+
+function buildTemplateContent(template: NewFileTemplate, relPath: string): string {
+  const baseName = relPath.split('/').pop()?.replace(/\.[^.]+$/, '') ?? 'novo';
+  if (template === 'gdd') {
+    return `# ${baseName}\n\n## Objetivo\nDescreva a mecânica ou sistema de jogo.\n\n## Regras\n- Regra 1\n- Regra 2\n`;
+  }
+  if (template === 'ts') {
+    return `export interface ${baseName.replace(/[^a-zA-Z0-9]/g, '') || 'System'}Config {\n  enabled: boolean;\n  power: number;\n}\n\nexport function updateSystem(dt: number, power: number): number {\n  return dt * power;\n}\n`;
+  }
+  if (template === 'gd') {
+    return `extends Node2D\n\n@export var speed: float = 220.0\n\nfunc _physics_process(delta: float) -> void:\n\tpass\n`;
+  }
+  if (template === 'lua') {
+    return `local ${baseName.replace(/[^a-zA-Z0-9_]/g, '_') || 'module'} = {}\n\nfunction ${baseName.replace(/[^a-zA-Z0-9_]/g, '_') || 'module'}.update(dt)\n  -- Lógica LÖVE / Lua\nend\n\nreturn ${baseName.replace(/[^a-zA-Z0-9_]/g, '_') || 'module'}\n`;
+  }
+  if (template === 'rs') {
+    return `use bevy::prelude::*;\n\npub fn ${baseName.replace(/[^a-zA-Z0-9_]/g, '_') || 'system'}_tick(_time: Res<Time>) {\n    // Sistema Bevy\n}\n`;
+  }
+  if (template === 'c') {
+    return `#include "raylib.h"\n\nvoid ${baseName.replace(/[^a-zA-Z0-9_]/g, '_') || 'update'}(float dt) {\n    (void)dt;\n}\n`;
+  }
+  return JSON.stringify(
+    {
+      name: baseName,
+      enabled: true,
+      multiplier: 1.0,
+    },
+    null,
+    2
+  );
+}
+
+function defaultPathForTemplate(template: NewFileTemplate): string {
+  if (template === 'gdd') return 'gdd/novo-sistema.md';
+  if (template === 'ts') return 'game/src/novoSistema.ts';
+  if (template === 'gd') return 'game/scripts/novo_ator.gd';
+  if (template === 'lua') return 'src/sistema.lua';
+  if (template === 'rs') return 'src/sistema.rs';
+  if (template === 'c') return 'src/sistema.c';
+  return 'data/novo-config.json';
 }
 
 interface TreeExpandSignal {
@@ -127,8 +232,10 @@ const FileTreeItem: React.FC<{
   depth: number;
   unsavedLabel: string;
   expandSignal: TreeExpandSignal | null;
+  selectedPath: string | null;
+  onSelectFile: (relPath: string) => void;
   onOpenFile: (relPath: string, name: string) => void;
-}> = memo(({ node, depth, unsavedLabel, expandSignal, onOpenFile }) => {
+}> = memo(({ node, depth, unsavedLabel, expandSignal, selectedPath, onSelectFile, onOpenFile }) => {
   const [expanded, setExpanded] = useState(depth < 1);
   const isDirty = useWorkspaceStore((s) => !node.is_dir && s.dirtyFilesSet.has(node.rel_path));
 
@@ -160,6 +267,8 @@ const FileTreeItem: React.FC<{
               depth={depth + 1}
               unsavedLabel={unsavedLabel}
               expandSignal={expandSignal}
+              selectedPath={selectedPath}
+              onSelectFile={onSelectFile}
               onOpenFile={onOpenFile}
             />
           ))}
@@ -167,20 +276,29 @@ const FileTreeItem: React.FC<{
     );
   }
 
+  const fileKind = getFileKind(node.rel_path);
   const mediaKind = getMediaKind(node.rel_path);
+  const isSelected = selectedPath === node.rel_path;
 
   return (
     <button
       type="button"
-      className="tree-row tree-file"
+      className={`tree-row tree-file ${isSelected ? 'selected' : ''}`}
       style={{ paddingLeft: `${18 + depth * 12}px` }}
-      onClick={() => onOpenFile(node.rel_path, node.name)}
+      onClick={() => {
+        onSelectFile(node.rel_path);
+        onOpenFile(node.rel_path, node.name);
+      }}
       title={node.rel_path}
     >
       {mediaKind === 'image' ? (
         <ImageIcon size={13} className="tree-file-icon" />
       ) : mediaKind === 'model3d' ? (
         <BoxIcon size={13} className="tree-file-icon" />
+      ) : fileKind === 'data' ? (
+        <SlidersIcon size={13} className="tree-file-icon" />
+      ) : fileKind === 'code' ? (
+        <CodeIcon size={13} className="tree-file-icon" />
       ) : (
         <FileTextIcon size={13} className="tree-file-icon" />
       )}
@@ -194,31 +312,51 @@ FileTreeItem.displayName = 'FileTreeItem';
 
 export const DockManager: React.FC = () => {
   const { t } = useI18n();
+  const workspace = useWorkspaceStore((s) => s.workspace);
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const lenses = useWorkspaceStore((s) => s.lenses);
+  const mcpServers = useWorkspaceStore((s) => s.mcpServers);
   const leftCollapsed = useWorkspaceStore((s) => s.leftCollapsed);
   const rightCollapsed = useWorkspaceStore((s) => s.rightCollapsed);
   const bottomCollapsed = useWorkspaceStore((s) => s.bottomCollapsed);
+  const bottomTab = useWorkspaceStore((s) => s.bottomTab);
   const activeLeftSection = useWorkspaceStore((s) => s.activeLeftSection);
+  const explorerViewMode = useWorkspaceStore((s) => s.explorerViewMode);
+  const selectedExplorerPath = useWorkspaceStore((s) => s.selectedExplorerPath);
+  const assetTags = useWorkspaceStore((s) => s.assetTags);
+  const consoleLogs = useWorkspaceStore((s) => s.consoleLogs);
   const pendingPanelRequest = useWorkspaceStore((s) => s.pendingPanelRequest);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
 
   const setActiveLeftSection = useWorkspaceStore((s) => s.setActiveLeftSection);
+  const setExplorerViewMode = useWorkspaceStore((s) => s.setExplorerViewMode);
+  const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
+  const setBottomTab = useWorkspaceStore((s) => s.setBottomTab);
   const toggleLeft = useWorkspaceStore((s) => s.toggleLeft);
   const toggleRight = useWorkspaceStore((s) => s.toggleRight);
   const toggleBottom = useWorkspaceStore((s) => s.toggleBottom);
   const setFocusedPanel = useWorkspaceStore((s) => s.setFocusedPanel);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const clearPendingPanelRequest = useWorkspaceStore((s) => s.clearPendingPanelRequest);
-  const startPreview = useWorkspaceStore((s) => s.startPreview);
-  const setPreviewLightboxOpen = useWorkspaceStore((s) => s.setPreviewLightboxOpen);
   const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
+  const createWorkspaceFile = useWorkspaceStore((s) => s.createWorkspaceFile);
+  const deleteWorkspaceFile = useWorkspaceStore((s) => s.deleteWorkspaceFile);
+  const updateAssetTags = useWorkspaceStore((s) => s.updateAssetTags);
+  const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [allFoldersExpanded, setAllFoldersExpanded] = useState(false);
+  const [allFoldersExpanded, setAllFoldersExpanded] = useState(true);
   const [treeExpandSignal, setTreeExpandSignal] = useState<TreeExpandSignal | null>(null);
+
+  // Explorer Allusion filters & inline file creation
+  const [explorerQuery, setExplorerQuery] = useState('');
+  const [explorerFormat, setExplorerFormat] = useState<ExplorerFormatFilter>('all');
+  const [showNewFileForm, setShowNewFileForm] = useState(false);
+  const [newFileTemplate, setNewFileTemplate] = useState<NewFileTemplate>('ts');
+  const [newFilePath, setNewFilePath] = useState(defaultPathForTemplate('ts'));
+  const [newTagText, setNewTagText] = useState('');
 
   const handleToggleAllFolders = useCallback(() => {
     setAllFoldersExpanded((prev) => {
@@ -323,40 +461,64 @@ export const DockManager: React.FC = () => {
     []
   );
 
-  const openDefaultPanels = useCallback((api: DockviewApi) => {
-    let firstMd: FileTreeNode | undefined;
-    for (const n of fileTree) {
-      if (!n.is_dir && n.rel_path.endsWith('.md')) {
-        firstMd = n;
-        break;
-      }
-      if (n.is_dir && n.children) {
-        for (const c of n.children) {
-          if (!c.is_dir && c.rel_path.endsWith('.md')) {
-            firstMd = c;
-            break;
-          }
-        }
-        if (firstMd) break;
-      }
-    }
+  const openDefaultPanels = useCallback(
+    (api: DockviewApi) => {
+      const files = flattenFiles(fileTree);
+      const firstMd = files.find((f) => f.rel_path.endsWith('.md'));
+      const entitiesJson = files.find((f) => f.rel_path === 'data/entities.json');
+      const engineProfile = getEngineProfile(workspace?.project_config?.engine);
+      const entryCodeFile =
+        engineProfile.id !== 'web'
+          ? files.find((f) => f.rel_path === engineProfile.entryFile) ??
+            files.find((f) => getFileKind(f.rel_path) === 'code')
+          : undefined;
 
-    if (firstMd) {
+      let leftPanelId: string | null = null;
+      if (entryCodeFile) {
+        api.addPanel({
+          id: `code:${entryCodeFile.rel_path}`,
+          component: 'code',
+          title: entryCodeFile.name,
+          params: { relPath: entryCodeFile.rel_path },
+        });
+        leftPanelId = `code:${entryCodeFile.rel_path}`;
+      }
+
+      if (entitiesJson) {
+        api.addPanel({
+          id: `gamedata:${entitiesJson.rel_path}`,
+          component: 'gamedata',
+          title: t('gamedata.tabTitle'),
+          params: { relPath: entitiesJson.rel_path },
+          position: leftPanelId ? { referencePanel: leftPanelId, direction: 'within' } : undefined,
+        });
+        if (!leftPanelId) leftPanelId = `gamedata:${entitiesJson.rel_path}`;
+      }
+
+      if (firstMd) {
+        api.addPanel({
+          id: `md:${firstMd.rel_path}`,
+          component: 'markdown',
+          title: firstMd.name,
+          params: { relPath: firstMd.rel_path },
+          position: leftPanelId ? { referencePanel: leftPanelId, direction: 'within' } : undefined,
+        });
+        if (!leftPanelId) leftPanelId = `md:${firstMd.rel_path}`;
+      }
+
       api.addPanel({
-        id: `md:${firstMd.rel_path}`,
-        component: 'markdown',
-        title: firstMd.name,
-        params: { relPath: firstMd.rel_path },
-      });
-    } else {
-      api.addPanel({
-        id: 'loops:main',
-        component: 'loops',
-        title: 'Loops (Tchelvis)',
+        id: 'preview:main',
+        component: 'preview',
+        title:
+          engineProfile.id === 'web'
+            ? t('playtest.tabTitle')
+            : t('playtest.runnerTitle', { engine: engineProfile.label }),
         params: {},
+        position: leftPanelId ? { referencePanel: leftPanelId, direction: 'right' } : undefined,
       });
-    }
-  }, [fileTree]);
+    },
+    [fileTree, workspace?.project_config?.engine, t]
+  );
 
   const scheduleSaveLayout = useCallback((api: DockviewApi) => {
     if (saveTimerRef.current !== null) {
@@ -396,7 +558,7 @@ export const DockManager: React.FC = () => {
     openDefaultPanels(api);
   };
 
-  // Handle panel open requests from store (wikilinks, explorer, loops, lenses, media, ui_open)
+  // Handle panel open requests from store
   useEffect(() => {
     if (!pendingPanelRequest || !dockApiRef.current) return;
     const api = dockApiRef.current;
@@ -405,6 +567,15 @@ export const DockManager: React.FC = () => {
     let panelId = `${panelType}:default`;
     if (panelType === 'markdown' && typeof params.relPath === 'string') {
       panelId = `md:${params.relPath}`;
+    } else if (panelType === 'code' && typeof params.relPath === 'string') {
+      panelId = `code:${params.relPath}`;
+    } else if (panelType === 'gamedata') {
+      panelId =
+        typeof params.relPath === 'string' ? `gamedata:${params.relPath}` : 'gamedata:main';
+    } else if (panelType === 'assets') {
+      panelId = 'assets:main';
+    } else if (panelType === 'preview') {
+      panelId = 'preview:main';
     } else if (panelType === 'media' && typeof params.relPath === 'string') {
       panelId = `media:${params.relPath}`;
     } else if (panelType === 'lens' && typeof params.lensId === 'string') {
@@ -415,6 +586,8 @@ export const DockManager: React.FC = () => {
       panelId = 'terminal:main';
     } else if (panelType === 'kanban') {
       panelId = 'kanban:main';
+    } else if (panelType === 'mcp') {
+      panelId = 'mcp:main';
     } else if ((panelType as string) === 'browser') {
       panelId = 'browser:main';
     }
@@ -422,7 +595,10 @@ export const DockManager: React.FC = () => {
     const existing = api.getPanel(panelId);
     if (existing) {
       existing.api.setActive();
-      if (panelType === 'loops' && (params.runId || params.draftTitle || params.draftSpec)) {
+      if (
+        (panelType === 'loops' && (params.runId || params.draftTitle || params.draftSpec)) ||
+        (panelType === 'gamedata' && params.relPath)
+      ) {
         existing.api.updateParameters(params);
       }
     } else {
@@ -437,51 +613,29 @@ export const DockManager: React.FC = () => {
     clearPendingPanelRequest();
   }, [pendingPanelRequest, clearPendingPanelRequest]);
 
-  const handleOpenKanbanPanel = useCallback(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
-    const panelId = 'kanban:main';
-    const existing = api.getPanel(panelId);
-    if (existing) {
-      existing.api.setActive();
-    } else {
-      api.addPanel({
-        id: panelId,
-        component: 'kanban',
-        title: t('kanban.tabTitle'),
-        params: {},
-      });
-    }
-  }, [t]);
-
-  const handleOpenBrowserPanel = useCallback(() => {
-    const api = dockApiRef.current;
-    if (!api) return;
-    const panelId = 'browser:main';
-    const existing = api.getPanel(panelId);
-    if (existing) {
-      existing.api.setActive();
-    } else {
-      api.addPanel({
-        id: panelId,
-        component: 'browser',
-        title: t('browser.tabTitle'),
-        params: { initialUrl: 'https://labs.google/fx/tools/flow' },
-      });
-    }
-  }, [t]);
-
   const handleOpenFile = useCallback(
     (relPath: string, name: string) => {
-      const mediaKind = getMediaKind(relPath);
-      if (mediaKind) {
+      setSelectedExplorerPath(relPath);
+      const kind = getFileKind(relPath);
+      if (kind === 'image' || kind === 'model3d') {
+        const mediaKind = getMediaKind(relPath) ?? 'image';
         requestOpenPanel('media', name, { relPath, mediaKind });
+      } else if (kind === 'data') {
+        requestOpenPanel('gamedata', name, { relPath });
+      } else if (kind === 'code') {
+        requestOpenPanel('code', name, { relPath });
       } else {
         requestOpenPanel('markdown', name, { relPath });
       }
     },
-    [requestOpenPanel]
+    [requestOpenPanel, setSelectedExplorerPath]
   );
+
+  const handleOpenBrowserPanel = useCallback(() => {
+    requestOpenPanel('browser', t('browser.tabTitle'), {
+      initialUrl: 'https://labs.google/fx/tools/flow',
+    });
+  }, [requestOpenPanel, t]);
 
   const handleApplyPresetLayout = (layoutJson: string) => {
     if (!dockApiRef.current) return;
@@ -506,7 +660,43 @@ export const DockManager: React.FC = () => {
     }
   };
 
+  const handleCreateFileSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newFilePath.trim().replace(/^\/+/, '');
+    if (!cleaned) return;
+    const content = buildTemplateContent(newFileTemplate, cleaned);
+    await createWorkspaceFile(cleaned, content);
+    setShowNewFileForm(false);
+    handleOpenFile(cleaned, cleaned.split('/').pop() ?? cleaned);
+  };
+
+  const normalizedQuery = explorerQuery.trim().toLowerCase();
+
+  const filteredTree = useMemo(
+    () => filterTreeNodes(fileTree, normalizedQuery, explorerFormat, assetTags),
+    [fileTree, normalizedQuery, explorerFormat, assetTags]
+  );
+
+  const flatFilteredFiles = useMemo(() => flattenFiles(filteredTree), [filteredTree]);
+  const allFlatFiles = useMemo(() => flattenFiles(fileTree), [fileTree]);
+
+  const inspectedFile = useMemo(
+    () => allFlatFiles.find((f) => f.rel_path === selectedExplorerPath) ?? null,
+    [allFlatFiles, selectedExplorerPath]
+  );
+
+  const inspectedMeta = inspectedFile ? assetTags[inspectedFile.rel_path] : undefined;
   const runningLoopCount = loopRuns.filter((r) => r.status === 'running').length;
+  const connectedMcpCount = mcpServers.filter((s) => s.enabled && s.status === 'connected').length;
+  const errorLogCount = consoleLogs.filter((l) => l.level === 'error').length;
+
+  const handleAddInspectorTag = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectedFile || !newTagText.trim()) return;
+    const current = inspectedMeta?.tags ?? [];
+    void updateAssetTags(inspectedFile.rel_path, [...current, newTagText.trim()]);
+    setNewTagText('');
+  };
 
   return (
     <div ref={hubRootRef} className="hub-root">
@@ -517,15 +707,49 @@ export const DockManager: React.FC = () => {
       />
 
       <div className="hub-workspace-body">
-        {/* ~42px Activity Bar */}
+        {/* 42px Slim Activity Bar */}
         <aside className="activity-bar" aria-label="Activity Bar">
           <button
             type="button"
             className={`activity-btn ${!leftCollapsed && activeLeftSection === 'explorer' ? 'active' : ''}`}
             onClick={() => handleActivityClick('explorer')}
-            title={t('activity.explorer')}
+            title={`${t('activity.explorer')} (Ctrl+B)`}
           >
             <FolderIcon size={17} />
+          </button>
+          <button
+            type="button"
+            className="activity-btn"
+            onClick={() => requestOpenPanel('assets', t('assets.tabTitle'), {})}
+            title={t('activity.assets')}
+          >
+            <ImageIcon size={17} />
+          </button>
+          <button
+            type="button"
+            className="activity-btn"
+            onClick={() =>
+              requestOpenPanel('gamedata', t('gamedata.tabTitle'), { relPath: 'data/entities.json' })
+            }
+            title={t('activity.gamedata')}
+          >
+            <SlidersIcon size={17} />
+          </button>
+          <button
+            type="button"
+            className="activity-btn"
+            onClick={() => requestOpenPanel('kanban', t('kanban.tabTitle'), {})}
+            title={t('activity.kanban')}
+          >
+            <KanbanIcon size={16} />
+          </button>
+          <button
+            type="button"
+            className={`activity-btn ${previewStatus?.running ? 'active' : ''}`}
+            onClick={() => requestOpenPanel('preview', t('playtest.tabTitle'), {})}
+            title={t('activity.playtest')}
+          >
+            <GamepadIcon size={17} />
           </button>
           <button
             type="button"
@@ -537,7 +761,7 @@ export const DockManager: React.FC = () => {
                 : t('activity.loops')
             }
           >
-            <RepeatIcon size={17} />
+            <RepeatIcon size={16} />
             {runningLoopCount > 0 && (
               <span className="activity-badge-dot" aria-label={t('loops.runningBadgeSingle')} />
             )}
@@ -548,19 +772,30 @@ export const DockManager: React.FC = () => {
             onClick={() => handleActivityClick('lenses')}
             title={t('activity.lenses')}
           >
-            <LayersIcon size={17} />
+            <LayersIcon size={16} />
+          </button>
+          <button
+            type="button"
+            className={`activity-btn ${connectedMcpCount > 0 ? 'active' : ''}`}
+            onClick={() => requestOpenPanel('mcp', t('mcp.tabTitle'), {})}
+            title={
+              connectedMcpCount > 0
+                ? t('activity.mcpConnected', { count: connectedMcpCount })
+                : t('activity.mcp')
+            }
+          >
+            <PlugIcon size={16} />
+            {connectedMcpCount > 0 && (
+              <span
+                className="activity-badge-dot"
+                style={{ background: 'var(--hub-success)' }}
+                aria-label={t('activity.mcpActiveAria')}
+              />
+            )}
           </button>
 
           <div className="activity-spacer" />
 
-          <button
-            type="button"
-            className="activity-btn"
-            onClick={handleOpenKanbanPanel}
-            title={t('activity.kanban')}
-          >
-            <KanbanIcon size={16} />
-          </button>
           <button
             type="button"
             className="activity-btn"
@@ -571,23 +806,18 @@ export const DockManager: React.FC = () => {
           </button>
           <button
             type="button"
-            className={`activity-btn ${previewStatus?.running ? 'active' : ''}`}
-            onClick={() =>
-              previewStatus?.running
-                ? setPreviewLightboxOpen(true)
-                : void startPreview('main')
-            }
-            title={t('activity.preview')}
-          >
-            <PlayIcon size={16} />
-          </button>
-          <button
-            type="button"
             className={`activity-btn ${!bottomCollapsed ? 'active' : ''}`}
             onClick={toggleBottom}
-            title={t('activity.terminal')}
+            title={t('activity.consoleAndTerminal')}
           >
             <TerminalIcon size={16} />
+            {errorLogCount > 0 && (
+              <span
+                className="activity-badge-dot"
+                style={{ background: 'var(--hub-danger)' }}
+                aria-label={t('activity.consoleErrorsAria')}
+              />
+            )}
           </button>
           <button
             type="button"
@@ -607,7 +837,7 @@ export const DockManager: React.FC = () => {
           </button>
         </aside>
 
-        {/* Left Collapsible Drawer (kept mounted for instant Zen Mode) */}
+        {/* Left Collapsible Drawer */}
         <aside className={`left-drawer ${leftCollapsed ? 'drawer-collapsed' : ''}`}>
           {activeLeftSection === 'explorer' && (
             <div className="drawer-section">
@@ -617,16 +847,27 @@ export const DockManager: React.FC = () => {
                   <button
                     type="button"
                     className="btn-icon-xs"
-                    onClick={handleToggleAllFolders}
-                    title={allFoldersExpanded ? t('drawer.collapseAll') : t('drawer.expandAll')}
-                    aria-label={allFoldersExpanded ? t('drawer.collapseAll') : t('drawer.expandAll')}
+                    onClick={() => setShowNewFileForm((v) => !v)}
+                    title={t('explorer.createFile')}
+                    aria-label={t('explorer.createFile')}
                   >
-                    {allFoldersExpanded ? (
-                      <ChevronsDownUpIcon size={13} />
-                    ) : (
-                      <ChevronsUpDownIcon size={13} />
-                    )}
+                    <FilePlusIcon size={13} />
                   </button>
+                  {explorerViewMode === 'tree' && (
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      onClick={handleToggleAllFolders}
+                      title={allFoldersExpanded ? t('drawer.collapseAll') : t('drawer.expandAll')}
+                      aria-label={allFoldersExpanded ? t('drawer.collapseAll') : t('drawer.expandAll')}
+                    >
+                      {allFoldersExpanded ? (
+                        <ChevronsDownUpIcon size={13} />
+                      ) : (
+                        <ChevronsUpDownIcon size={13} />
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn-icon-xs"
@@ -637,22 +878,271 @@ export const DockManager: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {/* Allusion Explorer Toolbar (Search + Tree/Grid Toggle + Format Filter) */}
+              <div className="explorer-toolbar">
+                <div className="explorer-search-row">
+                  <input
+                    type="text"
+                    className="explorer-search-input"
+                    value={explorerQuery}
+                    onChange={(e) => setExplorerQuery(e.target.value)}
+                    placeholder={t('explorer.filterPlaceholder')}
+                  />
+                  <div
+                    className="explorer-mode-tabs"
+                    role="group"
+                    aria-label={t('explorer.viewModeAria')}
+                  >
+                    <button
+                      type="button"
+                      className={`explorer-mode-btn ${explorerViewMode === 'tree' ? 'active' : ''}`}
+                      onClick={() => setExplorerViewMode('tree')}
+                      title={t('explorer.treeMode')}
+                      aria-label={t('explorer.treeMode')}
+                    >
+                      <ListTreeIcon size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`explorer-mode-btn ${explorerViewMode === 'grid' ? 'active' : ''}`}
+                      onClick={() => setExplorerViewMode('grid')}
+                      title={t('explorer.gridMode')}
+                      aria-label={t('explorer.gridMode')}
+                    >
+                      <LayoutGridIcon size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  className="explorer-format-bar"
+                  role="group"
+                  aria-label={t('explorer.typeFilterAria')}
+                >
+                  {(
+                    [
+                      ['all', t('explorer.filterAll')],
+                      ['media', t('explorer.filterArt')],
+                      ['gamedata', t('explorer.filterData')],
+                      ['code', t('explorer.filterCode')],
+                      ['markdown', t('explorer.filterDocs')],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`filter-seg-btn ${explorerFormat === id ? 'active' : ''}`}
+                      onClick={() => setExplorerFormat(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {showNewFileForm && (
+                <form
+                  className="explorer-create-inline"
+                  onSubmit={(e) => void handleCreateFileSubmit(e)}
+                >
+                  <div className="explorer-create-row" style={{ flexWrap: 'wrap' }}>
+                    {(
+                      [
+                        ['ts', 'TS'],
+                        ['gd', 'GD'],
+                        ['lua', 'Lua'],
+                        ['rs', 'Rust'],
+                        ['c', 'C'],
+                        ['json', 'JSON'],
+                        ['gdd', 'MD'],
+                      ] as const
+                    ).map(([tpl, label]) => (
+                      <button
+                        key={tpl}
+                        type="button"
+                        className={`filter-seg-btn ${newFileTemplate === tpl ? 'active' : ''}`}
+                        onClick={() => {
+                          setNewFileTemplate(tpl);
+                          setNewFilePath(defaultPathForTemplate(tpl));
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="explorer-create-row">
+                    <input
+                      type="text"
+                      className="explorer-search-input"
+                      value={newFilePath}
+                      onChange={(e) => setNewFilePath(e.target.value)}
+                      placeholder={t('explorer.pathPlaceholder')}
+                      autoFocus
+                    />
+                    <button type="submit" className="btn-primary-sm">
+                      {t('explorer.createBtn')}
+                    </button>
+                  </div>
+                </form>
+              )}
+
               <div className="drawer-scroll">
-                {fileTree.length === 0 ? (
-                  <div className="drawer-empty">{t('drawer.emptyWorkspace')}</div>
-                ) : (
-                  fileTree.map((node) => (
+                {filteredTree.length === 0 ? (
+                  <div className="drawer-empty">
+                    {fileTree.length === 0 ? t('drawer.emptyWorkspace') : t('explorer.noMatches')}
+                  </div>
+                ) : explorerViewMode === 'tree' ? (
+                  filteredTree.map((node) => (
                     <FileTreeItem
                       key={node.rel_path}
                       node={node}
                       depth={0}
                       unsavedLabel={t('drawer.unsaved')}
                       expandSignal={treeExpandSignal}
+                      selectedPath={selectedExplorerPath}
+                      onSelectFile={setSelectedExplorerPath}
                       onOpenFile={handleOpenFile}
                     />
                   ))
+                ) : (
+                  <div className="explorer-grid">
+                    {flatFilteredFiles.map((file) => {
+                      const thumbUrl = resolveAssetPreviewUrl(file.rel_path);
+                      const kind = getFileKind(file.rel_path);
+                      const isSelected = selectedExplorerPath === file.rel_path;
+                      return (
+                        <button
+                          key={file.rel_path}
+                          type="button"
+                          className={`explorer-grid-card ${isSelected ? 'selected' : ''}`}
+                          onClick={() => setSelectedExplorerPath(file.rel_path)}
+                          onDoubleClick={() => handleOpenFile(file.rel_path, file.name)}
+                          title={file.rel_path}
+                        >
+                          <div className="explorer-grid-thumb">
+                            {thumbUrl ? (
+                              <img
+                                src={thumbUrl}
+                                alt={file.name}
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                              />
+                            ) : kind === 'data' ? (
+                              <SlidersIcon size={20} />
+                            ) : kind === 'code' ? (
+                              <CodeIcon size={20} />
+                            ) : (
+                              <FileTextIcon size={20} />
+                            )}
+                          </div>
+                          <div className="explorer-grid-meta">
+                            <span className="explorer-grid-name">{file.name}</span>
+                            <span className="explorer-grid-sub">
+                              {getLanguageLabel(file.rel_path)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
+
+              {/* Slim Allusion Inspector */}
+              {inspectedFile && (
+                <div className="slim-inspector">
+                  <div className="slim-inspector-head">
+                    <span className="slim-inspector-title" title={inspectedFile.rel_path}>
+                      {inspectedFile.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      onClick={() => setSelectedExplorerPath(null)}
+                      title={t('explorer.closeInspector')}
+                    >
+                      <CloseIcon size={12} />
+                    </button>
+                  </div>
+
+                  {resolveAssetPreviewUrl(inspectedFile.rel_path) && (
+                    <div className="slim-inspector-preview">
+                      <img
+                        src={resolveAssetPreviewUrl(inspectedFile.rel_path)!}
+                        alt={inspectedFile.name}
+                        referrerPolicy="no-referrer"
+                      />
+                    </div>
+                  )}
+
+                  <div className="slim-inspector-kv">
+                    <span>{getLanguageLabel(inspectedFile.rel_path)}</span>
+                    {inspectedMeta?.dimensions && <span>· {inspectedMeta.dimensions}</span>}
+                  </div>
+
+                  <div className="slim-tags-list">
+                    {(inspectedMeta?.tags ?? []).map((tag) => (
+                      <span key={tag} className="slim-tag-item">
+                        #{tag}
+                        <button
+                          type="button"
+                          className="slim-tag-remove"
+                          onClick={() =>
+                            void updateAssetTags(
+                              inspectedFile.rel_path,
+                              (inspectedMeta?.tags ?? []).filter((x) => x !== tag)
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+
+                  <form className="slim-tag-form" onSubmit={handleAddInspectorTag}>
+                    <input
+                      type="text"
+                      className="explorer-search-input"
+                      value={newTagText}
+                      onChange={(e) => setNewTagText(e.target.value)}
+                      placeholder={t('explorer.addTagPlaceholder')}
+                    />
+                  </form>
+
+                  <div className="slim-inspector-actions">
+                    <button
+                      type="button"
+                      className="btn-primary-sm"
+                      style={{ flex: 1 }}
+                      onClick={() => handleOpenFile(inspectedFile.rel_path, inspectedFile.name)}
+                    >
+                      {t('explorer.open')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm inline-icon-btn"
+                      onClick={() => {
+                        const wl = `[[${inspectedFile.rel_path}]]`;
+                        if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(wl);
+                        appendConsoleLog('info', 'workspace', t('explorer.copiedRef', { ref: wl }));
+                      }}
+                      title={t('explorer.copyWikilink')}
+                    >
+                      <CopyIcon size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm inline-icon-btn"
+                      onClick={() => void deleteWorkspaceFile(inspectedFile.rel_path)}
+                      title={t('explorer.deleteFile')}
+                    >
+                      <TrashIcon size={12} />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -756,7 +1246,7 @@ export const DockManager: React.FC = () => {
           />
         )}
 
-        {/* Center Dockview Grid + Bottom Terminal Drawer */}
+        {/* Center Dockview Grid + Hybrid Bottom Workbench (Console Visual + Terminal) */}
         <div className="center-column">
           <div className="dockview-container">
             <DockviewReact
@@ -777,8 +1267,32 @@ export const DockManager: React.FC = () => {
           )}
 
           <div className={`bottom-drawer ${bottomCollapsed ? 'drawer-collapsed' : ''}`}>
-            <div className="drawer-header">
-              <span>{t('drawer.terminal')}</span>
+            <div className="bottom-tabs-header">
+              <div className="bottom-tabs-left" role="tablist" aria-label={t('bottom.drawerAria')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bottomTab === 'console'}
+                  className={`bottom-tab-btn ${bottomTab === 'console' ? 'active' : ''}`}
+                  onClick={() => setBottomTab('console')}
+                >
+                  <ActivityIcon size={13} />
+                  <span>{t('bottom.consoleVisual')}</span>
+                  <span className="tabular-num muted-text" style={{ fontSize: 10.5 }}>
+                    {consoleLogs.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bottomTab === 'terminal'}
+                  className={`bottom-tab-btn ${bottomTab === 'terminal' ? 'active' : ''}`}
+                  onClick={() => setBottomTab('terminal')}
+                >
+                  <TerminalIcon size={13} />
+                  <span>{t('drawer.terminal')}</span>
+                </button>
+              </div>
               <button
                 type="button"
                 className="btn-icon-xs"
@@ -789,7 +1303,16 @@ export const DockManager: React.FC = () => {
               </button>
             </div>
             <div className="bottom-drawer-body">
-              <TerminalPanel visible={!bottomCollapsed} />
+              {bottomTab === 'console' && <ConsolePanel />}
+              <div
+                style={{
+                  display: bottomTab === 'terminal' ? 'flex' : 'none',
+                  width: '100%',
+                  height: '100%',
+                }}
+              >
+                <TerminalPanel visible={!bottomCollapsed && bottomTab === 'terminal'} />
+              </div>
             </div>
           </div>
         </div>
@@ -804,7 +1327,7 @@ export const DockManager: React.FC = () => {
           />
         )}
 
-        {/* Right Collapsible Chat Drawer (kept mounted for instant Zen Mode) */}
+        {/* Right Collapsible AI Chat Drawer */}
         <aside className={`right-drawer ${rightCollapsed ? 'drawer-collapsed' : ''}`}>
           <ChatPanel />
         </aside>
@@ -812,6 +1335,13 @@ export const DockManager: React.FC = () => {
 
       <PreviewLightbox />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <CommandPalette
+        onOpenSettings={() => setSettingsOpen(true)}
+        onStartNewFile={() => {
+          setActiveLeftSection('explorer');
+          setShowNewFileForm(true);
+        }}
+      />
     </div>
   );
 };

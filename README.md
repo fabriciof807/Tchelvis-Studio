@@ -4,31 +4,34 @@
 
 **A local-first desktop studio for Game Design, Worldbuilding, and AI Agent Orchestration.**
 
-Built with **Tauri v2 (Rust + WebKitGTK)**, **React 19**, **TypeScript**, **Dockview**, **CodeMirror 6**, **xterm.js**, and **Three.js**, Tchelvis Studio brings Markdown GDD authoring, assisted chat, visual reference generation, 2D/3D asset inspection, an embedded terminal, and automated loop monitoring into a single workspace backed directly by plain local files.
+Built with **Tauri v2 (Rust + WebKitGTK)**, **React 19**, **TypeScript**, **Dockview**, **CodeMirror 6**, **xterm.js**, and **Three.js**, Tchelvis Studio brings Markdown GDD authoring, a polyglot code editor with Neovim/Vim mode, visual game data & balancing editors, an Allusion-style asset gallery, dockable playtest/native runners with a visual console, MCP bridges (Blender & Godot), assisted chat with `@` file linking, and automated loop monitoring into a single workspace backed directly by plain local files.
 
 ---
 
 ## Use Cases
 
 - **Creative Pre-Production, GDD & Worldbuilding:** Author design documents (`gdd/`, `world/`, `brainstorm/`) with an Obsidian-style editable *Live Preview*, clickable `[[wikilinks]]`, autocomplete, and collision resolution.
+- **Polyglot Code Editor with Optional Neovim/Vim Mode:** Edit TypeScript, GDScript, Lua (LÖVE2D), Rust (Bevy), C/C++ (Raylib), Zig, GLSL, JSON, and TOML directly in the Studio using CodeMirror 6 with modal Vim motions/commands (`:w`, `:wq`, `:set rnu`, `/search`), relative line numbers, a lualine bar, and a configurable floating cursor mode badge when outside `INSERT` mode.
+- **Visual Game Data & Balancing Editor:** Edit `data/entities.json`, `data/balance.json`, and custom JSON files via structured tables and live balance controls with one-click switching between visual and raw JSON views.
+- **Allusion-Style Asset Gallery & Dual Explorer View:** Switch the Explorer between **Tree** and **Grid** views with format filters and a slim side inspector, or open the **Asset Gallery** to tag assets (`.hub/asset-tags.json`), add notes, inspect 2D images (`.png`, `.jpg`, `.webp`, `.svg`) and 3D models (`.glb`, `.gltf`, `.obj`, `.stl`, `.fbx`), and attach them straight to Chat.
+- **Dockable Playtest Preview, Native Engine Runner & Visual Console:** Launch a dockable live **Web Arena** playtest synced with your JSON data, or run native engine builds (**Godot 4**, **LÖVE2D**, **Raylib**, **Bevy**, or **Custom** commands) with live output routed to the bottom **Visual Console** alongside the PTY Terminal.
+- **MCP Bridges (Blender MCP, Godot Bridge & Custom Servers):** Configure and test Model Context Protocol servers in `.hub/mcp.json` (`stdio`, `SSE`, `Streamable HTTP`) with built-in presets for **Blender MCP** and **Godot Bridge**, live tool discovery, and `/mcp` slash invocation inside Chat.
 - **Integrated Kanban & Branch-Aware Loops (`tchelvis`):** Manage tasks in `.hub/kanban.json` (or via `/kanban`), switch/create Git branches directly from the top bar, and dispatch tasks straight to **Loops** on the active branch.
 - **Custom Multi-Stage Loop Orchestration:** Run built-in presets, project-local workflows (`.loops/workflows/*.toml`), or global workflows (`~/.config/tchelvis/loops/workflows/*.toml`) with guided per-stage CLI/model selection (`pi`, `claude`, `agy`, `opencode`), static and `--live` verification, repository model confirmation, and persistent running indicators in the top bar, activity bar, and live progress banner.
-- **Agent-Assisted Development with a Context Firewall:** Use the **Chat** panel to automatically attach your focused panel, open tabs, unsaved files (`dirty_files`), active branch, available workflows, and clipboard screenshots (`Ctrl+V` one-shot attachments), while long coding tasks run isolated via `tchelvis`.
+- **Agent-Assisted Chat with `@` File Linking & Context Firewall:** Link any project file in **Chat** using `@` autocomplete (creating clickable file chips), see live thinking/streaming stage indicators, automatically attach focused panel, open tabs, `dirty_files`, active branch, and `Ctrl+V` clipboard screenshots (*one-shot attachments*), while long coding tasks run isolated via `tchelvis`.
 - **In-Project Visual Reference Generation & Embedded Browser:** Run `/flow <save_path.png> <prompt>` or `generate_flow_reference` via **Google Flow** (persistent WebView profile) or **Gemini Image API** (`GEMINI_API_KEY`), or open the embedded **Browser** panel with freeze-and-annotate capture straight into Chat.
-- **2D Image & 3D Model Inspection:** Click images (`.png`, `.jpg`, `.webp`, `.svg`, etc.) or 3D models (`.glb`, `.gltf`, `.obj`, `.stl`, `.fbx`) in the file explorer to open the built-in viewer with zoom/checkerboard controls or 3D orbit, grid, and wireframe modes.
-- **Godot 4 & Web/Three.js Prototype Previews:** Launch Vite dev servers on dynamic ports (`F5`) with a 16:9 lightbox and external browser fallback, or run Godot 4 staging builds with CoW cache (`cp --reflink=auto`), optional Hyprland/`grim` integration, and safe worktree merging.
 
 ---
 
 ## Key Differentiators
 
-- **100% Local-First (No Proprietary Database):** Everything lives in standard Markdown, JSON, and TOML files — fully compatible with Git, Obsidian, and VS Code.
-- **Half-Screen Friendly & Responsive Shell:** Proportional drawer width clamping and wrapping toolbars keep Explorer, Dockview panels, and Chat usable even when tiled on half a screen, with centered modals for loop and workflow creation.
+- **100% Local-First (No Proprietary Database):** Everything lives in standard Markdown, JSON, and TOML files (`.hub/project.json`, `.hub/kanban.json`, `.hub/asset-tags.json`, `.hub/mcp.json`) — fully compatible with Git, Obsidian, and VS Code.
+- **Zed / Linear / Obsidian / Allusion-Inspired UX:** Clean Welcome screen with inline multi-engine project scaffolding, Linear-style **Command Palette (`Ctrl+K`)**, subtle hairline borders, dockable/splittable panels, Explorer Tree/Grid toggle, and half-screen responsive drawers.
 - **Unified Obsidian-Style Live Preview:** Edit directly on the rendered document (headings, bold, italic, inline code, quotes, lists, inline images, and wikilinks); raw Markdown syntax is revealed only on the active cursor line.
-- **Built-in Image & 3D Model Viewer:** Inspect sprites, concept art, and 3D meshes directly from the file explorer without switching apps.
-- **Native PTY Terminal + Instant Zen Mode:** Real `$SHELL` terminal (`portable-pty`) with Hub shortcut pass-through (`Ctrl+B`, `Ctrl+L`, `Ctrl+J`, `F5`) that stays alive across Zen Mode toggles, plus draggable splitters on every drawer border.
+- **Engine-Agnostic Game Development:** First-class project templates and runner profiles for **Web / Three.js**, **Godot 4**, **LÖVE2D**, **Raylib**, **Bevy**, and **Custom / No Framework** projects.
+- **Native PTY Terminal + Visual Console + Instant Zen Mode:** Real `$SHELL` terminal (`portable-pty`) and filterable **Visual Console** in the bottom drawer with Hub shortcut pass-through (`Ctrl+K`, `Ctrl+B`, `Ctrl+L`, `Ctrl+J`, `F5`) that stay alive across Zen Mode toggles, plus draggable splitters on every drawer border.
 - **Sandboxed Read-Only Lenses:** Custom HTML views (`.hub/views/*.html`) run inside `<iframe sandbox="allow-scripts">` with network-disabled CSP and a validated `postMessage` bridge.
-- **Themes & Multi-Language:** Includes 4 built-in themes (**Tokyo Night**, **Gruvbox**, **Kanagawa**, **GitHub Dark**) and **English**, **Português (Brasil)**, and **简体中文** with automatic OS language detection on first launch.
+- **5 Built-In Themes & Full Multi-Language Localization:** Includes **Studio Graphite** (Zed/Linear-inspired), **Tokyo Night**, **Gruvbox**, **Kanagawa**, and **GitHub Dark**, plus complete **English**, **Português (Brasil)**, and **简体中文** UI localization with automatic OS language detection on first launch.
 - **Dual CI/CD Update Channels:**
   - **Stable (`0.x.0`):** Tested milestone releases (`v0.4.0`, `v0.5.0`, etc.).
   - **Nightly (`0.x.x`):** Continuous bleeding-edge builds with the latest fixes and features.
@@ -113,11 +116,13 @@ rm -rf ~/.local/state/game-hub
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl+B` | Toggle left drawer (Explorer, Loops, Lenses) |
+| `Ctrl+K` / `Cmd+K` | Open Command Palette (panels, files, themes, actions) |
+| `Ctrl+B` | Toggle left drawer (Explorer, Assets, Loops, MCP, Lenses) |
 | `Ctrl+L` | Toggle Chat drawer |
-| `Ctrl+J` | Toggle bottom Terminal drawer |
-| `F5` | Open / focus Project Preview |
-| `Ctrl+S` | Save active Markdown document |
+| `Ctrl+J` | Toggle bottom drawer (Visual Console & Terminal) |
+| `F5` | Open / focus Playtest Preview & Runner |
+| `Ctrl+S` | Save active Markdown, Code, or Game Data document |
+| `@` (in Chat) | Autocomplete and link project files into the prompt |
 | `Ctrl+V` (in Chat) | Paste clipboard screenshot as a one-shot attachment |
 
 ---
@@ -134,7 +139,7 @@ Contributions are welcome! Whether you want to fix a bug, improve the UI, or add
 - **Optional CLIs:** `tchelvis` and `pi` on `$PATH` to test live loop execution and Pi Durable turns (mock/offline fallbacks work out of the box without them).
 
 ### Repository Layout
-- `src/` — React 19 + TypeScript frontend (`components/`, `panels/`, `docking/`, `store/`, `i18n/`, `types/ipc.ts` with browser/Vitest mocks, `__tests__/`)
+- `src/` — React 19 + TypeScript frontend (`components/` including `CommandPalette`, `panels/` including `CodeEditorPanel` + `vimEngine`, `GameDataPanel`, `AssetGalleryPanel`, `PlaytestPreviewPanel`, `ConsolePanel`, `McpBridgesPanel`, `docking/`, `store/`, `themes/`, `i18n/`, `types/ipc.ts` with browser/Vitest mocks, `__tests__/`)
 - `src-tauri/` — Rust backend (`default` feature compiles headless without GTK/WebKitGTK for fast `cargo test`; `desktop` feature enables Tauri v2 IPC and native WebViews)
 - `defaults/` — Default `config.toml`, bridges, Hyprland rules example, and bundled skills
 - `docs/DECISIONS.md` — Architectural Decision Records

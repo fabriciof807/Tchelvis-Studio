@@ -14,6 +14,7 @@ interface KanbanCardItemProps {
   card: KanbanCard;
   prevColId: string | null;
   nextColId: string | null;
+  isKeyboardSelected: boolean;
   isEditing: boolean;
   editTitle: string;
   editDescription: string;
@@ -39,6 +40,7 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
   card,
   prevColId,
   nextColId,
+  isKeyboardSelected,
   isEditing,
   editTitle,
   editDescription,
@@ -133,7 +135,7 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
 
   return (
     <div
-      className="kanban-card"
+      className={`kanban-card ${isKeyboardSelected ? 'keyboard-selected' : ''}`}
       draggable
       onDragStart={(e) => {
         onDragStartCard(card.id);
@@ -203,6 +205,7 @@ interface KanbanColumnViewProps {
   prevColId: string | null;
   nextColId: string | null;
   isDropTarget: boolean;
+  selectedCardId: string | null;
   editingCardId: string | null;
   editTitle: string;
   editDescription: string;
@@ -234,6 +237,7 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   prevColId,
   nextColId,
   isDropTarget,
+  selectedCardId,
   editingCardId,
   editTitle,
   editDescription,
@@ -322,6 +326,7 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
               card={card}
               prevColId={prevColId}
               nextColId={nextColId}
+              isKeyboardSelected={selectedCardId === card.id}
               isEditing={isEditing}
               editTitle={isEditing ? editTitle : ''}
               editDescription={isEditing ? editDescription : ''}
@@ -362,6 +367,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   const dragCardIdRef = useRef<string | null>(null);
   const [dropTargetColId, setDropTargetColId] = useState<string | null>(null);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editPriority, setEditPriority] = useState<string>('medium');
@@ -536,8 +542,64 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     }
   }, [handleMoveCard]);
 
+  const orderedVisibleCards = useMemo(() => {
+    const out: KanbanCard[] = [];
+    for (const col of columns) {
+      const list = cardsByColumn.get(col.id) ?? EMPTY_CARDS;
+      out.push(...list);
+    }
+    return out;
+  }, [columns, cardsByColumn]);
+
+  const handleBoardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      editingCardId ||
+      (target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT'))
+    ) {
+      return;
+    }
+    if (orderedVisibleCards.length === 0) return;
+
+    const currentIdx = orderedVisibleCards.findIndex((c) => c.id === selectedCardId);
+    const key = e.key.toLowerCase();
+
+    if (key === 'j' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % orderedVisibleCards.length;
+      setSelectedCardId(orderedVisibleCards[nextIdx].id);
+    } else if (key === 'k' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prevIdx =
+        currentIdx < 0
+          ? orderedVisibleCards.length - 1
+          : (currentIdx - 1 + orderedVisibleCards.length) % orderedVisibleCards.length;
+      setSelectedCardId(orderedVisibleCards[prevIdx].id);
+    } else if (e.key === 'Enter' && currentIdx >= 0) {
+      e.preventDefault();
+      startEditing(orderedVisibleCards[currentIdx]);
+    } else if ((e.key === '[' || e.key === ']') && currentIdx >= 0) {
+      e.preventDefault();
+      const card = orderedVisibleCards[currentIdx];
+      const colIdx = columns.findIndex((c) => c.id === card.column_id);
+      if (colIdx >= 0) {
+        const targetCol = e.key === '[' ? columns[colIdx - 1] : columns[colIdx + 1];
+        if (targetCol) void handleMoveCard(card.id, targetCol.id);
+      }
+    } else if (e.key === 'Escape') {
+      setSelectedCardId(null);
+    }
+  };
+
   return (
-    <div className="panel-shell kanban-panel">
+    <div
+      className="panel-shell kanban-panel"
+      tabIndex={0}
+      onKeyDown={handleBoardKeyDown}
+    >
       <div className="panel-toolbar">
         <div className="panel-toolbar-left">
           <span className="file-badge">{t('kanban.title')}</span>
@@ -591,6 +653,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
               prevColId={prevColId}
               nextColId={nextColId}
               isDropTarget={dropTargetColId === col.id}
+              selectedCardId={selectedCardId}
               editingCardId={hasEditingCard ? editingCardId : null}
               editTitle={hasEditingCard ? editTitle : ''}
               editDescription={hasEditingCard ? editDescription : ''}

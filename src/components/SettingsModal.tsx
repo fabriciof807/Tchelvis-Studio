@@ -13,6 +13,7 @@ import {
   AlertCircleIcon,
   CheckCircleIcon,
   CloseIcon,
+  CodeIcon,
   DownloadIcon,
   GlobeIcon,
   PaletteIcon,
@@ -37,6 +38,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
   const tchelvisSyncStatus = useWorkspaceStore((s) => s.tchelvisSyncStatus);
   const syncingTchelvis = useWorkspaceStore((s) => s.syncingTchelvis);
   const syncTchelvisLoops = useWorkspaceStore((s) => s.syncTchelvisLoops);
+  const editorVimPointerIndicator = useWorkspaceStore((s) => s.editorVimPointerIndicator);
+  const setEditorVimPointerIndicator = useWorkspaceStore((s) => s.setEditorVimPointerIndicator);
 
   const [checking, setChecking] = useState(false);
   const [updating, setUpdating] = useState(false);
@@ -233,6 +236,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                   </option>
                 ))}
               </select>
+            </div>
+          </section>
+
+          {/* Editor (Vim / Neovim) Section */}
+          <section className="settings-section">
+            <div className="settings-lang-row">
+              <div>
+                <h3 className="inline-icon-text">
+                  <CodeIcon size={15} />
+                  <span>{t('settings.vimPointerTitle')}</span>
+                </h3>
+                <p className="muted-text">{t('settings.vimPointerDesc')}</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={editorVimPointerIndicator}
+                aria-label={t('settings.vimPointerTitle')}
+                data-testid="toggle-vim-pointer-indicator"
+                className={`toggle-switch ${editorVimPointerIndicator ? 'checked' : ''}`}
+                onClick={() => setEditorVimPointerIndicator(!editorVimPointerIndicator)}
+                title={
+                  editorVimPointerIndicator
+                    ? t('settings.toggleOn')
+                    : t('settings.toggleOff')
+                }
+              >
+                <span className="toggle-switch-track" aria-hidden="true">
+                  <span className="toggle-switch-thumb" />
+                </span>
+              </button>
             </div>
           </section>
 

@@ -1,16 +1,62 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { ipc, type PiToolCall } from '../types/ipc';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ipc, type FileTreeNode, type PiToolCall } from '../types/ipc';
 import { useWorkspaceStore, type ChatMessage } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
+  BoxIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CloseIcon,
+  CodeIcon,
+  FileTextIcon,
   ImageIcon,
   PaperclipIcon,
+  PlugIcon,
+  SlidersIcon,
 } from '../components/Icons';
 import { PiSetupWizard } from '../components/PiSetupWizard';
 import { ChatMarkdown } from '../components/ChatMarkdown';
+import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+
+export interface ActiveAtMention {
+  start: number;
+  end: number;
+  query: string;
+}
+
+export function flattenProjectFiles(nodes: FileTreeNode[]): FileTreeNode[] {
+  const out: FileTreeNode[] = [];
+  const walk = (list: FileTreeNode[]) => {
+    for (const node of list) {
+      if (node.is_dir) {
+        if (node.children) walk(node.children);
+      } else {
+        out.push(node);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+export function findActiveAtMention(text: string, cursorPos: number): ActiveAtMention | null {
+  const safeCursor = Math.max(0, Math.min(cursorPos, text.length));
+  const before = text.slice(0, safeCursor);
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  const start = safeCursor - query.length - 1;
+  return { start, end: safeCursor, query };
+}
+
+function renderProjectFileIcon(relPath: string, size = 12): React.ReactNode {
+  const kind = getFileKind(relPath);
+  if (kind === 'image') return <ImageIcon size={size} />;
+  if (kind === 'model3d') return <BoxIcon size={size} />;
+  if (kind === 'data') return <SlidersIcon size={size} />;
+  if (kind === 'code') return <CodeIcon size={size} />;
+  return <FileTextIcon size={size} />;
+}
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -132,9 +178,10 @@ function buildToolsSummaryLabel(toolCalls: PiToolCall[], t: TranslateFn): string
 interface ChatMessageItemProps {
   msg: ChatMessage;
   t: TranslateFn;
+  onOpenProjectFile: (relPath: string) => void;
 }
 
-const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t }) => {
+const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t, onOpenProjectFile }) => {
   const [isGroupOpen, setIsGroupOpen] = useState(false);
   const toolCalls = msg.tool_calls ?? [];
   const summaryLabel = useMemo(
@@ -158,12 +205,25 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t }) => {
       </div>
       {msg.attachments && msg.attachments.length > 0 && (
         <div className="msg-attachments">
-          {msg.attachments.map((att, i) => (
-            <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
-              <PaperclipIcon size={12} />
-              <span>{att.image_path}</span>
-            </span>
-          ))}
+          {msg.attachments.map((att, i) =>
+            att.type === 'project_file' ? (
+              <button
+                key={`${att.image_path}-${i}`}
+                type="button"
+                className="attachment-chip-sent attachment-file-link"
+                onClick={() => onOpenProjectFile(att.image_path)}
+                title={t('chat.openFileTooltip', { path: att.image_path })}
+              >
+                {renderProjectFileIcon(att.image_path, 12)}
+                <span>@{att.image_path}</span>
+              </button>
+            ) : (
+              <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
+                <PaperclipIcon size={12} />
+                <span>{att.image_path}</span>
+              </span>
+            )
+          )}
         </div>
       )}
       {toolCalls.length > 0 && (
@@ -199,6 +259,44 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t }) => {
 
 ChatMessageItem.displayName = 'ChatMessageItem';
 
+const ChatThinkingIndicator: React.FC<{
+  stage: string | null;
+  startedAt: number | null;
+  modelLabel?: string | null;
+  fallbackLabel: string;
+}> = ({ stage, startedAt, modelLabel, fallbackLabel }) => {
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    const base = startedAt ?? Date.now();
+    setElapsedMs(Math.max(0, Date.now() - base));
+    const id = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - base));
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [startedAt]);
+
+  const secs = (elapsedMs / 1000).toFixed(1);
+
+  return (
+    <div
+      className="chat-thinking-card"
+      role="status"
+      aria-live="polite"
+      data-testid="chat-thinking-indicator"
+    >
+      <span className="chat-thinking-bars" aria-hidden="true">
+        <span />
+        <span />
+        <span />
+      </span>
+      <span className="chat-thinking-label">{stage ?? fallbackLabel}</span>
+      {modelLabel && <span className="chat-thinking-model">{modelLabel}</span>}
+      <span className="chat-thinking-timer tabular-num">{secs}s</span>
+    </div>
+  );
+};
+
 export const ChatPanel: React.FC = memo(() => {
   const { t } = useI18n();
   const chatMessages = useWorkspaceStore((s) => s.chatMessages);
@@ -207,21 +305,145 @@ export const ChatPanel: React.FC = memo(() => {
   const dirtyFiles = useWorkspaceStore((s) => s.dirtyFiles);
   const oneShotAttachments = useWorkspaceStore((s) => s.oneShotAttachments);
   const isSendingChat = useWorkspaceStore((s) => s.isSendingChat);
+  const chatThinkingStage = useWorkspaceStore((s) => s.chatThinkingStage);
+  const chatThinkingStartedAt = useWorkspaceStore((s) => s.chatThinkingStartedAt);
   const capturesQuotaExceeded = useWorkspaceStore((s) => s.capturesQuotaExceeded);
   const piSetupStatus = useWorkspaceStore((s) => s.piSetupStatus);
   const piSetupOpen = useWorkspaceStore((s) => s.piSetupOpen);
+  const mcpServers = useWorkspaceStore((s) => s.mcpServers);
+  const fileTree = useWorkspaceStore((s) => s.fileTree);
 
   const sendChatMessage = useWorkspaceStore((s) => s.sendChatMessage);
   const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
   const removeOneShotAttachment = useWorkspaceStore((s) => s.removeOneShotAttachment);
   const setCaptureQuotaStatus = useWorkspaceStore((s) => s.setCaptureQuotaStatus);
   const setPiSetupOpen = useWorkspaceStore((s) => s.setPiSetupOpen);
+  const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
 
   const [draft, setDraft] = useState('');
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [activeMentionIdx, setActiveMentionIdx] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
+
+  const projectFiles = useMemo(() => flattenProjectFiles(fileTree), [fileTree]);
+
+  const activeMention = useMemo(() => {
+    const found = findActiveAtMention(draft, cursorPos);
+    if (!found) return null;
+    if (mentionDismissedAt === found.start) return null;
+    return found;
+  }, [draft, cursorPos, mentionDismissedAt]);
+
+  const mentionMatches = useMemo(() => {
+    if (!activeMention) return [];
+    const q = activeMention.query.trim().toLowerCase();
+    const list = q
+      ? projectFiles.filter(
+          (f) =>
+            f.name.toLowerCase().includes(q) || f.rel_path.toLowerCase().includes(q)
+        )
+      : projectFiles;
+    const sorted = [...list].sort((a, b) => {
+      if (q) {
+        const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1;
+        const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+      }
+      return a.rel_path.localeCompare(b.rel_path);
+    });
+    return sorted.slice(0, 8);
+  }, [activeMention, projectFiles]);
+
+  useEffect(() => {
+    setActiveMentionIdx(0);
+  }, [activeMention?.query, activeMention?.start]);
+
+  const handleOpenProjectFile = useCallback(
+    (relPath: string) => {
+      const name = relPath.split('/').pop() ?? relPath;
+      setSelectedExplorerPath(relPath);
+      const kind = getFileKind(relPath);
+      if (kind === 'image' || kind === 'model3d') {
+        const mediaKind = getMediaKind(relPath) ?? 'image';
+        requestOpenPanel('media', name, { relPath, mediaKind });
+      } else if (kind === 'data') {
+        requestOpenPanel('gamedata', name, { relPath });
+      } else if (kind === 'code') {
+        requestOpenPanel('code', name, { relPath });
+      } else {
+        requestOpenPanel('markdown', name, { relPath });
+      }
+    },
+    [requestOpenPanel, setSelectedExplorerPath]
+  );
+
+  const handleSelectMentionFile = useCallback(
+    (file: FileTreeNode) => {
+      const mention = activeMention;
+      const insertedToken = `@${file.rel_path} `;
+      let nextDraft = draft;
+      let nextCaret = draft.length;
+      if (mention) {
+        nextDraft = draft.slice(0, mention.start) + insertedToken + draft.slice(mention.end);
+        nextCaret = mention.start + insertedToken.length;
+      } else {
+        const needsSpace = draft.length > 0 && !/\s$/.test(draft);
+        nextDraft = `${draft}${needsSpace ? ' ' : ''}${insertedToken}`;
+        nextCaret = nextDraft.length;
+      }
+
+      setDraft(nextDraft);
+      setCursorPos(nextCaret);
+      setMentionDismissedAt(null);
+
+      const alreadyLinked = oneShotAttachments.some(
+        (att) => att.type === 'project_file' && att.image_path === file.rel_path
+      );
+      if (!alreadyLinked) {
+        addOneShotAttachment({
+          type: 'project_file',
+          image_path: file.rel_path,
+          user_note: file.name,
+        });
+      }
+
+      window.setTimeout(() => {
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCaret, nextCaret);
+        }
+      }, 0);
+    },
+    [activeMention, draft, oneShotAttachments, addOneShotAttachment]
+  );
+
+  const handleTriggerAtMention = useCallback(() => {
+    const ta = textareaRef.current;
+    const pos = ta?.selectionStart ?? draft.length;
+    const before = draft.slice(0, pos);
+    const after = draft.slice(pos);
+    const needsSpace = before.length > 0 && !/\s$/.test(before);
+    const prefix = needsSpace ? ' @' : '@';
+    const nextDraft = `${before}${prefix}${after}`;
+    const nextCaret = pos + prefix.length;
+    setDraft(nextDraft);
+    setCursorPos(nextCaret);
+    setMentionDismissedAt(null);
+    window.setTimeout(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    }, 0);
+  }, [draft]);
 
   useEffect(() => {
     if (scrollRafRef.current !== null) return;
@@ -239,7 +461,7 @@ export const ChatPanel: React.FC = memo(() => {
         el.scrollTop = el.scrollHeight;
       }
     }
-  }, [chatMessages]);
+  }, [chatMessages, isSendingChat]);
 
   useEffect(() => {
     return () => {
@@ -261,7 +483,7 @@ export const ChatPanel: React.FC = memo(() => {
       addOneShotAttachment({
         type,
         image_path: saved.rel_path,
-        user_note: file.name || 'Captura colada',
+        user_note: file.name || t('chat.pastedCapture'),
       });
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : String(err));
@@ -296,10 +518,40 @@ export const ChatPanel: React.FC = memo(() => {
     if ((!draft.trim() && oneShotAttachments.length === 0) || isSendingChat) return;
     const text = draft;
     setDraft('');
+    setCursorPos(0);
+    setMentionDismissedAt(null);
     void sendChatMessage(text);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (activeMention && mentionMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveMentionIdx((idx) => (idx + 1) % mentionMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveMentionIdx((idx) => (idx - 1 + mentionMatches.length) % mentionMatches.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const chosen = mentionMatches[activeMentionIdx] ?? mentionMatches[0];
+        if (chosen) handleSelectMentionFile(chosen);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionDismissedAt(activeMention.start);
+        return;
+      }
+    } else if (activeMention && e.key === 'Escape') {
+      e.preventDefault();
+      setMentionDismissedAt(activeMention.start);
+      return;
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSubmit();
@@ -360,41 +612,163 @@ export const ChatPanel: React.FC = memo(() => {
       {uploadError && <div className="banner-error">{uploadError}</div>}
 
       <div className="chat-messages" ref={messagesContainerRef}>
-        {chatMessages.length === 0 && (
-          <div className="chat-empty">{t('chat.empty')}</div>
+        {chatMessages.length === 0 && !isSendingChat && (
+          <div className="chat-empty">
+            <div>{t('chat.empty')}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 12 }}>
+              {[
+                t('chat.promptBalance'),
+                '/mcp blender.get_scene_info',
+                t('chat.promptKanban'),
+              ].map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  className="btn-ghost-sm"
+                  style={{ textAlign: 'left', padding: '7px 10px', lineHeight: 1.4 }}
+                  onClick={() => setDraft(prompt)}
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
         )}
         {chatMessages.map((msg) => (
-          <ChatMessageItem key={msg.id} msg={msg} t={t} />
+          <ChatMessageItem
+            key={msg.id}
+            msg={msg}
+            t={t}
+            onOpenProjectFile={handleOpenProjectFile}
+          />
         ))}
+        {isSendingChat && (
+          <ChatThinkingIndicator
+            stage={chatThinkingStage}
+            startedAt={chatThinkingStartedAt}
+            modelLabel={providerReady ? piSetupStatus?.active_model : null}
+            fallbackLabel={t('chat.thinking')}
+          />
+        )}
       </div>
 
+      {mcpServers.some((s) => s.enabled) && (
+        <div className="chat-mcp-strip">
+          <span className="inline-icon-text muted-text" style={{ fontSize: 11, minWidth: 0 }}>
+            <PlugIcon size={12} />
+            <span className="truncate-text">
+              MCP:{' '}
+              {mcpServers
+                .filter((s) => s.enabled)
+                .map((s) => s.id)
+                .join(', ')}
+            </span>
+          </span>
+          <button
+            type="button"
+            className="btn-ghost-sm"
+            style={{ padding: '2px 7px', fontSize: 11 }}
+            onClick={() => requestOpenPanel('mcp', t('mcp.tabTitle'), {})}
+          >
+            {t('chat.mcpManage')}
+          </button>
+        </div>
+      )}
+
       <form className="chat-composer" onSubmit={handleSubmit}>
+        {activeMention && (
+          <div
+            className="chat-mention-popover"
+            role="listbox"
+            aria-label={t('chat.mentionAria')}
+            data-testid="chat-mention-popover"
+          >
+            <div className="chat-mention-header">
+              <span>{t('chat.mentionTitle')}</span>
+              <span className="muted-text">↑↓ · Enter · Esc</span>
+            </div>
+            {mentionMatches.length === 0 ? (
+              <div className="chat-mention-empty">
+                {t('chat.mentionEmpty', { query: activeMention.query })}
+              </div>
+            ) : (
+              <div className="chat-mention-list">
+                {mentionMatches.map((file, idx) => {
+                  const dirPart = file.rel_path.includes('/')
+                    ? file.rel_path.slice(0, file.rel_path.lastIndexOf('/'))
+                    : '.';
+                  return (
+                    <button
+                      key={file.rel_path}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeMentionIdx}
+                      className={`chat-mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
+                      onMouseEnter={() => setActiveMentionIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectMentionFile(file);
+                      }}
+                    >
+                      <span className="chat-mention-icon">
+                        {renderProjectFileIcon(file.rel_path, 13)}
+                      </span>
+                      <span className="chat-mention-name">{file.name}</span>
+                      <span className="chat-mention-path" title={file.rel_path}>
+                        {dirPart}
+                      </span>
+                      <span className="chat-mention-lang">{getLanguageLabel(file.rel_path)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {oneShotAttachments.length > 0 && (
           <div className="oneshot-chips">
-            {oneShotAttachments.map((att, idx) => (
-              <span key={`${att.image_path}-${idx}`} className="oneshot-chip">
-                <span className="inline-icon-text" title={att.user_note ?? att.image_path}>
-                  <ImageIcon size={12} />
-                  <span>{att.image_path.split('/').pop()}</span>
-                </span>
-                <button
-                  type="button"
-                  className="chip-remove"
-                  onClick={() => removeOneShotAttachment(idx)}
-                  aria-label={t('chat.removeAttachment')}
+            {oneShotAttachments.map((att, idx) => {
+              const isProjectFile = att.type === 'project_file';
+              return (
+                <span
+                  key={`${att.image_path}-${idx}`}
+                  className={`oneshot-chip ${isProjectFile ? 'oneshot-file-chip' : ''}`}
                 >
-                  <CloseIcon size={11} />
-                </button>
-              </span>
-            ))}
+                  <span className="inline-icon-text" title={att.image_path}>
+                    {isProjectFile ? (
+                      renderProjectFileIcon(att.image_path, 12)
+                    ) : (
+                      <ImageIcon size={12} />
+                    )}
+                    <span>{isProjectFile ? `@${att.image_path}` : att.image_path.split('/').pop()}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="chip-remove"
+                    onClick={() => removeOneShotAttachment(idx)}
+                    aria-label={t('chat.removeAttachment')}
+                  >
+                    <CloseIcon size={11} />
+                  </button>
+                </span>
+              );
+            })}
           </div>
         )}
         <textarea
+          ref={textareaRef}
           className="chat-input"
           rows={3}
-          placeholder={t('chat.placeholder')}
+          placeholder={`${t('chat.placeholder')} ${t('chat.placeholderAtHint')}`}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setCursorPos(e.target.selectionStart ?? e.target.value.length);
+            setMentionDismissedAt(null);
+          }}
+          onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+          onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
           onPaste={handlePaste}
           onKeyDown={handleKeyDown}
         />
@@ -406,13 +780,23 @@ export const ChatPanel: React.FC = memo(() => {
             className="hidden-file-input"
             onChange={handleFileChange}
           />
-          <button
-            type="button"
-            className="btn-ghost-sm"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            {t('chat.addImage')}
-          </button>
+          <div className="chat-composer-left-actions">
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              onClick={handleTriggerAtMention}
+              title={t('chat.atFileTooltip')}
+            >
+              {t('chat.atFileBtn')}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {t('chat.addImage')}
+            </button>
+          </div>
           <button
             type="submit"
             className="btn-primary-sm"

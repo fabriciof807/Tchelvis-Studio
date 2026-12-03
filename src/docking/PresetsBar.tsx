@@ -2,7 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { ipc } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { MaximizeIcon, MinimizeIcon, PlayIcon, SettingsIcon } from '../components/Icons';
+import {
+  GamepadIcon,
+  MaximizeIcon,
+  MinimizeIcon,
+  SearchIcon,
+  SettingsIcon,
+} from '../components/Icons';
 import { BranchSelector } from '../components/BranchSelector';
 
 interface PresetsBarProps {
@@ -23,8 +29,7 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
   const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const closeWorkspace = useWorkspaceStore((s) => s.closeWorkspace);
   const toggleZenMode = useWorkspaceStore((s) => s.toggleZenMode);
-  const startPreview = useWorkspaceStore((s) => s.startPreview);
-  const setPreviewLightboxOpen = useWorkspaceStore((s) => s.setPreviewLightboxOpen);
+  const setCommandPaletteOpen = useWorkspaceStore((s) => s.setCommandPaletteOpen);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
 
   const runningRuns = loopRuns.filter((r) => r.status === 'running');
@@ -49,12 +54,8 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
     e.target.value = '';
   };
 
-  const handlePreviewClick = () => {
-    if (previewStatus?.running) {
-      setPreviewLightboxOpen(true);
-    } else {
-      void startPreview('main');
-    }
+  const handlePlaytestClick = () => {
+    requestOpenPanel('preview', t('playtest.tabTitle'), {});
   };
 
   return (
@@ -72,6 +73,21 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
             )}
           </>
         )}
+      </div>
+
+      <div className="presets-bar-center">
+        <button
+          type="button"
+          className="cmd-trigger-btn"
+          onClick={() => setCommandPaletteOpen(true)}
+          title={t('bar.searchTooltip')}
+        >
+          <span className="cmd-trigger-left">
+            <SearchIcon size={13} />
+            <span>{t('bar.searchPlaceholder')}</span>
+          </span>
+          <span className="cmd-shortcut">Ctrl+K</span>
+        </button>
       </div>
 
       <div className="presets-bar-right">
@@ -94,6 +110,7 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
             )}
           </button>
         )}
+
         {presets.length > 0 && (
           <select className="select-sm" defaultValue="" onChange={handleSelectPreset}>
             <option value="" disabled>
@@ -110,6 +127,16 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
 
         <button
           type="button"
+          className="btn-primary-sm inline-icon-btn"
+          onClick={handlePlaytestClick}
+          title={t('activity.playtest')}
+        >
+          <GamepadIcon size={13} />
+          <span>{previewStatus?.running ? t('bar.previewActive') : t('bar.playtest')}</span>
+        </button>
+
+        <button
+          type="button"
           className={`${zenMode ? 'btn-primary-sm' : 'btn-ghost-sm'} inline-icon-btn`}
           onClick={toggleZenMode}
           title={t('bar.toggleZenTooltip')}
@@ -120,22 +147,12 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
 
         <button
           type="button"
-          className={`${previewStatus?.running ? 'btn-primary-sm' : 'btn-ghost-sm'} inline-icon-btn`}
-          onClick={handlePreviewClick}
-          title={t('bar.previewTooltip')}
-        >
-          <PlayIcon size={13} />
-          <span>{previewStatus?.running ? t('bar.previewActive') : t('bar.preview')}</span>
-        </button>
-
-        <button
-          type="button"
-          className="btn-ghost-sm inline-icon-btn"
+          className="btn-icon-xs"
           onClick={onOpenSettings}
           title={t('app.settingsTooltip')}
+          aria-label={t('app.settings')}
         >
-          <SettingsIcon size={13} />
-          <span>{t('app.settings')}</span>
+          <SettingsIcon size={14} />
         </button>
 
         <button type="button" className="btn-ghost-sm" onClick={closeWorkspace}>

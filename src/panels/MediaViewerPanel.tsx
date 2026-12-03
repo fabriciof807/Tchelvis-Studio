@@ -6,7 +6,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
-import { ipc } from '../types/ipc';
+import { ipc, resolveAssetPreviewUrl } from '../types/ipc';
 import { useI18n } from '../i18n/useI18n';
 import {
   BoxIcon,
@@ -209,6 +209,16 @@ const ImageViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
       return;
     }
 
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    if (!isTauri) {
+      const previewUrl = resolveAssetPreviewUrl(relPath);
+      if (previewUrl) {
+        setBlobUrl(previewUrl);
+        setLoading(false);
+        return;
+      }
+    }
+
     setLoading(true);
     void ipc
       .readBinaryFile(relPath)
@@ -313,6 +323,7 @@ const ImageViewer: React.FC<{ relPath: string }> = ({ relPath }) => {
           <img
             src={blobUrl}
             alt={relPath}
+            referrerPolicy="no-referrer"
             className={zoom === 'fit' ? 'media-image-fit' : 'media-image-scaled'}
             style={zoom === 'fit' ? undefined : { transform: `scale(${zoom})` }}
             onLoad={(e) => {

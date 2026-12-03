@@ -1,4 +1,9 @@
-export type ThemeId = 'tokyo-night' | 'gruvbox' | 'kanagawa' | 'github-dark';
+export type ThemeId =
+  | 'studio-graphite'
+  | 'tokyo-night'
+  | 'gruvbox'
+  | 'kanagawa'
+  | 'github-dark';
 
 export const THEME_STORAGE_KEY = 'game-hub:theme';
 
@@ -7,6 +12,7 @@ export const THEME_OPTIONS: Array<{
   name: string;
   swatches: [string, string, string];
 }> = [
+  { id: 'studio-graphite', name: 'Studio Graphite', swatches: ['#0e0f12', '#14161b', '#6e8bff'] },
   { id: 'tokyo-night', name: 'Tokyo Night', swatches: ['#1a1b26', '#24283b', '#7aa2f7'] },
   { id: 'gruvbox', name: 'Gruvbox', swatches: ['#1d2021', '#282828', '#fe8019'] },
   { id: 'kanagawa', name: 'Kanagawa', swatches: ['#1f1f28', '#2a2a37', '#7e9cd8'] },
@@ -15,6 +21,7 @@ export const THEME_OPTIONS: Array<{
 
 export function isThemeId(value: string | null | undefined): value is ThemeId {
   return (
+    value === 'studio-graphite' ||
     value === 'tokyo-night' ||
     value === 'gruvbox' ||
     value === 'kanagawa' ||
@@ -33,7 +40,7 @@ export function getInitialTheme(): ThemeId {
       // ignore storage errors
     }
   }
-  return 'tokyo-night';
+  return 'studio-graphite';
 }
 
 export function applyTheme(theme: ThemeId): void {

@@ -1,0 +1,5 @@
+{
+  "name": "Tchelvis Game Studio",
+  "description": "Local-first game development workbench with integrated code & balance editors, Allusion-style asset gallery, dockable live playtest preview, visual console, and collapsible AI assistant.",
+  "requestFramePermissions": []
+}

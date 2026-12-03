@@ -1,11 +1,19 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { detectSystemLocale, normalizeLocale, translate } from '../i18n';
+import {
+  detectSystemLocale,
+  getInitialLocale,
+  LOCALE_STORAGE_KEY,
+  normalizeLocale,
+  translate,
+  translations,
+} from '../i18n';
 import { getFileExtension, getMediaKind, getMimeTypeForExt } from '../panels/mediaUtils';
 import { isThemeId, THEME_OPTIONS } from '../themes';
 
 describe('i18n locale detection and translation', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   });
 
   it('normalizes Portuguese, Chinese, and English system locales', () => {
@@ -17,12 +25,38 @@ describe('i18n locale detection and translation', () => {
     expect(normalizeLocale('fr-FR')).toBe('en');
   });
 
-  it('detects initial locale from navigator.languages', () => {
+  it('detects initial locale from navigator.languages on first launch and respects saved preference', () => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+
     vi.stubGlobal('navigator', { languages: ['zh-CN', 'en-US'], language: 'en-US' });
     expect(detectSystemLocale()).toBe('zh-CN');
+    expect(getInitialLocale()).toBe('zh-CN');
+
+    vi.stubGlobal('navigator', { languages: ['fr-FR', 'pt-BR'], language: 'fr-FR' });
+    expect(detectSystemLocale()).toBe('pt-BR');
+    expect(getInitialLocale()).toBe('pt-BR');
 
     vi.stubGlobal('navigator', { languages: ['en-GB'], language: 'en-GB' });
     expect(detectSystemLocale()).toBe('en');
+    expect(getInitialLocale()).toBe('en');
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, 'zh-CN');
+    expect(getInitialLocale()).toBe('zh-CN');
+  });
+
+  it('keeps exact translation key parity across PT, EN, and CN with non-empty values', () => {
+    const ptKeys = Object.keys(translations['pt-BR']).sort();
+    const enKeys = Object.keys(translations.en).sort();
+    const zhKeys = Object.keys(translations['zh-CN']).sort();
+
+    expect(enKeys).toEqual(ptKeys);
+    expect(zhKeys).toEqual(ptKeys);
+
+    for (const key of ptKeys) {
+      expect(translations['pt-BR'][key as keyof typeof translations['pt-BR']].trim().length).toBeGreaterThan(0);
+      expect(translations.en[key as keyof typeof translations.en].trim().length).toBeGreaterThan(0);
+      expect(translations['zh-CN'][key as keyof typeof translations['zh-CN']].trim().length).toBeGreaterThan(0);
+    }
   });
 
   it('translates Chat label across all locales without Pi Durable', () => {
@@ -49,9 +83,10 @@ describe('mediaUtils file detection', () => {
 });
 
 describe('themes', () => {
-  it('provides all 4 standard themes', () => {
+  it('provides studio-graphite plus all 4 standard themes', () => {
     const ids = THEME_OPTIONS.map((t) => t.id);
-    expect(ids).toEqual(['tokyo-night', 'gruvbox', 'kanagawa', 'github-dark']);
+    expect(ids).toEqual(['studio-graphite', 'tokyo-night', 'gruvbox', 'kanagawa', 'github-dark']);
+    expect(isThemeId('studio-graphite')).toBe(true);
     expect(isThemeId('tokyo-night')).toBe(true);
     expect(isThemeId('gruvbox')).toBe(true);
     expect(isThemeId('kanagawa')).toBe(true);

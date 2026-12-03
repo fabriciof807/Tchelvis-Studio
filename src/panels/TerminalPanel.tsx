@@ -44,10 +44,16 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = memo(({ visible = tru
       term.focus();
     }
 
-    // Pass Hub window shortcuts (Ctrl+B, Ctrl+L, Ctrl+J, F5) up to the Hub instead of sending to PTY
+    // Pass Hub window shortcuts (Ctrl+K, Ctrl+B, Ctrl+L, Ctrl+J, F5) up to the Hub instead of sending to PTY
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.key === 'F5') {
         return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey) {
+        const lower = ev.key.toLowerCase();
+        if (lower === 'k') {
+          return false;
+        }
       }
       if (ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
         const lower = ev.key.toLowerCase();
