@@ -898,4 +898,112 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       unsub();
     }
   });
+
+  it('portals LoopCreateModal and WorkflowCreateModal to document.body and auto-discovers models when selecting a provider', async () => {
+    const discoverSpy = vi.spyOn(ipc, 'discoverProviderModels').mockImplementation(async (prov) => {
+      if (prov === 'opencode') {
+        return {
+          provider: 'opencode',
+          models: ['anthropic/claude-opus-4-1', 'openai/gpt-5'],
+          source: 'cli',
+          cli_available: true,
+          note: null,
+        };
+      }
+      if (prov === 'claude') {
+        return {
+          provider: 'claude',
+          models: ['sonnet', 'opus'],
+          source: 'hybrid',
+          cli_available: true,
+          note: null,
+        };
+      }
+      return {
+        provider: prov,
+        models: ['pi:opencode-go/deepseek-v4.1-flash'],
+        source: 'fallback',
+        cli_available: true,
+        note: null,
+      };
+    });
+    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop');
+
+    try {
+      const { container } = render(
+        React.createElement(LoopsPanel, {
+          params: {},
+          api: {} as never,
+          containerApi: {} as never,
+        })
+      );
+
+      // Open + Novo Loop modal
+      fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
+      const loopBackdrop = await screen.findByTestId('loop-create-modal-backdrop');
+      // Modal must be portaled directly into document.body (outside panel container)
+      expect(loopBackdrop.parentElement).toBe(document.body);
+      expect(container.contains(loopBackdrop)).toBe(false);
+
+      // Switch implement stage provider to opencode -> triggers automatic discovery
+      const implCliSelect = await screen.findByLabelText('implement CLI');
+      fireEvent.change(implCliSelect, { target: { value: 'opencode' } });
+
+      await waitFor(() => {
+        expect(discoverSpy).toHaveBeenCalledWith('opencode');
+      });
+
+      const implModelSelect = (await screen.findByLabelText('implement model')) as HTMLSelectElement;
+      await waitFor(() => {
+        const optionValues = Array.from(implModelSelect.options).map((o) => o.value);
+        expect(optionValues).toContain('anthropic/claude-opus-4-1');
+        expect(optionValues).toContain('openai/gpt-5');
+      });
+
+      // Badge displays live CLI source + discovered count
+      expect(screen.getByTestId('stage-discovery-badge-implement').textContent).toContain('CLI local · 2');
+
+      // Pick discovered model for implement
+      fireEvent.change(implModelSelect, { target: { value: 'anthropic/claude-opus-4-1' } });
+
+      // Switch review stage to claude, pick Custom, and enter custom model ID
+      const reviewCliSelect = screen.getByLabelText('review CLI');
+      fireEvent.change(reviewCliSelect, { target: { value: 'claude' } });
+      await waitFor(() => {
+        expect(discoverSpy).toHaveBeenCalledWith('claude');
+      });
+      const reviewModelSelect = screen.getByLabelText('review model') as HTMLSelectElement;
+      fireEvent.change(reviewModelSelect, { target: { value: '__custom_model__' } });
+      const customInput = screen.getByPlaceholderText('modelo opcional (padrão da CLI)');
+      fireEvent.change(customInput, { target: { value: 'claude-haiku-4-5' } });
+
+      // Dispatch and verify overrides include discovered + custom models
+      const promptInput = screen.getByPlaceholderText('Descreva a tarefa em Markdown...');
+      fireEvent.change(promptInput, { target: { value: 'Testar descoberta de modelos' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Iniciar Loop' }));
+
+      await waitFor(() => {
+        expect(dispatchSpy).toHaveBeenCalledWith(
+          'fast-worker-reviewer',
+          'Testar descoberta de modelos',
+          'Testar descoberta de modelos',
+          expect.objectContaining({
+            use_overrides: expect.arrayContaining([
+              'implement=opencode:anthropic/claude-opus-4-1',
+              'review=claude:claude-haiku-4-5',
+            ]),
+          })
+        );
+      });
+
+      // Also verify WorkflowCreateModal portals to document.body
+      fireEvent.click(screen.getAllByRole('button', { name: /\+ Criar Workflow/i })[0]);
+      const wfBackdrop = await screen.findByTestId('workflow-create-modal-backdrop');
+      expect(wfBackdrop.parentElement).toBe(document.body);
+      expect(container.contains(wfBackdrop)).toBe(false);
+    } finally {
+      discoverSpy.mockRestore();
+      dispatchSpy.mockRestore();
+    }
+  });
 });

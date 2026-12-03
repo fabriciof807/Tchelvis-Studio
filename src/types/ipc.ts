@@ -192,6 +192,16 @@ export interface DispatchLoopOptions {
   from_head?: boolean;
 }
 
+export type StageProviderId = 'pi' | 'claude' | 'agy' | 'opencode';
+
+export interface ProviderModelsDiscovery {
+  provider: StageProviderId | string;
+  models: string[];
+  source: 'cli' | 'config' | 'hybrid' | 'fallback' | string;
+  cli_available: boolean;
+  note?: string | null;
+}
+
 export interface WorkspaceInfo {
   root_path: string;
   name: string;
@@ -1653,6 +1663,55 @@ export const ipc = {
       return invoke<string>('confirm_loop_models', { workflow });
     }
     return `Confirmed models for '${workflow}' (mock).`;
+  },
+
+  async discoverProviderModels(provider: StageProviderId): Promise<ProviderModelsDiscovery> {
+    if (isTauriEnv()) {
+      return invoke<ProviderModelsDiscovery>('discover_provider_models', { provider });
+    }
+    const catalogs: Record<StageProviderId, string[]> = {
+      pi: [
+        'pi:opencode-go/deepseek-v4.1-flash',
+        'pi:opencode-go/hy4-flash-free',
+        'pi:anthropic/claude-sonnet-4-5',
+        'pi:anthropic/claude-haiku-5-5',
+        'pi:openai/gpt-5',
+        'pi:google/gemini-2.5-pro',
+        'pi:google/gemini-2.5-flash',
+        'pi:openrouter/anthropic/claude-sonnet-4.5',
+      ],
+      claude: [
+        'sonnet',
+        'opus',
+        'haiku',
+        'claude-sonnet-4-5',
+        'claude-opus-4-1',
+        'claude-haiku-4-5',
+      ],
+      opencode: [
+        'anthropic/claude-sonnet-4-5',
+        'anthropic/claude-haiku-4-5',
+        'openai/gpt-5',
+        'openai/gpt-4.1',
+        'google/gemini-2.5-pro',
+        'google/gemini-2.5-flash',
+        'deepseek/deepseek-chat',
+      ],
+      agy: [
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'claude-sonnet-4-5',
+        'claude-opus-4-1',
+        'gpt-5',
+      ],
+    };
+    return {
+      provider,
+      models: catalogs[provider] ?? [],
+      source: 'fallback',
+      cli_available: true,
+      note: null,
+    };
   },
 
   async syncTchelvisLoops(autoUpdate = true): Promise<TchelvisLoopSyncStatus> {

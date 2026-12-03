@@ -21,8 +21,9 @@ use kanban::KanbanBoardCache;
 use preview::PreviewManager;
 use pty::PtyManager;
 use sidecar::{
-    create_pi_adapter, list_lenses, publish_lens, read_lens_html, ControlSocket,
-    DefaultTchelvisAdapter, PiSidecarAdapter, TchelvisAdapter,
+    create_pi_adapter, discover_provider_models as sidecar_discover_provider_models, list_lenses,
+    publish_lens, read_lens_html, ControlSocket, DefaultTchelvisAdapter, PiSidecarAdapter,
+    TchelvisAdapter,
 };
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -36,8 +37,9 @@ use types::{
     GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopRunState,
     LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult,
     PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus,
-    ProjectConfig, RecentWorkspace, TchelvisLoopSyncStatus, UpdateApplyResult, UpdateCheckResult,
-    UpdateKanbanCardRequest, WorkspaceInfo, WriteMarkdownResult,
+    ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, TchelvisLoopSyncStatus,
+    UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo,
+    WriteMarkdownResult,
 };
 
 const MAX_BINARY_ASSET_CACHE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
@@ -527,6 +529,13 @@ pub fn cmd_inspect_loop_workflow(
 pub fn cmd_confirm_loop_models(state: &AppStateInner, workflow: String) -> Result<String, String> {
     let root = state.active_root()?;
     state.tchelvis.confirm_workflow_models(&root, &workflow)
+}
+
+pub fn cmd_discover_provider_models(
+    _state: &AppStateInner,
+    provider: String,
+) -> Result<ProviderModelsDiscovery, String> {
+    sidecar_discover_provider_models(&provider)
 }
 
 pub fn cmd_sync_tchelvis_loops(
@@ -1281,6 +1290,14 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn discover_provider_models(
+        state: State<'_, AppState>,
+        provider: String,
+    ) -> Result<ProviderModelsDiscovery, String> {
+        run_blocking(&state, move |s| cmd_discover_provider_models(s, provider)).await
+    }
+
+    #[tauri::command]
     pub async fn sync_tchelvis_loops(
         state: State<'_, AppState>,
         auto_update: Option<bool>,
@@ -1798,6 +1815,7 @@ mod desktop_ipc {
                 list_loop_workflows,
                 inspect_loop_workflow,
                 confirm_loop_models,
+                discover_provider_models,
                 sync_tchelvis_loops,
                 check_loop,
                 list_loop_runs,

@@ -3,7 +3,7 @@ use crate::types::{
     AmbientEnvelope, DispatchLoopOptions, LensInfo, LoopCheckResult, LoopRunState, LoopStage,
     LoopWorkflowDetails, LoopWorkflowInfo, LoopWorkflowStageInfo, PiAuthCheckResult,
     PiConfigureProviderRequest, PiProviderCatalogEntry, PiSetupStatus, PiToolCall, PiTurnAck,
-    TchelvisLoopSyncStatus,
+    ProviderModelsDiscovery, TchelvisLoopSyncStatus,
 };
 use crate::workspace::{canonicalize_in_workspace, config_dir, current_socket_path, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -357,6 +357,413 @@ fn collect_models_from_store(pi_agent_dir: &Path, provider: &str) -> Vec<String>
         }
     }
     models
+}
+
+fn strip_ansi_escape_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_valid_model_id_token(token: &str) -> bool {
+    let t = token.trim();
+    if t.is_empty() || t.len() > 120 {
+        return false;
+    }
+    if t.starts_with('-') || t.starts_with("http://") || t.starts_with("https://") {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "provider" | "model" | "models" | "usage" | "error" | "warning" | "help" | "available"
+    ) {
+        return false;
+    }
+    t.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@')
+    })
+}
+
+fn parse_pi_cli_models_output(output: &str) -> Vec<String> {
+    let clean = strip_ansi_escape_codes(output);
+    let mut out = Vec::new();
+    for raw_line in clean.lines() {
+        let line = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if parts[0].starts_with("pi:") && is_valid_model_id_token(parts[0]) {
+            out.push(parts[0].to_string());
+            continue;
+        }
+        if parts[0].contains('/') && is_valid_model_id_token(parts[0]) {
+            out.push(format!("pi:{}", parts[0]));
+            continue;
+        }
+        if parts.len() >= 2
+            && validate_provider_slug(parts[0]).is_ok()
+            && is_valid_model_id_token(parts[1])
+        {
+            out.push(format!("pi:{}/{}", parts[0], parts[1]));
+        }
+    }
+    out
+}
+
+fn parse_generic_cli_models_output(output: &str, require_slash_or_known_prefix: bool) -> Vec<String> {
+    let clean = strip_ansi_escape_codes(output);
+    let mut out = Vec::new();
+    for raw_line in clean.lines() {
+        let line = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("");
+        if !is_valid_model_id_token(token) {
+            continue;
+        }
+        if require_slash_or_known_prefix {
+            let lower = token.to_ascii_lowercase();
+            let known = token.contains('/')
+                || lower.starts_with("claude")
+                || lower.starts_with("gemini")
+                || lower.starts_with("gpt-")
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+                || lower.starts_with("deepseek")
+                || matches!(lower.as_str(), "sonnet" | "opus" | "haiku");
+            if !known {
+                continue;
+            }
+        }
+        out.push(token.to_string());
+    }
+    out
+}
+
+fn collect_all_models_from_pi_store(pi_agent_dir: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(pi_agent_dir.join("models-store.json")) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(obj) = val.as_object() {
+        for (key, value) in obj {
+            if key == "models" {
+                if let Some(arr) = value.as_array() {
+                    for item in arr {
+                        if let Some(mobj) = item.as_object() {
+                            let prov = mobj.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+                            let id = mobj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            if !prov.trim().is_empty() && !id.trim().is_empty() {
+                                out.push(format!("pi:{}/{}", prov.trim(), id.trim()));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(arr) = value.as_array() {
+                for item in arr {
+                    let id = item
+                        .as_str()
+                        .or_else(|| item.as_object().and_then(|m| m.get("id")).and_then(|v| v.as_str()));
+                    if let Some(id_str) = id {
+                        if !id_str.trim().is_empty() {
+                            out.push(format!("pi:{}/{}", key.trim(), id_str.trim()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_models_from_json_config(path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(obj) = val.as_object() {
+        for field in ["model", "small_model", "defaultModel", "default_model"] {
+            if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+                if is_valid_model_id_token(s) {
+                    out.push(s.trim().to_string());
+                }
+            }
+        }
+        for field in ["models", "availableModels", "available_models"] {
+            if let Some(arr) = obj.get(field).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if is_valid_model_id_token(s) {
+                            out.push(s.trim().to_string());
+                        }
+                    } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        if is_valid_model_id_token(id) {
+                            out.push(id.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(providers_obj) = obj.get("provider").and_then(|v| v.as_object()) {
+            for (prov_name, prov_val) in providers_obj {
+                if let Some(models_obj) = prov_val.get("models").and_then(|v| v.as_object()) {
+                    for model_key in models_obj.keys() {
+                        let candidate = if model_key.contains('/') {
+                            model_key.clone()
+                        } else {
+                            format!("{prov_name}/{model_key}")
+                        };
+                        if is_valid_model_id_token(&candidate) {
+                            out.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn curated_fallback_models_for_provider(provider: &str) -> Vec<String> {
+    match provider {
+        "pi" => {
+            let mut out = Vec::new();
+            for seed in CURATED_PROVIDERS {
+                for m in seed.suggested_models {
+                    out.push(format!("pi:{}/{}", seed.id, m));
+                }
+            }
+            out
+        }
+        "claude" => vec![
+            "sonnet".to_string(),
+            "opus".to_string(),
+            "haiku".to_string(),
+            "claude-sonnet-4-5".to_string(),
+            "claude-opus-4-1".to_string(),
+            "claude-haiku-4-5".to_string(),
+        ],
+        "opencode" => vec![
+            "anthropic/claude-sonnet-4-5".to_string(),
+            "anthropic/claude-haiku-4-5".to_string(),
+            "openai/gpt-5".to_string(),
+            "openai/gpt-4.1".to_string(),
+            "google/gemini-2.5-pro".to_string(),
+            "google/gemini-2.5-flash".to_string(),
+            "deepseek/deepseek-chat".to_string(),
+        ],
+        "agy" => vec![
+            "gemini-2.5-pro".to_string(),
+            "gemini-2.5-flash".to_string(),
+            "claude-sonnet-4-5".to_string(),
+            "claude-opus-4-1".to_string(),
+            "gpt-5".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Discovers available models for a loop stage CLI provider (`pi`, `claude`, `agy`, `opencode`)
+/// using local CLI probing + local configuration files, merged with a curated fallback catalog.
+pub fn discover_provider_models(provider: &str) -> Result<ProviderModelsDiscovery, String> {
+    let pi_dir = default_pi_agent_dir().unwrap_or_else(|_| PathBuf::from(".pi/agent"));
+    let home_dir = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    discover_provider_models_in(provider, None, &pi_dir, &home_dir)
+}
+
+/// Testable implementation of `discover_provider_models` accepting isolated binary/config paths.
+pub fn discover_provider_models_in(
+    provider_raw: &str,
+    bin_override: Option<&Path>,
+    pi_agent_dir: &Path,
+    home_dir: &Path,
+) -> Result<ProviderModelsDiscovery, String> {
+    let provider = provider_raw.trim().to_ascii_lowercase();
+    if !matches!(provider.as_str(), "pi" | "claude" | "agy" | "opencode") {
+        return Err(format!("unsupported provider '{provider_raw}'"));
+    }
+
+    let resolved_bin: Option<PathBuf> = match bin_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => match provider.as_str() {
+            "pi" => resolve_pi_binary("pi").or_else(|| resolve_pi_binary("dpi-backend")),
+            other => find_binary_in_path(other),
+        },
+    };
+    let cli_available = resolved_bin.is_some();
+
+    let mut cli_models: Vec<String> = Vec::new();
+    let mut config_models: Vec<String> = Vec::new();
+
+    match provider.as_str() {
+        "pi" => {
+            if let Ok(raw) = fs::read_to_string(pi_agent_dir.join("settings.json")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let dp = val
+                        .get("defaultProvider")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let dm = val
+                        .get("defaultModel")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(p), Some(m)) = (dp, dm) {
+                        config_models.push(format!("pi:{p}/{m}"));
+                    }
+                }
+            }
+            config_models.extend(collect_all_models_from_pi_store(pi_agent_dir));
+
+            if let Some(ref bin) = resolved_bin {
+                let mut cmd = Command::new(bin);
+                cmd.args(["--list-models"])
+                    .env("PI_CODING_AGENT_DIR", pi_agent_dir)
+                    .stdin(Stdio::null());
+                if let Ok((st, stdout, _)) =
+                    run_command_capture_with_timeout(&mut cmd, Duration::from_secs(3))
+                {
+                    if st.success() {
+                        cli_models.extend(parse_pi_cli_models_output(&stdout));
+                    }
+                }
+            }
+        }
+        "opencode" => {
+            for rel in [
+                ".config/opencode/opencode.json",
+                ".config/opencode/config.json",
+                ".opencode.json",
+            ] {
+                config_models.extend(collect_models_from_json_config(&home_dir.join(rel)));
+            }
+            if let Some(ref bin) = resolved_bin {
+                let mut cmd = Command::new(bin);
+                cmd.args(["models"]).stdin(Stdio::null());
+                if let Ok((st, stdout, _)) =
+                    run_command_capture_with_timeout(&mut cmd, Duration::from_secs(4))
+                {
+                    if st.success() {
+                        cli_models.extend(parse_generic_cli_models_output(&stdout, true));
+                    }
+                }
+            }
+        }
+        "claude" => {
+            for rel in [".claude/settings.json", ".claude.json"] {
+                config_models.extend(collect_models_from_json_config(&home_dir.join(rel)));
+            }
+            if let Ok(env_model) = std::env::var("ANTHROPIC_MODEL") {
+                if is_valid_model_id_token(&env_model) {
+                    config_models.push(env_model.trim().to_string());
+                }
+            }
+            if let Some(ref bin) = resolved_bin {
+                let mut cmd = Command::new(bin);
+                cmd.args(["models"]).stdin(Stdio::null());
+                if let Ok((st, stdout, _)) =
+                    run_command_capture_with_timeout(&mut cmd, Duration::from_secs(3))
+                {
+                    if st.success() {
+                        cli_models.extend(parse_generic_cli_models_output(&stdout, true));
+                    }
+                }
+            }
+        }
+        "agy" => {
+            for rel in [
+                ".config/agy/config.json",
+                ".agy/config.json",
+                ".config/antigravity/config.json",
+            ] {
+                config_models.extend(collect_models_from_json_config(&home_dir.join(rel)));
+            }
+            if let Some(ref bin) = resolved_bin {
+                let mut cmd = Command::new(bin);
+                cmd.args(["models"]).stdin(Stdio::null());
+                if let Ok((st, stdout, _)) =
+                    run_command_capture_with_timeout(&mut cmd, Duration::from_secs(3))
+                {
+                    if st.success() {
+                        cli_models.extend(parse_generic_cli_models_output(&stdout, true));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let has_cli = !cli_models.is_empty();
+    let has_config = !config_models.is_empty();
+    let source = match (has_cli, has_config) {
+        (true, true) => "hybrid",
+        (true, false) => "cli",
+        (false, true) => "config",
+        (false, false) => "fallback",
+    }
+    .to_string();
+
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |list: Vec<String>| {
+        for m in list {
+            let trimmed = m.trim().to_string();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                models.push(trimmed);
+            }
+        }
+    };
+
+    push_unique(config_models);
+    push_unique(cli_models);
+    push_unique(curated_fallback_models_for_provider(&provider));
+
+    let note = if !cli_available && source == "fallback" {
+        Some(format!("CLI '{provider}' not found on PATH; using curated fallback models."))
+    } else if source == "fallback" {
+        Some(format!("No local models reported by '{provider}'; using curated fallback models."))
+    } else {
+        None
+    };
+
+    Ok(ProviderModelsDiscovery {
+        provider,
+        models,
+        source,
+        cli_available,
+        note,
+    })
 }
 
 fn run_command_capture_with_timeout(
@@ -3937,5 +4344,52 @@ exit 1
         assert_eq!(missing.internal_synced_version.as_deref(), Some("0.2.0"));
         assert_eq!(missing.internal_synced_commit.as_deref(), Some("abc1234"));
         assert_eq!(missing.workflows_count, 1);
+    }
+
+    #[test]
+    fn discover_provider_models_probes_cli_config_and_merges_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pi_dir = dir.path().join("pi-agent");
+        let home_dir = dir.path().join("home");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::create_dir_all(home_dir.join(".config/opencode")).unwrap();
+
+        fs::write(
+            pi_dir.join("settings.json"),
+            r#"{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5"}"#,
+        )
+        .unwrap();
+        fs::write(
+            home_dir.join(".config/opencode/opencode.json"),
+            r#"{"model":"openai/gpt-5-mini"}"#,
+        )
+        .unwrap();
+
+        let fake_opencode = dir.path().join("fake-opencode");
+        fs::write(
+            &fake_opencode,
+            "#!/usr/bin/env bash\n\
+             if [ \"${1:-}\" = \"models\" ]; then\n\
+               printf \"anthropic/claude-opus-4-1\\nopenai/gpt-5\\n\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_opencode, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let oc = discover_provider_models_in("opencode", Some(&fake_opencode), &pi_dir, &home_dir)
+            .unwrap();
+        assert_eq!(oc.source, "hybrid");
+        assert!(oc.cli_available);
+        assert!(oc.models.contains(&"openai/gpt-5-mini".to_string()));
+        assert!(oc.models.contains(&"anthropic/claude-opus-4-1".to_string()));
+        assert!(oc.models.contains(&"openai/gpt-5".to_string()));
+
+        // Missing CLI still returns curated fallback models cleanly
+        let claude =
+            discover_provider_models_in("claude", None, &pi_dir, &home_dir).unwrap();
+        assert!(!claude.models.is_empty());
+        assert!(claude.models.contains(&"sonnet".to_string()));
     }
 }

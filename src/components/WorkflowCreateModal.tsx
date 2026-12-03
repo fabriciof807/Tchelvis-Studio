@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ipc, type LoopWorkflowInfo } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
@@ -78,12 +79,13 @@ export const WorkflowCreateModal: React.FC<WorkflowCreateModalProps> = ({
     }
   };
 
-  return (
+  const modalNode = (
     <div
       className="lightbox-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={t('loops.newWorkflow')}
+      data-testid="workflow-create-modal-backdrop"
       onClick={onClose}
     >
       <div className="settings-modal loop-modal" onClick={(e) => e.stopPropagation()}>
@@ -229,4 +231,6 @@ export const WorkflowCreateModal: React.FC<WorkflowCreateModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

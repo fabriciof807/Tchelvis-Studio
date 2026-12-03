@@ -338,6 +338,18 @@ pub struct LoopWorkflowDetails {
     pub raw_models_output: String,
 }
 
+/// Result of discovering available models for a loop stage CLI provider (`pi`, `claude`, `agy`, `opencode`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProviderModelsDiscovery {
+    pub provider: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub source: String,
+    pub cli_available: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// Result returned by `tchelvis loop check`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct LoopCheckResult {
