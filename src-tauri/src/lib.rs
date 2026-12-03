@@ -1899,7 +1899,7 @@ mod tests {
         assert_eq!(cmd_list_lenses(&state).unwrap().len(), 1);
 
         let workflows = cmd_list_loop_workflows(&state).unwrap();
-        assert!(workflows.iter().any(|w| w.name == "fast-worker-reviewer"));
+        assert!(workflows.iter().any(|w| w.name == "worker-gate-review"));
 
         let mut custom_state = AppState::new(GlobalConfig {
             sidecar: types::SidecarConfig {
@@ -1909,18 +1909,19 @@ mod tests {
             ..GlobalConfig::default()
         });
         let _ = cmd_open_workspace(&custom_state, dir.path().to_string_lossy().to_string()).unwrap();
-        let check = cmd_check_loop(&custom_state, "fast-worker-reviewer".into(), None, None).unwrap();
+        let check = cmd_check_loop(&custom_state, "worker-gate-review".into(), None, None).unwrap();
         assert!(!check.tchelvis_available);
 
         let dispatched = cmd_dispatch_loop(
             &custom_state,
-            "fast-worker-reviewer".into(),
+            "worker-gate-review".into(),
             "Dash".into(),
             "Implement dash".into(),
             Some(DispatchLoopOptions {
                 use_overrides: vec!["implement=pi:opencode-go/deepseek-v4.1-flash".into()],
                 max_cycles: Some(2),
                 from_head: true,
+                gate_cmds: Vec::new(),
             }),
         )
         .unwrap();

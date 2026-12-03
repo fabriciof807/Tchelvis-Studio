@@ -40,6 +40,7 @@ export interface LoopRunState {
     | 'queued-offline'
     | 'running'
     | 'completed'
+    | 'escalate'
     | 'failed'
     | 'error'
     | 'cancelled'
@@ -65,6 +66,8 @@ export interface LoopWorkflowStageInfo {
   role: string;
   edits?: boolean;
   verdict_gate?: boolean;
+  is_command?: boolean;
+  command?: string | null;
   default_model?: string | null;
   model_source?: string | null;
 }
@@ -114,6 +117,7 @@ export interface DispatchLoopOptions {
   use_overrides?: string[];
   max_cycles?: number | null;
   from_head?: boolean;
+  gate_cmds?: string[];
 }
 
 export interface WorkspaceInfo {
@@ -559,30 +563,43 @@ pre { font-size: 12px; color: #94a3b8; white-space: pre-wrap; }
 
 const mockWorkflows: LoopWorkflowInfo[] = [
   {
-    name: 'fast-worker-reviewer',
+    name: 'worker-gate-review',
     source: 'preset',
-    description: 'Implementa e revisa em ciclo rápido',
+    description: 'Implementa, valida em gate determinístico e revisa com contexto limpo',
     stages: [
       { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
       { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
     ],
   },
   {
-    name: 'designer-worker-reviewer',
+    name: 'implement-gate-review',
     source: 'preset',
-    description: 'Projeta a solução, implementa e revisa antes de aprovar',
+    description: 'Implementa, valida em gate determinístico (command) e revisa com reviewer único',
     stages: [
-      { id: 'design', role: 'designer', edits: false, verdict_gate: false },
       { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'gate', role: 'command', edits: false, verdict_gate: false, is_command: true },
+      { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+    ],
+  },
+  {
+    name: 'spec-feature',
+    source: 'preset',
+    description: 'Converte spec pronta em plano de ataque + matriz de testes, implementa, valida e revisa',
+    stages: [
+      { id: 'plan', role: 'planner', edits: false, verdict_gate: false },
+      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
       { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
     ],
   },
   {
     name: 'worker-reviewer-critic',
     source: 'preset',
-    description: 'Implementa, revisa e audita antes de aprovar',
+    description: 'Implementa, valida em gate determinístico, revisa e audita antes de aprovar',
     stages: [
       { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
       { id: 'review', role: 'reviewer', edits: false, verdict_gate: false },
       { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
     ],
@@ -590,10 +607,11 @@ const mockWorkflows: LoopWorkflowInfo[] = [
   {
     name: 'planner-worker-tester-critic',
     source: 'preset',
-    description: 'Planeja, implementa, testa e audita antes de aprovar',
+    description: 'Planeja, implementa, valida em gate determinístico, testa e audita antes de aprovar',
     stages: [
       { id: 'plan', role: 'planner', edits: false, verdict_gate: false },
       { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
       { id: 'test', role: 'tester', edits: true, verdict_gate: false },
       { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
     ],
@@ -603,11 +621,11 @@ const mockWorkflows: LoopWorkflowInfo[] = [
 const mockLoopRuns: LoopRunState[] = [
   {
     run_id: 'run-20261123-01',
-    workflow: 'fast-worker-reviewer',
+    workflow: 'worker-gate-review',
     title: 'Implementar barra de calor no HUD',
     status: 'completed',
     raw_status: 'PASS',
-    branch: 'loop/fast-worker-reviewer-run-20261123-01',
+    branch: 'loop/worker-gate-review-run-20261123-01',
     worktree_path: null,
     current_stage: 'review',
     current_cycle: 1,
@@ -1053,7 +1071,9 @@ export const ipc = {
     const stages = found.stages ?? [];
     return {
       workflow: { ...found, stages: stages.map((s) => ({ ...s })) },
-      models_configured: stages.length > 0 && stages.every((s) => Boolean(s.default_model)),
+      models_configured:
+        stages.length > 0 &&
+        stages.filter((s) => !s.is_command).every((s) => Boolean(s.default_model)),
       pending_confirmation: false,
       warnings: [],
       raw_models_output: '',

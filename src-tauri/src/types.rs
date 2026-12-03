@@ -311,6 +311,10 @@ pub struct LoopWorkflowStageInfo {
     #[serde(default)]
     pub verdict_gate: bool,
     #[serde(default)]
+    pub is_command: bool,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
     pub model_source: Option<String>,
@@ -355,6 +359,7 @@ pub struct DispatchLoopOptions {
     pub use_overrides: Vec<String>,
     pub max_cycles: Option<u32>,
     pub from_head: bool,
+    pub gate_cmds: Vec<String>,
 }
 
 /// Status of the active game/web preview process.

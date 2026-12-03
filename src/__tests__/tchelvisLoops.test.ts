@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { ipc, type LoopRunState } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { LoopsPanel } from '../panels/LoopsPanel';
+import { LoopCreateModal } from '../components/LoopCreateModal';
 import { PresetsBar } from '../docking/PresetsBar';
 import { clampDrawerSizesForViewport } from '../docking/DockManager';
 
@@ -41,16 +42,16 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
 
   it('provides browser/Vitest mock implementations for listLoopWorkflows, checkLoop, dispatchLoop and stopLoop', async () => {
     const workflows = await ipc.listLoopWorkflows();
-    expect(workflows.some((w) => w.name === 'fast-worker-reviewer')).toBe(true);
+    expect(workflows.some((w) => w.name === 'worker-gate-review')).toBe(true);
 
-    const check = await ipc.checkLoop('fast-worker-reviewer', [
+    const check = await ipc.checkLoop('worker-gate-review', [
       'implement=pi:opencode-go/deepseek-v4.1-flash',
     ]);
     expect(check.ok).toBe(true);
-    expect(check.workflow).toBe('fast-worker-reviewer');
+    expect(check.workflow).toBe('worker-gate-review');
 
     const dispatched = await ipc.dispatchLoop(
-      'fast-worker-reviewer',
+      'worker-gate-review',
       'Adicionar dash',
       'Implementar dash com cooldown',
       {
@@ -74,14 +75,14 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(stopped?.status).toBe('cancelled');
   });
 
-  it('dispatches fast-worker-reviewer via /loop slash command in workspaceStore', async () => {
+  it('dispatches worker-gate-review via /loop slash command in workspaceStore and omits command stages from use_overrides', async () => {
     const mockRun: LoopRunState = {
       run_id: '20261125-030000-abcd',
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-gate-review',
       title: 'Corrigir colisão do escudo',
       status: 'running',
       raw_status: 'RUNNING',
-      branch: 'loop/fast-worker-reviewer-20261125-030000-abcd',
+      branch: 'loop/worker-gate-review-20261125-030000-abcd',
       worktree_path: null,
       current_stage: 'implement',
       current_cycle: 1,
@@ -98,7 +99,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     await useWorkspaceStore.getState().sendChatMessage('/loop Corrigir colisão do escudo');
 
     expect(dispatchSpy).toHaveBeenCalledWith(
-      'fast-worker-reviewer',
+      'worker-gate-review',
       'Corrigir colisão do escudo',
       'Corrigir colisão do escudo',
       {
@@ -152,13 +153,13 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     useWorkspaceStore.setState({ loopRuns: [runningRun] });
 
     const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValueOnce([
-      { name: 'fast-worker-reviewer', source: 'preset', description: 'Rápido' },
+      { name: 'worker-gate-review', source: 'preset', description: 'Rápido' },
     ]);
     const checkSpy = vi.spyOn(ipc, 'checkLoop').mockResolvedValueOnce({
       ok: true,
       tchelvis_available: true,
       auto_approve_enabled: true,
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-gate-review',
       output: 'Workflow válido',
     });
     const stopSpy = vi.spyOn(ipc, 'stopLoop').mockResolvedValueOnce();
@@ -193,7 +194,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     const verifyBtn = screen.getByRole('button', { name: 'Verificar' });
     fireEvent.click(verifyBtn);
     await waitFor(() => {
-      expect(checkSpy).toHaveBeenCalledWith('fast-worker-reviewer', [
+      expect(checkSpy).toHaveBeenCalledWith('worker-gate-review', [
         'implement=pi:opencode-go/deepseek-v4.1-flash',
         'review=pi:opencode-go/hy4-flash-free',
       ]);
@@ -269,10 +270,11 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(details.workflow.stages?.map((s) => s.id)).toEqual([
       'plan',
       'implement',
+      'checks',
       'test',
       'audit',
     ]);
-    expect(details.workflow.stages?.[3]?.verdict_gate).toBe(true);
+    expect(details.workflow.stages?.[4]?.verdict_gate).toBe(true);
 
     await expect(
       ipc.createLoopWorkflow('bad-ending-wf', ['planner', 'worker', 'tester'])
@@ -484,11 +486,12 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
 
     const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValue([
       {
-        name: 'fast-worker-reviewer',
+        name: 'worker-gate-review',
         source: 'preset',
         description: 'Rápido',
         stages: [
           { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
           { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
         ],
       },
@@ -532,11 +535,12 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       }
       return {
         workflow: {
-          name: 'fast-worker-reviewer',
+          name: 'worker-gate-review',
           source: 'preset',
           description: 'Rápido',
           stages: [
             { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+            { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
             { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
           ],
         },
@@ -694,11 +698,12 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
 
     const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValue([
       {
-        name: 'fast-worker-reviewer',
+        name: 'worker-gate-review',
         source: 'preset',
         description: 'Rápido',
         stages: [
           { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
           { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
         ],
       },
@@ -717,7 +722,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     let resolveB!: (val: Awaited<ReturnType<typeof ipc.inspectLoopWorkflow>>) => void;
 
     const inspectSpy = vi.spyOn(ipc, 'inspectLoopWorkflow').mockImplementation((wf) => {
-      if (wf === 'fast-worker-reviewer') {
+      if (wf === 'worker-gate-review') {
         return new Promise((res) => {
           resolveSlowA = res;
         });
@@ -738,17 +743,17 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
     await screen.findByRole('option', { name: /custom-flow/i });
 
-    // While fast-worker-reviewer is still inspecting, submit must be disabled
+    // While worker-gate-review is still inspecting, submit must be disabled
     const startBtnWhileInspecting = screen.getByRole('button', {
       name: 'Iniciar Loop',
     }) as HTMLButtonElement;
     expect(startBtnWhileInspecting.disabled).toBe(true);
 
-    // Switch immediately to custom-flow before fast-worker-reviewer resolves
+    // Switch immediately to custom-flow before worker-gate-review resolves
     const wfSelect = screen.getByLabelText('Workflow') as HTMLSelectElement;
     fireEvent.change(wfSelect, { target: { value: 'custom-flow' } });
 
-    // Even before resolveB, stale fast-worker-reviewer stages must NOT stay visible
+    // Even before resolveB, stale worker-gate-review stages must NOT stay visible
     expect(screen.queryByTestId('stage-model-row-implement')).toBeNull();
     expect(screen.getByTestId('stage-model-row-planner')).toBeTruthy();
 
@@ -774,11 +779,12 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     await act(async () => {
       resolveSlowA({
         workflow: {
-          name: 'fast-worker-reviewer',
+          name: 'worker-gate-review',
           source: 'preset',
           description: 'Rápido',
           stages: [
             { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+            { id: 'checks', role: 'command', edits: false, verdict_gate: false, is_command: true },
             { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
           ],
         },
@@ -897,5 +903,115 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       vi.useRealTimers();
       unsub();
     }
+  });
+
+  it('renders command gate stages without model dropdowns, omits them from use_overrides, and forwards gate_cmds', async () => {
+    const inspectSpy = vi.spyOn(ipc, 'inspectLoopWorkflow').mockResolvedValue({
+      workflow: {
+        name: 'implement-gate-review',
+        source: 'preset',
+        description: 'Implementa, valida em gate e revisa',
+        stages: [
+          { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          {
+            id: 'gate',
+            role: 'command',
+            edits: false,
+            verdict_gate: false,
+            is_command: true,
+            command: 'cargo test',
+          },
+          { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+        ],
+      },
+      models_configured: false,
+      pending_confirmation: false,
+      warnings: [],
+      raw_models_output: '',
+    });
+    const checkSpy = vi.spyOn(ipc, 'checkLoop').mockResolvedValue({
+      ok: true,
+      tchelvis_available: true,
+      auto_approve_enabled: true,
+      workflow: 'implement-gate-review',
+      output: 'OK',
+    });
+    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop').mockResolvedValue({
+      run_id: '20261203-020000-gate',
+      workflow: 'implement-gate-review',
+      title: 'Gate test',
+      status: 'running',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      stages: [],
+    });
+
+    render(
+      React.createElement(LoopCreateModal, {
+        open: true,
+        workflows: [
+          {
+            name: 'implement-gate-review',
+            source: 'preset',
+            description: 'Implementa, valida em gate e revisa',
+            stages: [
+              { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+              { id: 'gate', role: 'command', edits: false, verdict_gate: false, is_command: true },
+              { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+            ],
+          },
+        ],
+        initialWorkflow: 'implement-gate-review',
+        onClose: () => {},
+        onCreated: () => {},
+      })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('stage-model-row-gate')).toBeTruthy();
+    });
+
+    // Command stage must NOT have CLI or model dropdowns
+    expect(screen.queryByLabelText('gate CLI')).toBeNull();
+    expect(screen.queryByLabelText('gate model')).toBeNull();
+    expect(screen.getByLabelText('implement CLI')).toBeTruthy();
+    expect(screen.getByLabelText('review CLI')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar' }));
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith('implement-gate-review', [
+        'implement=pi:opencode-go/deepseek-v4.1-flash',
+        'review=pi:opencode-go/hy4-flash-free',
+      ]);
+    });
+
+    fireEvent.change(screen.getByPlaceholderText('Descreva a tarefa em Markdown...'), {
+      target: { value: 'Implementar sistema de gate' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('ex: npm test ou cargo test'), {
+      target: { value: 'npm test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Iniciar Loop' }));
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'implement-gate-review',
+        'Implementar sistema de gate',
+        'Implementar sistema de gate',
+        {
+          use_overrides: [
+            'implement=pi:opencode-go/deepseek-v4.1-flash',
+            'review=pi:opencode-go/hy4-flash-free',
+          ],
+          max_cycles: 3,
+          from_head: true,
+          gate_cmds: ['npm test'],
+        }
+      );
+    });
+
+    inspectSpy.mockRestore();
+    checkSpy.mockRestore();
+    dispatchSpy.mockRestore();
   });
 });

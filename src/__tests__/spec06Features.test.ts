@@ -125,7 +125,7 @@ describe('Spec 06: Create Project-Local Loop Workflows & Chat Integration', () =
     });
 
     expect(parseLoopSlashCommand('/loop Adicionar som de passos')).toEqual({
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-gate-review',
       title: 'Adicionar som de passos',
       prompt: 'Adicionar som de passos',
     });

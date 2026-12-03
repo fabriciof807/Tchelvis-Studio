@@ -856,7 +856,7 @@ pub fn loop_tool_definition() -> serde_json::Value {
             "properties": {
                 "workflow": {
                     "type": "string",
-                    "description": "Workflow name (e.g. fast-worker-reviewer, designer-worker-reviewer)."
+                    "description": "Workflow name (e.g. worker-gate-review, implement-gate-review)."
                 },
                 "title": {
                     "type": "string",
@@ -1072,7 +1072,7 @@ impl ProcessPiAdapter {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("unknown");
         let workflows_label = if envelope.active_context.available_workflows.is_empty() {
-            "fast-worker-reviewer".to_string()
+            "worker-gate-review".to_string()
         } else {
             envelope.active_context.available_workflows.join(", ")
         };
@@ -1703,15 +1703,44 @@ fn parse_workflow_toml(path: &Path, stem: &str, source: &str) -> LoopWorkflowInf
                     let Some(tbl) = item.as_table() else {
                         continue;
                     };
-                    let role = tbl
-                        .get("role")
+                    let command_str = tbl
+                        .get("command")
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "worker".to_string());
+                        .filter(|s| !s.is_empty());
+                    let checks_cmd = tbl
+                        .get("checks")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" && ")
+                        })
+                        .filter(|s| !s.is_empty());
+                    let is_command = command_str.is_some() || checks_cmd.is_some();
+                    let command = command_str.or(checks_cmd);
+
+                    let role = if is_command {
+                        "command".to_string()
+                    } else {
+                        tbl.get("role")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "worker".to_string())
+                    };
                     let count = role_counts.entry(role.clone()).or_insert(0);
                     *count += 1;
-                    let fallback_id = if *count == 1 {
+                    let fallback_id = if is_command {
+                        if *count == 1 {
+                            "checks".to_string()
+                        } else {
+                            format!("checks-{count}")
+                        }
+                    } else if *count == 1 {
                         role.clone()
                     } else {
                         format!("{role}-{count}")
@@ -1722,19 +1751,27 @@ fn parse_workflow_toml(path: &Path, stem: &str, source: &str) -> LoopWorkflowInf
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(fallback_id);
-                    let edits = tbl
-                        .get("edits")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or_else(|| role_default_edits(&role));
-                    let verdict_gate = tbl
-                        .get("verdict_gate")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or_else(|| role_default_verdict_gate(&role));
+                    let edits = if is_command {
+                        false
+                    } else {
+                        tbl.get("edits")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| role_default_edits(&role))
+                    };
+                    let verdict_gate = if is_command {
+                        false
+                    } else {
+                        tbl.get("verdict_gate")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| role_default_verdict_gate(&role))
+                    };
                     stages.push(LoopWorkflowStageInfo {
                         id,
                         role,
                         edits,
                         verdict_gate,
+                        is_command,
+                        command,
                         default_model: None,
                         model_source: None,
                     });
@@ -1795,10 +1832,52 @@ fn preset_stages(name: &str) -> Vec<LoopWorkflowStageInfo> {
         role: role.to_string(),
         edits,
         verdict_gate,
+        is_command: false,
+        command: None,
+        default_model: None,
+        model_source: None,
+    };
+    let make_cmd = |id: &str| LoopWorkflowStageInfo {
+        id: id.to_string(),
+        role: "command".to_string(),
+        edits: false,
+        verdict_gate: false,
+        is_command: true,
+        command: None,
         default_model: None,
         model_source: None,
     };
     match name {
+        "worker-gate-review" => vec![
+            make("implement", "worker", true, false),
+            make_cmd("checks"),
+            make("review", "reviewer", false, true),
+        ],
+        "implement-gate-review" => vec![
+            make("implement", "worker", true, false),
+            make_cmd("gate"),
+            make("review", "reviewer", false, true),
+        ],
+        "spec-feature" => vec![
+            make("plan", "planner", false, false),
+            make("implement", "worker", true, false),
+            make_cmd("checks"),
+            make("review", "reviewer", false, true),
+        ],
+        "worker-reviewer-critic" => vec![
+            make("implement", "worker", true, false),
+            make_cmd("checks"),
+            make("review", "reviewer", false, false),
+            make("audit", "critic", false, true),
+        ],
+        "planner-worker-tester-critic" => vec![
+            make("plan", "planner", false, false),
+            make("implement", "worker", true, false),
+            make_cmd("checks"),
+            make("test", "tester", true, false),
+            make("audit", "critic", false, true),
+        ],
+        // Legacy preset fallbacks for existing local workflows
         "fast-worker-reviewer" => vec![
             make("implement", "worker", true, false),
             make("review", "reviewer", false, true),
@@ -1807,17 +1886,6 @@ fn preset_stages(name: &str) -> Vec<LoopWorkflowStageInfo> {
             make("design", "designer", false, false),
             make("implement", "worker", true, false),
             make("review", "reviewer", false, true),
-        ],
-        "worker-reviewer-critic" => vec![
-            make("implement", "worker", true, false),
-            make("review", "reviewer", false, false),
-            make("audit", "critic", false, true),
-        ],
-        "planner-worker-tester-critic" => vec![
-            make("plan", "planner", false, false),
-            make("implement", "worker", true, false),
-            make("test", "tester", true, false),
-            make("audit", "critic", false, true),
         ],
         _ => Vec::new(),
     }
@@ -1858,27 +1926,41 @@ fn merge_workflows_with_priority(
 fn default_preset_workflows() -> Vec<LoopWorkflowInfo> {
     vec![
         LoopWorkflowInfo {
-            name: "fast-worker-reviewer".to_string(),
+            name: "worker-gate-review".to_string(),
             source: "preset".to_string(),
-            description: "Implementa e revisa em ciclo rápido".to_string(),
-            stages: preset_stages("fast-worker-reviewer"),
+            description: "Implementa, valida em gate determinístico e revisa com contexto limpo"
+                .to_string(),
+            stages: preset_stages("worker-gate-review"),
         },
         LoopWorkflowInfo {
-            name: "designer-worker-reviewer".to_string(),
+            name: "implement-gate-review".to_string(),
             source: "preset".to_string(),
-            description: "Projeta a solução, implementa e revisa antes de aprovar".to_string(),
-            stages: preset_stages("designer-worker-reviewer"),
+            description:
+                "Implementa, valida em gate determinístico (command) e revisa com reviewer único"
+                    .to_string(),
+            stages: preset_stages("implement-gate-review"),
+        },
+        LoopWorkflowInfo {
+            name: "spec-feature".to_string(),
+            source: "preset".to_string(),
+            description:
+                "Converte spec pronta em plano de ataque + matriz de testes, implementa, valida e revisa"
+                    .to_string(),
+            stages: preset_stages("spec-feature"),
         },
         LoopWorkflowInfo {
             name: "worker-reviewer-critic".to_string(),
             source: "preset".to_string(),
-            description: "Implementa, revisa e audita antes de aprovar".to_string(),
+            description: "Implementa, valida em gate determinístico, revisa e audita antes de aprovar"
+                .to_string(),
             stages: preset_stages("worker-reviewer-critic"),
         },
         LoopWorkflowInfo {
             name: "planner-worker-tester-critic".to_string(),
             source: "preset".to_string(),
-            description: "Planeja, implementa, testa e audita antes de aprovar".to_string(),
+            description:
+                "Planeja, implementa, valida em gate determinístico, testa e audita antes de aprovar"
+                    .to_string(),
             stages: preset_stages("planner-worker-tester-critic"),
         },
     ]
@@ -1975,7 +2057,32 @@ fn parse_loop_models_output(output: &str, workflow: &mut LoopWorkflowInfo) -> (b
                     (right_trimmed, None)
                 };
                 if !stage_id.is_empty() && !model_part.is_empty() {
-                    if let Some(existing) = workflow.stages.iter_mut().find(|s| s.id == stage_id) {
+                    if role == "command" {
+                        if let Some(existing) =
+                            workflow.stages.iter_mut().find(|s| s.id == stage_id)
+                        {
+                            existing.role = "command".to_string();
+                            existing.edits = false;
+                            existing.verdict_gate = false;
+                            existing.is_command = true;
+                            existing.command = Some(model_part.to_string());
+                            existing.default_model = None;
+                            existing.model_source = source_part;
+                        } else {
+                            workflow.stages.push(LoopWorkflowStageInfo {
+                                id: stage_id.to_string(),
+                                role: "command".to_string(),
+                                edits: false,
+                                verdict_gate: false,
+                                is_command: true,
+                                command: Some(model_part.to_string()),
+                                default_model: None,
+                                model_source: source_part,
+                            });
+                        }
+                    } else if let Some(existing) =
+                        workflow.stages.iter_mut().find(|s| s.id == stage_id)
+                    {
                         existing.default_model = Some(model_part.to_string());
                         existing.model_source = source_part;
                     } else {
@@ -1984,6 +2091,8 @@ fn parse_loop_models_output(output: &str, workflow: &mut LoopWorkflowInfo) -> (b
                             role: role.to_string(),
                             edits: role_default_edits(role),
                             verdict_gate: role_default_verdict_gate(role),
+                            is_command: false,
+                            command: None,
                             default_model: Some(model_part.to_string()),
                             model_source: source_part,
                         });
@@ -1993,9 +2102,12 @@ fn parse_loop_models_output(output: &str, workflow: &mut LoopWorkflowInfo) -> (b
         }
     }
 
-    let models_configured = !workflow.stages.is_empty()
-        && workflow.stages.iter().all(|s| s.default_model.is_some())
-        && warnings.is_empty();
+    let llm_stages_ok = workflow
+        .stages
+        .iter()
+        .filter(|s| !s.is_command)
+        .all(|s| s.default_model.is_some());
+    let models_configured = !workflow.stages.is_empty() && llm_stages_ok && warnings.is_empty();
     (models_configured, pending_confirmation, warnings)
 }
 
@@ -2254,24 +2366,22 @@ pub fn sync_tchelvis_loop_in(
     let mut latest_version = None;
     let mut latest_commit = None;
     let mut update_available = false;
-    if let Ok((status, stdout, _stderr)) =
+    if let Ok((_status, stdout, _stderr)) =
         run_command_capture_with_timeout(&mut update_cmd, Duration::from_secs(10))
     {
-        if status.success() {
-            if let Some(info) = parse_tchelvis_update_check_json(&stdout) {
-                if installed_version.is_none() {
-                    installed_version = info.current_version.filter(|s| !s.trim().is_empty());
-                }
-                if installed_commit.is_none() {
-                    installed_commit = info.current_commit.filter(|s| !s.trim().is_empty());
-                }
-                if channel.is_none() {
-                    channel = info.channel.filter(|s| !s.trim().is_empty());
-                }
-                latest_version = info.latest_version.filter(|s| !s.trim().is_empty());
-                latest_commit = info.latest_commit.filter(|s| !s.trim().is_empty());
-                update_available = info.update_available;
+        if let Some(info) = parse_tchelvis_update_check_json(&stdout) {
+            if installed_version.is_none() {
+                installed_version = info.current_version.filter(|s| !s.trim().is_empty());
             }
+            if installed_commit.is_none() {
+                installed_commit = info.current_commit.filter(|s| !s.trim().is_empty());
+            }
+            if channel.is_none() {
+                channel = info.channel.filter(|s| !s.trim().is_empty());
+            }
+            latest_version = info.latest_version.filter(|s| !s.trim().is_empty());
+            latest_commit = info.latest_commit.filter(|s| !s.trim().is_empty());
+            update_available = info.update_available;
         }
     }
 
@@ -2674,6 +2784,8 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 role: role.clone(),
                 edits: role_default_edits(role),
                 verdict_gate: role_default_verdict_gate(role),
+                is_command: false,
+                command: None,
                 default_model: None,
                 model_source: None,
             })
@@ -2819,6 +2931,13 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             for entry in &options.use_overrides {
                 args.push("--use".to_string());
                 args.push(entry.clone());
+            }
+            for gate_cmd in &options.gate_cmds {
+                let trimmed = gate_cmd.trim();
+                if !trimmed.is_empty() {
+                    args.push("--gate-cmd".to_string());
+                    args.push(trimmed.to_string());
+                }
             }
 
             let mut cmd = Command::new(bin_path);
@@ -3150,6 +3269,7 @@ exit 1
             use_overrides: vec!["implement=pi:opencode-go/deepseek-v4.1-flash".to_string()],
             max_cycles: Some(3),
             from_head: true,
+            gate_cmds: Vec::new(),
         };
         let state = adapter
             .dispatch_loop(
@@ -3746,7 +3866,8 @@ exit 1
             .unwrap();
         assert!(!missing_details.models_configured);
         assert!(!missing_details.pending_confirmation);
-        assert_eq!(missing_details.workflow.stages.len(), 4);
+        assert_eq!(missing_details.workflow.stages.len(), 5);
+        assert!(missing_details.workflow.stages[2].is_command);
         assert!(missing_details.workflow.stages.iter().all(|s| s.default_model.is_none()));
         assert_eq!(missing_details.warnings.len(), 4);
     }
@@ -3937,5 +4058,146 @@ exit 1
         assert_eq!(missing.internal_synced_version.as_deref(), Some("0.2.0"));
         assert_eq!(missing.internal_synced_commit.as_deref(), Some("abc1234"));
         assert_eq!(missing.workflows_count, 1);
+    }
+
+    #[test]
+    fn parse_workflow_toml_detects_command_gate_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("worker-gate-review.toml");
+        fs::write(
+            &toml_path,
+            r#"name = "worker-gate-review"
+description = "Implementa, valida e revisa"
+
+[[stages]]
+id = "implement"
+role = "worker"
+edits = true
+
+[[stages]]
+id = "checks"
+command = "cargo test"
+
+[[stages]]
+id = "review"
+role = "reviewer"
+verdict_gate = true
+"#,
+        )
+        .unwrap();
+
+        let parsed = parse_workflow_toml(&toml_path, "worker-gate-review", "local");
+        assert_eq!(parsed.stages.len(), 3);
+        assert!(!parsed.stages[0].is_command);
+        assert_eq!(parsed.stages[0].role, "worker");
+        assert!(parsed.stages[1].is_command);
+        assert_eq!(parsed.stages[1].id, "checks");
+        assert_eq!(parsed.stages[1].role, "command");
+        assert!(!parsed.stages[1].edits);
+        assert!(!parsed.stages[1].verdict_gate);
+        assert_eq!(parsed.stages[1].command.as_deref(), Some("cargo test"));
+        assert!(!parsed.stages[2].is_command);
+        assert!(parsed.stages[2].verdict_gate);
+    }
+
+    #[test]
+    fn parse_loop_models_output_handles_command_stage_without_default_model() {
+        let mut wf = LoopWorkflowInfo {
+            name: "worker-gate-review".to_string(),
+            source: "preset".to_string(),
+            description: String::new(),
+            stages: preset_stages("worker-gate-review"),
+        };
+        let output = "\
+Modelos efetivos de 'worker-gate-review':
+  implement (worker): pi:opencode-go/deepseek-v4.1-flash — origem: global
+  checks (command): cargo test — origem: workflow
+  review (reviewer): claude:sonnet — origem: global
+";
+        let (configured, pending, warnings) = parse_loop_models_output(output, &mut wf);
+        assert!(configured);
+        assert!(!pending);
+        assert!(warnings.is_empty());
+        assert!(wf.stages[1].is_command);
+        assert_eq!(wf.stages[1].role, "command");
+        assert_eq!(wf.stages[1].default_model, None);
+        assert_eq!(wf.stages[1].command.as_deref(), Some("cargo test"));
+        assert_eq!(wf.stages[1].model_source.as_deref(), Some("workflow"));
+    }
+
+    #[test]
+    fn sync_tchelvis_loop_in_parses_update_check_json_on_exit_code_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        let fake_bin = dir.path().join("tchelvis");
+        let script = "#!/usr/bin/env bash\n\
+            set -euo pipefail\n\
+            if [ \"$1\" = \"--version\" ]; then\n\
+              echo \"tchelvis 0.2.0 (dev baf1ca8)\"\n\
+              exit 0\n\
+            fi\n\
+            if [ \"$1\" = \"update\" ] && [ \"${2:-}\" = \"--check\" ]; then\n\
+              echo '{\"current_version\":\"0.2.0\",\"current_commit\":\"baf1ca8\",\"channel\":\"nightly\",\"latest_version\":\"nightly\",\"latest_commit\":\"baf1ca8\",\"update_available\":false}'\n\
+              exit 1\n\
+            fi\n\
+            if [ \"$1\" = \"loop\" ] && [ \"${2:-}\" = \"list\" ]; then\n\
+              printf \"worker-gate-review\\t[preset] — Implementa e valida\\n\"\n\
+              exit 0\n\
+            fi\n\
+            exit 1\n";
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = sync_tchelvis_loop_in(Some(&fake_bin), None, &cfg, true, false).unwrap();
+        assert!(status.tchelvis_available);
+        assert!(!status.update_available);
+        assert_eq!(status.installed_version.as_deref(), Some("0.2.0"));
+        assert_eq!(status.installed_commit.as_deref(), Some("baf1ca8"));
+        assert_eq!(status.latest_version.as_deref(), Some("nightly"));
+        assert_eq!(status.latest_commit.as_deref(), Some("baf1ca8"));
+        assert_eq!(status.workflows_count, 1);
+    }
+
+    #[test]
+    fn dispatch_loop_forwards_gate_cmd_args_to_tchelvis_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("tchelvis");
+        let args_log = dir.path().join("args.log");
+        let script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             printf '%s\\n' \"$@\" > \"{}\"\n\
+             mkdir -p .loops/runs/20261203-010000-gate\n\
+             printf '{{\"schema_version\":1,\"run_id\":\"20261203-010000-gate\",\"workflow\":\"implement-gate-review\",\"status\":\"RUNNING\",\"started_at_ms\":1700000000000,\"executions\":[]}}' > .loops/runs/20261203-010000-gate/state.json\n",
+            args_log.display()
+        );
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let adapter = DefaultTchelvisAdapter {
+            bin_name: fake_bin.to_string_lossy().to_string(),
+        };
+        let opts = DispatchLoopOptions {
+            use_overrides: vec!["implement=pi:opencode-go/deepseek-v4.1-flash".to_string()],
+            max_cycles: Some(2),
+            from_head: true,
+            gate_cmds: vec!["npm test".to_string(), "   ".to_string()],
+        };
+        let run = adapter
+            .dispatch_loop(
+                dir.path(),
+                "implement-gate-review",
+                "Test gate",
+                "Run tests in gate",
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(run.run_id, "20261203-010000-gate");
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert!(lines.windows(2).any(|w| w == ["--gate-cmd", "npm test"]));
+        assert_eq!(lines.iter().filter(|l| **l == "--gate-cmd").count(), 1);
     }
 }

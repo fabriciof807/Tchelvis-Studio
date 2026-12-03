@@ -231,7 +231,7 @@ export function parseLoopSlashCommand(
   const rest = trimmed.slice(6).trim();
   if (!rest) return null;
 
-  let workflow = 'fast-worker-reviewer';
+  let workflow = 'worker-gate-review';
   let prompt = rest;
 
   if (rest.startsWith('--workflow ')) {
@@ -1015,7 +1015,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       let useOverrides: string[] = [];
       if (stages.length > 0) {
         useOverrides = stages
-          .filter((stage) => !stage.default_model)
+          .filter((stage) => !stage.is_command && stage.role !== 'command' && !stage.default_model)
           .map((stage) => {
             const isGate =
               Boolean(stage.verdict_gate) ||
@@ -1028,7 +1028,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 : 'pi:opencode-go/deepseek-v4.1-flash');
             return `${stage.id}=${fallbackModel}`;
           });
-      } else if (loopCmd.workflow === 'fast-worker-reviewer') {
+      } else if (loopCmd.workflow === 'worker-gate-review') {
         useOverrides = [
           `implement=${activePiSpec ?? 'pi:opencode-go/deepseek-v4.1-flash'}`,
           `review=${activePiSpec ?? 'pi:opencode-go/hy4-flash-free'}`,
@@ -1190,7 +1190,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           const wf =
             typeof act.workflow === 'string' && act.workflow.trim()
               ? act.workflow.trim()
-              : 'fast-worker-reviewer';
+              : 'worker-gate-review';
           const spec =
             typeof act.spec_markdown === 'string' && act.spec_markdown.trim()
               ? act.spec_markdown.trim()

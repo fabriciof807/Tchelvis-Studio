@@ -18,7 +18,7 @@ export interface LoopsPanelParams {
   draftSpec?: string;
 }
 
-const DEFAULT_WORKFLOW = 'fast-worker-reviewer';
+const DEFAULT_WORKFLOW = 'worker-gate-review';
 
 function formatDurationMs(ms?: number | null): string | null {
   if (typeof ms !== 'number' || Number.isNaN(ms)) return null;

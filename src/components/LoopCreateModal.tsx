@@ -21,10 +21,14 @@ interface StageModelSelection {
   customSpec: string;
 }
 
-const DEFAULT_WORKFLOW = 'fast-worker-reviewer';
+const DEFAULT_WORKFLOW = 'worker-gate-review';
 const FALLBACK_WORKER_MODEL = 'pi:opencode-go/deepseek-v4.1-flash';
 const FALLBACK_GATE_MODEL = 'pi:opencode-go/hy4-flash-free';
 const CUSTOM_PI_OPTION = '__custom_pi__';
+
+function isCommandStage(stage: LoopWorkflowStageInfo): boolean {
+  return Boolean(stage.is_command) || stage.role === 'command';
+}
 
 export interface LoopCreateModalProps {
   open: boolean;
@@ -146,6 +150,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [specMarkdown, setSpecMarkdown] = useState<string>(initialSpec ?? '');
   const [maxCycles, setMaxCycles] = useState<number>(3);
   const [fromHead, setFromHead] = useState<boolean>(true);
+  const [gateCmd, setGateCmd] = useState<string>('');
 
   const [details, setDetails] = useState<LoopWorkflowDetails | null>(null);
   const [inspecting, setInspecting] = useState<boolean>(false);
@@ -184,6 +189,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     if (initialWorkflow) setWorkflow(initialWorkflow);
     setTitle(initialTitle ?? '');
     setSpecMarkdown(initialSpec ?? '');
+    setGateCmd('');
   }, [open, initialWorkflow, initialTitle, initialSpec]);
 
   useEffect(() => {
@@ -203,6 +209,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     const cachedStages = workflows.find((w) => w.name === targetWf)?.stages ?? [];
     const seededSelections: Record<string, StageModelSelection> = {};
     for (const stage of cachedStages) {
+      if (isCommandStage(stage)) continue;
       seededSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
     }
     setStageSelections(seededSelections);
@@ -213,6 +220,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       setDetails(inspected);
       const nextSelections: Record<string, StageModelSelection> = {};
       for (const stage of inspected.workflow.stages ?? []) {
+        if (isCommandStage(stage)) continue;
         nextSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
       }
       setStageSelections(nextSelections);
@@ -244,6 +252,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const buildUseOverrides = (): string[] => {
     const overrides: string[] = [];
     for (const stage of activeStages) {
+      if (isCommandStage(stage)) continue;
       const sel = stageSelections[stage.id];
       if (!sel) continue;
       const spec = resolveSelectionSpec(sel);
@@ -296,14 +305,17 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     setDispatching(true);
     setErrorMsg(null);
     try {
+      const trimmedGateCmd = gateCmd.trim();
       const run = await ipc.dispatchLoop(workflow, cleanTitle, cleanSpec, {
         use_overrides: buildUseOverrides(),
         max_cycles: Math.max(1, Math.min(20, Number(maxCycles) || 3)),
         from_head: fromHead,
+        gate_cmds: trimmedGateCmd ? [trimmedGateCmd] : undefined,
       });
       await refreshLoopRuns().catch(() => {});
       setTitle('');
       setSpecMarkdown('');
+      setGateCmd('');
       setCheckResult(null);
       onCreated(run);
       onClose();
@@ -444,6 +456,38 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
             <div className="stage-model-list">
               {activeStages.map((stage) => {
+                if (isCommandStage(stage)) {
+                  const cmdPreview = stage.command?.trim()
+                    ? stage.command.trim().length > 80
+                      ? `${stage.command.trim().slice(0, 77)}...`
+                      : stage.command.trim()
+                    : null;
+                  return (
+                    <div
+                      key={stage.id}
+                      data-testid={`stage-model-row-${stage.id}`}
+                      className="stage-model-row"
+                    >
+                      <div className="stage-model-header">
+                        <div className="stage-model-title">
+                          <strong>{stage.id}</strong>
+                          <span className="stage-chip">{t('loops.stageCommandBadge')}</span>
+                          <span className="stage-chip">{t('loops.stageGateBadge')}</span>
+                        </div>
+                        <span className="stage-model-hint">
+                          {cmdPreview ? (
+                            <>
+                              {t('loops.stageCommandHint')} · <code>{cmdPreview}</code>
+                            </>
+                          ) : (
+                            t('loops.stageCommandHint')
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                }
+
                 const sel = stageSelections[stage.id] ?? buildInitialSelection(stage, piSetupStatus);
                 const isCustomPi =
                   sel.mode === 'pi' &&
@@ -576,6 +620,19 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
               })}
             </div>
           </div>
+
+          {activeStages.some(isCommandStage) && (
+            <label className="loop-field">
+              <span>{t('loops.gateCmdLabel')}</span>
+              <input
+                type="text"
+                className="loop-input-sm"
+                placeholder={t('loops.gateCmdPlaceholder')}
+                value={gateCmd}
+                onChange={(e) => setGateCmd(e.target.value)}
+              />
+            </label>
+          )}
 
           <div className="loop-launcher-footer">
             <div className="loop-launcher-toggles">

@@ -200,6 +200,7 @@ fn normalize_run_status(raw_status: &str) -> String {
     match raw_status.trim().to_ascii_uppercase().as_str() {
         "PASS" | "COMPLETED" | "DONE" => "completed".to_string(),
         "RUNNING" => "running".to_string(),
+        "ESCALATE" => "escalate".to_string(),
         "FAIL" | "FAILED" => "failed".to_string(),
         "ERROR" => "error".to_string(),
         "CANCELLED" | "CANCELED" | "STOPPED" => "cancelled".to_string(),
@@ -471,7 +472,15 @@ impl LoopStateCache {
 pub fn is_terminal_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "pass" | "done" | "failed" | "fail" | "error" | "cancelled" | "stopped"
+        "completed"
+            | "pass"
+            | "done"
+            | "escalate"
+            | "failed"
+            | "fail"
+            | "error"
+            | "cancelled"
+            | "stopped"
     )
 }
 
@@ -1135,5 +1144,27 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].run_id, "20261125-020000-bbbb");
         assert_eq!(runs[1].run_id, "20261124-010000-aaaa");
+    }
+
+    #[test]
+    fn parse_loop_run_state_treats_escalate_as_terminal() {
+        let dir = TempDir::new().unwrap();
+        let run_dir = dir.path().join(".loops/runs/20261126-011619-4ce3");
+        fs::create_dir_all(&run_dir).unwrap();
+        let raw = r#"{
+            "schema_version": 1,
+            "run_id": "20261126-011619-4ce3",
+            "workflow": "worker-gate-review",
+            "status": "ESCALATE",
+            "reason": "Max cycles reached",
+            "started_at_ms": 1700000000000,
+            "finished_at_ms": 1700000010000,
+            "executions": []
+        }"#;
+        let run = parse_loop_run_state("20261126-011619-4ce3", &run_dir, raw).unwrap();
+        assert_eq!(run.status, "escalate");
+        assert_eq!(run.raw_status.as_deref(), Some("ESCALATE"));
+        assert!(is_terminal_status(&run.status));
+        assert!(is_terminal_status("ESCALATE"));
     }
 }
