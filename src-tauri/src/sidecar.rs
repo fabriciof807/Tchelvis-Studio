@@ -1214,13 +1214,52 @@ pub fn discover_provider_models_in_workspace(
     })
 }
 
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn spawn_command_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempts = 0u8;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_executable_file_busy(&err) && attempts < 8 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn output_command_retry_etxtbsy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut attempts = 0u8;
+    loop {
+        match cmd.output() {
+            Ok(output) => return Ok(output),
+            Err(err) if is_executable_file_busy(&err) && attempts < 8 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn run_command_capture_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String, String), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_command_retry_etxtbsy(cmd)
         .map_err(|e| format!("failed to spawn command: {e}"))?;
 
     let mut stdout_pipe = child.stdout.take();
@@ -2299,8 +2338,7 @@ impl PiSidecarAdapter for ProcessPiAdapter {
             });
         }
 
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to spawn pi: {e}"))?;
         let pid = child.id() as libc::pid_t;
 
@@ -3402,10 +3440,9 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 local,
             ));
         };
-        let out = Command::new(bin_path)
-            .current_dir(workspace_root)
-            .args(["loop", "list"])
-            .output();
+        let mut cmd = Command::new(bin_path);
+        cmd.current_dir(workspace_root).args(["loop", "list"]);
+        let out = output_command_retry_etxtbsy(&mut cmd);
         match out {
             Ok(output) if output.status.success() => {
                 let parsed = parse_workflow_list_output(&String::from_utf8_lossy(&output.stdout));
@@ -3454,10 +3491,10 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             });
         };
 
-        let out = Command::new(bin_path)
-            .current_dir(workspace_root)
-            .args(["loop", "models", workflow])
-            .output()
+        let mut cmd = Command::new(bin_path);
+        cmd.current_dir(workspace_root)
+            .args(["loop", "models", workflow]);
+        let out = output_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to run tchelvis loop models: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -3489,11 +3526,11 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
             return Err("tchelvis binary not found in $PATH".to_string());
         };
-        let out = Command::new(bin_path)
-            .current_dir(workspace_root)
+        let mut cmd = Command::new(bin_path);
+        cmd.current_dir(workspace_root)
             .args(["loop", "models", "confirm", workflow])
-            .stdin(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        let out = output_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to run tchelvis loop models confirm: {e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3559,10 +3596,10 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
 
         if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
             let stages_arg = stages.join(",");
-            let out = Command::new(bin_path)
-                .current_dir(workspace_root)
-                .args(["loop", "new", "--stages", &stages_arg, name])
-                .output()
+            let mut cmd = Command::new(bin_path);
+            cmd.current_dir(workspace_root)
+                .args(["loop", "new", "--stages", &stages_arg, name]);
+            let out = output_command_retry_etxtbsy(&mut cmd)
                 .map_err(|e| format!("failed to run tchelvis loop new: {e}"))?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3689,10 +3726,9 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             args.push(entry.clone());
         }
 
-        let out = Command::new(bin_path)
-            .current_dir(workspace_root)
-            .args(&args)
-            .output()
+        let mut cmd = Command::new(bin_path);
+        cmd.current_dir(workspace_root).args(&args);
+        let out = output_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to run tchelvis loop check: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -3819,8 +3855,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                     Ok(())
                 });
             }
-            let mut child = cmd
-                .spawn()
+            let mut child = spawn_command_retry_etxtbsy(&mut cmd)
                 .map_err(|e| format!("failed to launch tchelvis loop: {e}"))?;
 
             for _ in 0..50 {
@@ -4277,10 +4312,10 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
             return Err(format!("no report found for run {run_id}"));
         };
-        let out = Command::new(bin_path)
-            .current_dir(workspace_root)
-            .args(["loop", "report", run_id])
-            .output()
+        let mut cmd = Command::new(bin_path);
+        cmd.current_dir(workspace_root)
+            .args(["loop", "report", run_id]);
+        let out = output_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to run tchelvis loop report: {e}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -4404,8 +4439,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                     Ok(())
                 });
             }
-            let mut child = cmd
-                .spawn()
+            let mut child = spawn_command_retry_etxtbsy(&mut cmd)
                 .map_err(|e| format!("failed to launch tchelvis loop resume: {e}"))?;
 
             let mut early_legacy_cli = false;
@@ -4584,10 +4618,10 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
             return Err("tchelvis binary not found in $PATH".to_string());
         };
-        let out = Command::new(bin_path)
-            .current_dir(workspace_root)
-            .args(["loop", "stop", run_id])
-            .output()
+        let mut cmd = Command::new(bin_path);
+        cmd.current_dir(workspace_root)
+            .args(["loop", "stop", run_id]);
+        let out = output_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to run tchelvis loop stop: {e}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
