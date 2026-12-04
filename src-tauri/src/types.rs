@@ -855,6 +855,16 @@ pub struct GitBranchDiffResult {
     pub truncated: bool,
 }
 
+/// Result returned by `git_commit`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitResult {
+    pub committed: bool,
+    pub branch: String,
+    pub commit_short: Option<String>,
+    pub files_count: usize,
+    pub message: String,
+}
+
 /// Status returned by `sync_tchelvis_loops` describing CLI version, update check,
 /// and internal loop workflow sync state.
 #[derive(Serialize, Deserialize, Debug, Clone)]

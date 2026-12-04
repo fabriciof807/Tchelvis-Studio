@@ -49,6 +49,7 @@ export const BranchReviewModal: React.FC = () => {
   const getBranchDiff = useWorkspaceStore((s) => s.getBranchDiff);
   const checkBranchMerge = useWorkspaceStore((s) => s.checkBranchMerge);
   const mergeBranchIntoMain = useWorkspaceStore((s) => s.mergeBranchIntoMain);
+  const commitGitChanges = useWorkspaceStore((s) => s.commitGitChanges);
   const startBranchPreview = useWorkspaceStore((s) => s.startBranchPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
@@ -67,6 +68,8 @@ export const BranchReviewModal: React.FC = () => {
   const [mergeMessage, setMergeMessage] = useState<string | null>(null);
   const [mergeError, setMergeError] = useState<string | null>(null);
   const [launchingBranch, setLaunchingBranch] = useState(false);
+  const [commitMessage, setCommitMessage] = useState('');
+  const [commitBusy, setCommitBusy] = useState(false);
 
   const open = Boolean(branchReviewTarget);
 
@@ -198,6 +201,30 @@ export const BranchReviewModal: React.FC = () => {
       setMergeError(err instanceof Error ? err.message : String(err));
     } finally {
       setMergeBusy(false);
+    }
+  };
+
+  const handleQuickCommit = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const clean = commitMessage.trim();
+    if (!clean || commitBusy) return;
+    setCommitBusy(true);
+    setMergeError(null);
+    setMergeMessage(null);
+    try {
+      const res = await commitGitChanges(clean, true);
+      if (res.committed) {
+        setCommitMessage('');
+        setMergeCheck(null);
+        setMergeMessage(res.message || t('git.commitSuccess'));
+        await loadDiff(branchReviewTarget, true);
+      } else {
+        setMergeError(res.message);
+      }
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCommitBusy(false);
     }
   };
 
@@ -337,6 +364,33 @@ export const BranchReviewModal: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {diffData?.is_current && diffData.uncommitted_count > 0 && (
+          <form
+            className="branch-review-commit-bar"
+            data-testid="branch-review-commit-bar"
+            onSubmit={(e) => void handleQuickCommit(e)}
+          >
+            <span className="branch-commit-label">{t('git.commitPendingTitle')}</span>
+            <input
+              type="text"
+              className="loop-input-sm branch-commit-input"
+              data-testid="branch-review-commit-input"
+              value={commitMessage}
+              onChange={(e) => setCommitMessage(e.target.value)}
+              placeholder={t('git.commitPlaceholder')}
+              disabled={commitBusy}
+            />
+            <button
+              type="submit"
+              className="btn-primary-sm inline-icon-btn"
+              data-testid="branch-review-commit-btn"
+              disabled={commitBusy || !commitMessage.trim()}
+            >
+              <span>{commitBusy ? t('git.committing') : t('git.commitBtn')}</span>
+            </button>
+          </form>
+        )}
 
         {mergeMessage && (
           <div className="branch-review-banner success" data-testid="branch-review-merge-success">

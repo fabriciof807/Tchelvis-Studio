@@ -35,13 +35,13 @@ use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
     FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchDiffResult, GitBranchListResult,
-    GitSwitchBranchResult, GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult,
-    LoopInspectResult, LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload,
-    MergeCheckResult, MergeResult, NativeRunLogLine, NativeRunResult, PiAuthCheckResult,
-    PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
-    ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions, TchelvisLoopSyncStatus,
-    UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo,
-    WriteMarkdownResult,
+    GitCommitResult, GitSwitchBranchResult, GlobalConfig, KanbanBoard, KanbanCard, LensInfo,
+    LoopCheckResult, LoopInspectResult, LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo,
+    MarkdownFilePayload, MergeCheckResult, MergeResult, NativeRunLogLine, NativeRunResult,
+    PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus,
+    ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions,
+    TchelvisLoopSyncStatus, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
+    WorkspaceInfo, WriteMarkdownResult,
 };
 #[cfg(feature = "desktop")]
 use types::{LocalLlmChatRequest, LocalLlmChatResponse, LocalLlmProviderStatus};
@@ -1107,6 +1107,15 @@ pub fn cmd_git_merge_branch(
     git_ops::merge_branch(&root, &branch_name, &state.default_branch(), stash_dirty)
 }
 
+pub fn cmd_git_commit(
+    state: &AppStateInner,
+    message: String,
+    stage_all: bool,
+) -> Result<GitCommitResult, String> {
+    let root = state.active_root()?;
+    git_ops::commit_changes(&root, &message, stage_all)
+}
+
 pub fn cmd_git_list_orphan_worktrees(state: &AppStateInner) -> Result<Vec<String>, String> {
     let root = state.active_root()?;
     git_ops::list_orphan_worktrees(&root)
@@ -2170,6 +2179,24 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn git_commit(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        message: String,
+        stage_all: Option<bool>,
+    ) -> Result<GitCommitResult, String> {
+        let should_stage_all = stage_all.unwrap_or(true);
+        let res = run_blocking(&state, move |s| {
+            cmd_git_commit(s, message, should_stage_all)
+        })
+        .await?;
+        if res.committed {
+            let _ = app.emit("git://branch-changed", &res.branch);
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
     pub async fn detect_project_stack(
         state: State<'_, AppState>,
         persist: Option<bool>,
@@ -2300,6 +2327,7 @@ mod desktop_ipc {
                 git_diff_branch,
                 git_check_branch_merge,
                 git_merge_branch,
+                git_commit,
             ])
             .run(tauri::generate_context!())
             .expect("error while running Game Dev Hub");

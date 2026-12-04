@@ -26,6 +26,7 @@ import {
   type GameEngineId,
   type GitBranchDiffResult,
   type GitBranchListResult,
+  type GitCommitResult,
   type GitMergeCheckResult,
   type GitMergeResult,
   type GitSwitchBranchResult,
@@ -207,6 +208,7 @@ interface WorkspaceState {
   getBranchDiff: (branchName: string) => Promise<GitBranchDiffResult>;
   checkBranchMerge: (branchName: string) => Promise<GitMergeCheckResult>;
   mergeBranchIntoMain: (branchName: string, stashDirty: boolean) => Promise<GitMergeResult>;
+  commitGitChanges: (message: string, stageAll?: boolean) => Promise<GitCommitResult>;
 
   // MCP Bridges Actions
   refreshMcpServers: () => Promise<void>;
@@ -477,6 +479,68 @@ export function parseMcpSlashCommand(
     toolName: target.slice(dotIdx + 1),
     argsJson,
   };
+}
+
+export type ParsedGitSlashCommand =
+  | { kind: 'status' }
+  | { kind: 'commit'; message: string }
+  | { kind: 'create_branch'; branch: string; fromRef?: string }
+  | { kind: 'switch_branch'; branch: string }
+  | { kind: 'merge'; branch?: string; stashDirty: boolean }
+  | { kind: 'diff'; branch?: string };
+
+export function parseGitSlashCommand(trimmed: string): ParsedGitSlashCommand | null {
+  if (/^\/commit(?:\s+|$)/i.test(trimmed)) {
+    const message = trimmed.replace(/^\/commit\s*/i, '').trim().replace(/^["']|["']$/g, '');
+    return { kind: 'commit', message };
+  }
+  if (/^\/branch(?:\s+|$)/i.test(trimmed)) {
+    const tokens = trimmed.replace(/^\/branch\s*/i, '').trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return { kind: 'status' };
+    return { kind: 'create_branch', branch: tokens[0], fromRef: tokens[1] };
+  }
+  if (/^\/merge(?:\s+|$)/i.test(trimmed)) {
+    const tokens = trimmed.replace(/^\/merge\s*/i, '').trim().split(/\s+/).filter(Boolean);
+    const stashDirty = tokens.some((t) => t === '--stash' || t === '-s');
+    const branch = tokens.find((t) => t !== '--stash' && t !== '-s');
+    return { kind: 'merge', branch, stashDirty };
+  }
+  if (!/^\/git(?:\s+|$)/i.test(trimmed)) {
+    return null;
+  }
+  const rest = trimmed.replace(/^\/git\s*/i, '').trim();
+  if (!rest || /^status$/i.test(rest)) {
+    return { kind: 'status' };
+  }
+  const spaceIdx = rest.search(/\s/);
+  const sub = (spaceIdx >= 0 ? rest.slice(0, spaceIdx) : rest).toLowerCase();
+  const argStr = spaceIdx >= 0 ? rest.slice(spaceIdx + 1).trim() : '';
+
+  if (sub === 'commit') {
+    const message = argStr.replace(/^(?:-m\s+)?/, '').trim().replace(/^["']|["']$/g, '');
+    return { kind: 'commit', message };
+  }
+  if (sub === 'branch' || sub === 'new-branch' || sub === 'create') {
+    const tokens = argStr.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return { kind: 'status' };
+    return { kind: 'create_branch', branch: tokens[0], fromRef: tokens[1] };
+  }
+  if (sub === 'switch' || sub === 'checkout') {
+    const branch = argStr.split(/\s+/).filter(Boolean)[0] ?? '';
+    if (!branch) return { kind: 'status' };
+    return { kind: 'switch_branch', branch };
+  }
+  if (sub === 'merge') {
+    const tokens = argStr.split(/\s+/).filter(Boolean);
+    const stashDirty = tokens.some((t) => t === '--stash' || t === '-s');
+    const branch = tokens.find((t) => t !== '--stash' && t !== '-s');
+    return { kind: 'merge', branch, stashDirty };
+  }
+  if (sub === 'diff' || sub === 'review') {
+    const branch = argStr.split(/\s+/).filter(Boolean)[0];
+    return { kind: 'diff', branch };
+  }
+  return null;
 }
 
 export function parseHubActionBlocks(text: string): Array<Record<string, unknown>> {
@@ -1392,6 +1456,20 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     return res;
   },
 
+  commitGitChanges: async (message: string, stageAll = true) => {
+    const res = await ipc.gitCommit(message, stageAll);
+    get().appendConsoleLog(
+      res.committed ? 'success' : 'info',
+      'workspace',
+      res.message
+    );
+    await Promise.all([
+      get().refreshGitBranches().catch(() => {}),
+      get().refreshFileTree().catch(() => {}),
+    ]);
+    return res;
+  },
+
   setFocusedPanel: (panelId) => set({ focusedPanel: panelId }),
 
   registerOpenTab: (relPath) =>
@@ -2024,6 +2102,177 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       return;
     }
 
+    // Direct /git, /commit, /branch, /merge slash commands (zero-token, instant execution)
+    const gitCmd = parseGitSlashCommand(trimmed);
+    if (gitCmd) {
+      const turnId = `git-${Date.now()}`;
+      const callId = `git-call-${Date.now()}`;
+      const toolName = `git_${gitCmd.kind}`;
+      const runningTool: PiToolCall = {
+        id: callId,
+        name: toolName,
+        arguments_json: JSON.stringify(gitCmd, null, 2),
+        status: 'running',
+      };
+
+      set((s) => ({
+        isSendingChat: true,
+        chatThinkingStage: 'responding',
+        chatMessages: [
+          ...s.chatMessages,
+          {
+            id: turnId,
+            role: 'assistant',
+            text: `Executando \`${toolName}\`...`,
+            timestamp: new Date().toISOString(),
+            tool_calls: [runningTool],
+          },
+        ],
+      }));
+
+      const finishGitTurn = (text: string, status: 'completed' | 'error', resultPayload: unknown) => {
+        set((s) => ({
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          chatMessages: s.chatMessages.map((m) =>
+            m.id === turnId
+              ? {
+                  ...m,
+                  text,
+                  tool_calls: [
+                    {
+                      ...runningTool,
+                      status,
+                      result_json:
+                        typeof resultPayload === 'string'
+                          ? resultPayload
+                          : JSON.stringify(resultPayload, null, 2),
+                    },
+                  ],
+                }
+              : m
+          ),
+        }));
+      };
+
+      try {
+        if (gitCmd.kind === 'status') {
+          await get().refreshGitBranches();
+          const info = get().gitBranches;
+          const cur = info?.current_branch ?? '(desconhecida)';
+          const dirty = info?.dirty_files_count ?? 0;
+          const localList = (info?.branches ?? [])
+            .filter((b) => !b.is_remote)
+            .map((b) => `${b.is_current ? '* ' : ''}\`${b.name}\``)
+            .join(', ');
+          finishGitTurn(
+            [
+              `**Git Status** — branch atual: \`${cur}\` · pendentes: **${dirty}**`,
+              localList ? `Branches locais: ${localList}` : '',
+              '',
+              'Comandos: `/commit <mensagem>`, `/branch <nome> [base]`, `/git switch <nome>`, `/merge [branch] [--stash]`, `/git diff [branch]`.',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            'completed',
+            info
+          );
+        } else if (gitCmd.kind === 'commit') {
+          if (!gitCmd.message) {
+            finishGitTurn(
+              'Informe uma mensagem de commit. Exemplo: `/commit feat: ajusta dash`',
+              'error',
+              'Commit message is required'
+            );
+            return;
+          }
+          const res = await get().commitGitChanges(gitCmd.message, true);
+          finishGitTurn(
+            res.committed
+              ? `Commit criado na branch \`${res.branch}\`${res.commit_short ? ` (\`${res.commit_short}\`)` : ''}: ${res.message}`
+              : res.message,
+            'completed',
+            res
+          );
+        } else if (gitCmd.kind === 'create_branch') {
+          const res = await get().createGitBranch(gitCmd.branch, gitCmd.fromRef ?? null);
+          finishGitTurn(
+            `Branch \`${res.current_branch}\` criada e ativada (${res.message}).`,
+            'completed',
+            res
+          );
+        } else if (gitCmd.kind === 'switch_branch') {
+          const res = await get().switchGitBranch(gitCmd.branch);
+          finishGitTurn(
+            `Alternado para a branch \`${res.current_branch}\` (${res.message}).`,
+            'completed',
+            res
+          );
+        } else if (gitCmd.kind === 'diff') {
+          const target = gitCmd.branch || get().gitBranches?.current_branch || '';
+          if (!target) {
+            finishGitTurn('Nenhuma branch identificada para inspecionar.', 'error', 'No target branch');
+            return;
+          }
+          const diff = await get().getBranchDiff(target);
+          get().openBranchReview(target);
+          finishGitTurn(
+            `Diff da branch \`${diff.branch}\` → \`${diff.base_branch}\`: **${diff.ahead_count}** commit(s) à frente, **${diff.files.length}** arquivo(s) alterado(s), **${diff.uncommitted_count}** pendente(s). Painel de revisão aberto.`,
+            'completed',
+            {
+              branch: diff.branch,
+              base_branch: diff.base_branch,
+              ahead_count: diff.ahead_count,
+              behind_count: diff.behind_count,
+              uncommitted_count: diff.uncommitted_count,
+              files: diff.files,
+            }
+          );
+        } else if (gitCmd.kind === 'merge') {
+          await get().refreshGitBranches().catch(() => {});
+          const target = gitCmd.branch || get().gitBranches?.current_branch || '';
+          if (!target || target === 'main' || target === 'master') {
+            finishGitTurn(
+              'Informe a branch que deseja mergear na `main` (ou troque para ela antes). Exemplo: `/merge dash-mission`',
+              'error',
+              'Cannot merge main/master into itself'
+            );
+            return;
+          }
+          const check = await get().checkBranchMerge(target);
+          if (!check.can_merge_cleanly && !gitCmd.stashDirty) {
+            const files = (
+              check.colliding_files.length > 0 ? check.colliding_files : check.dirty_files
+            ).map((f) => `\`${f}\``);
+            finishGitTurn(
+              [
+                `Existem alterações locais não commitadas que bloqueiam o merge de \`${target}\` na \`main\`: ${files.join(', ')}.`,
+                `Você pode:`,
+                `1. Commitar antes: \`/commit wip: salva alterações\``,
+                `2. Ou fazer auto-stash e mergear: \`/merge ${target} --stash\``,
+              ].join('\n'),
+              'error',
+              check
+            );
+            return;
+          }
+          const res = await get().mergeBranchIntoMain(target, gitCmd.stashDirty);
+          finishGitTurn(
+            res.merged
+              ? `Merge concluído: ${res.message}`
+              : `Não foi possível concluir o merge: ${res.message}`,
+            res.merged ? 'completed' : 'error',
+            res
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        finishGitTurn(`Erro no comando Git: ${msg}`, 'error', msg);
+      }
+      return;
+    }
+
     const executeHubActionsFromReply = async (replyText: string): Promise<PiToolCall[]> => {
       const hubActions = parseHubActionBlocks(replyText || '');
       const extraToolCalls: PiToolCall[] = [];
@@ -2303,6 +2552,163 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               result_json: JSON.stringify({ opened: panelType }),
               status: 'completed',
             });
+          }
+        } else if (actionType === 'git_commit') {
+          const message =
+            typeof act.message === 'string' && act.message.trim()
+              ? act.message.trim()
+              : 'chore: save workspace changes';
+          const stageAll = typeof act.stage_all === 'boolean' ? act.stage_all : true;
+          const callId = `hub-git-commit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          try {
+            const res = await get().commitGitChanges(message, stageAll);
+            extraToolCalls.push({
+              id: callId,
+              name: 'git_commit',
+              arguments_json: JSON.stringify({ message, stage_all: stageAll }, null, 2),
+              result_json: JSON.stringify(res, null, 2),
+              status: 'completed',
+            });
+          } catch (err) {
+            extraToolCalls.push({
+              id: callId,
+              name: 'git_commit',
+              arguments_json: JSON.stringify({ message, stage_all: stageAll }, null, 2),
+              result_json: err instanceof Error ? err.message : String(err),
+              status: 'error',
+            });
+          }
+        } else if (actionType === 'git_create_branch') {
+          const branch = typeof act.branch === 'string' ? act.branch.trim() : '';
+          const fromRef =
+            typeof act.from_ref === 'string' && act.from_ref.trim() ? act.from_ref.trim() : null;
+          if (branch) {
+            const callId = `hub-git-branch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const res = await get().createGitBranch(branch, fromRef);
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_create_branch',
+                arguments_json: JSON.stringify({ branch, from_ref: fromRef }, null, 2),
+                result_json: JSON.stringify(res, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_create_branch',
+                arguments_json: JSON.stringify({ branch, from_ref: fromRef }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'git_switch_branch') {
+          const branch = typeof act.branch === 'string' ? act.branch.trim() : '';
+          if (branch) {
+            const callId = `hub-git-switch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const res = await get().switchGitBranch(branch);
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_switch_branch',
+                arguments_json: JSON.stringify({ branch }, null, 2),
+                result_json: JSON.stringify(res, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_switch_branch',
+                arguments_json: JSON.stringify({ branch }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'git_merge_branch') {
+          const branch =
+            typeof act.branch === 'string' && act.branch.trim()
+              ? act.branch.trim()
+              : get().gitBranches?.current_branch ?? '';
+          const stashDirty = typeof act.stash_dirty === 'boolean' ? act.stash_dirty : false;
+          if (branch) {
+            const callId = `hub-git-merge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const check = await get().checkBranchMerge(branch);
+              if (!check.can_merge_cleanly && !stashDirty) {
+                extraToolCalls.push({
+                  id: callId,
+                  name: 'git_merge_branch',
+                  arguments_json: JSON.stringify({ branch, stash_dirty: stashDirty }, null, 2),
+                  result_json: JSON.stringify(
+                    {
+                      merged: false,
+                      reason: 'Uncommitted files collide with merge. Commit first or retry with stash_dirty: true.',
+                      colliding_files: check.colliding_files,
+                      dirty_files: check.dirty_files,
+                    },
+                    null,
+                    2
+                  ),
+                  status: 'error',
+                });
+              } else {
+                const res = await get().mergeBranchIntoMain(branch, stashDirty);
+                extraToolCalls.push({
+                  id: callId,
+                  name: 'git_merge_branch',
+                  arguments_json: JSON.stringify({ branch, stash_dirty: stashDirty }, null, 2),
+                  result_json: JSON.stringify(res, null, 2),
+                  status: res.merged ? 'completed' : 'error',
+                });
+              }
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_merge_branch',
+                arguments_json: JSON.stringify({ branch, stash_dirty: stashDirty }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'git_diff_branch') {
+          const branch =
+            typeof act.branch === 'string' && act.branch.trim()
+              ? act.branch.trim()
+              : get().gitBranches?.current_branch ?? '';
+          if (branch) {
+            const callId = `hub-git-diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const diff = await get().getBranchDiff(branch);
+              get().openBranchReview(branch);
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_diff_branch',
+                arguments_json: JSON.stringify({ branch }, null, 2),
+                result_json: JSON.stringify(
+                  {
+                    branch: diff.branch,
+                    base_branch: diff.base_branch,
+                    ahead_count: diff.ahead_count,
+                    uncommitted_count: diff.uncommitted_count,
+                    files_count: diff.files.length,
+                  },
+                  null,
+                  2
+                ),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_diff_branch',
+                arguments_json: JSON.stringify({ branch }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
           }
         }
       }

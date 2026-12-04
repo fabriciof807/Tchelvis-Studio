@@ -621,6 +621,14 @@ export interface GitBranchDiffResult {
   truncated: boolean;
 }
 
+export interface GitCommitResult {
+  committed: boolean;
+  branch: string;
+  commit_short?: string | null;
+  files_count: number;
+  message: string;
+}
+
 export type KanbanPriority = 'low' | 'medium' | 'high' | 'urgent';
 
 export interface KanbanColumn {
@@ -2714,6 +2722,29 @@ export const ipc = {
       merged: true,
       stashed: stashDirty,
       message: `Merged '${clean}' into 'main' (mock).`,
+    };
+  },
+
+  async gitCommit(message: string, stageAll = true): Promise<GitCommitResult> {
+    if (isTauriEnv()) {
+      return invoke<GitCommitResult>('git_commit', { message, stageAll });
+    }
+    const cleanMsg = message.trim();
+    if (!cleanMsg) {
+      throw new Error('Commit message must not be empty');
+    }
+    const currentBranch = mockCurrentBranch ?? 'main';
+    const sha = Math.random().toString(16).slice(2, 9).padEnd(7, 'a');
+    mockBranches = mockBranches.map((b) =>
+      b.name === currentBranch ? { ...b, last_commit_short: sha } : b
+    );
+    emitMockEvent('git://branch-changed', currentBranch);
+    return {
+      committed: true,
+      branch: currentBranch,
+      commit_short: sha,
+      files_count: 1,
+      message: `Committed changes on '${currentBranch}' (${sha}): ${cleanMsg} (mock).`,
     };
   },
 

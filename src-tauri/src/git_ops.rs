@@ -1,6 +1,6 @@
 use crate::fs_watcher::parse_loop_run_state;
 use crate::types::{
-    GitBranchDiffResult, GitBranchFileChange, GitBranchInfo, GitBranchListResult,
+    GitBranchDiffResult, GitBranchFileChange, GitBranchInfo, GitBranchListResult, GitCommitResult,
     GitSwitchBranchResult, LoopRunState, MergeCheckResult, MergeResult,
 };
 use std::collections::HashSet;
@@ -147,15 +147,50 @@ pub fn resolve_worktree_path(workspace_root: &Path, run_id: &str) -> Result<Path
     Ok(workspace_root.join(".loops/worktrees").join(run_id))
 }
 
+fn run_git_with_author_fallback(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let has_name = run_git(cwd, &["config", "--get", "user.name"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_email = run_git(cwd, &["config", "--get", "user.email"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if has_name && has_email {
+        return run_git(cwd, args);
+    }
+    let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 4);
+    if !has_name {
+        full_args.push("-c");
+        full_args.push("user.name=Tchelvis Game Studio");
+    }
+    if !has_email {
+        full_args.push("-c");
+        full_args.push("user.email=studio@tchelvis.local");
+    }
+    full_args.extend_from_slice(args);
+    run_git(cwd, &full_args)
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].replace("\\\"", "\"")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn list_dirty_files(workspace_root: &Path) -> Result<Vec<String>, String> {
-    let out = run_git(workspace_root, &["status", "--porcelain"])?;
+    let out = run_git(workspace_root, &["status", "--porcelain", "-uall"])?;
     let mut dirty = Vec::new();
     for line in out.lines() {
         if line.len() >= 4 {
             let path = line[3..].trim();
             // Handle rename syntax `old -> new`
             let actual = path.rsplit(" -> ").next().unwrap_or(path);
-            dirty.push(actual.to_string());
+            let clean = unquote_git_path(actual);
+            if !clean.is_empty() && !clean.starts_with(".hub/branch-preview") {
+                dirty.push(clean);
+            }
         }
     }
     Ok(dirty)
@@ -663,6 +698,69 @@ pub fn diff_branch(
     })
 }
 
+/// Stages (optionally all) changes and creates a Git commit on the current branch.
+pub fn commit_changes(
+    workspace_root: &Path,
+    message: &str,
+    stage_all: bool,
+) -> Result<GitCommitResult, String> {
+    let clean_msg = message.trim();
+    if clean_msg.is_empty() {
+        return Err("commit message cannot be empty".to_string());
+    }
+    if run_git(workspace_root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Err("workspace is not a Git repository".to_string());
+    }
+
+    // Ensure any temporary branch preview worktree is removed before `git add -A`
+    let _ = cleanup_branch_preview_worktree(workspace_root);
+
+    if stage_all {
+        run_git(workspace_root, &["add", "-A"])?;
+    }
+
+    let staged_out = run_git(workspace_root, &["diff", "--cached", "--name-only"])?;
+    let staged_files: Vec<String> = staged_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+
+    let branch = current_branch(workspace_root)?
+        .unwrap_or_else(|| "HEAD".to_string());
+
+    if staged_files.is_empty() {
+        return Ok(GitCommitResult {
+            committed: false,
+            branch,
+            commit_short: None,
+            files_count: 0,
+            message: "Nothing to commit (no staged or modified changes).".to_string(),
+        });
+    }
+
+    run_git_with_author_fallback(workspace_root, &["commit", "-m", clean_msg])?;
+    let commit_short = run_git(workspace_root, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(GitCommitResult {
+        committed: true,
+        branch: branch.clone(),
+        commit_short: commit_short.clone(),
+        files_count: staged_files.len(),
+        message: format!(
+            "Committed {} file(s) on '{}' ({}): {}",
+            staged_files.len(),
+            branch,
+            commit_short.as_deref().unwrap_or("HEAD"),
+            clean_msg
+        ),
+    })
+}
+
 /// Checks whether `source_branch` can be merged cleanly into `target_default` without
 /// colliding with uncommitted working-tree files.
 pub fn check_branch_merge(
@@ -686,19 +784,37 @@ pub fn check_branch_merge(
     let merge_range = format!("{target_default}...{source_branch}");
     if let Ok(changed_out) = run_git(workspace_root, &["diff", "--name-only", &merge_range]) {
         for l in changed_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            affected.insert(l.to_string());
+            affected.insert(unquote_git_path(l));
+        }
+    }
+    if let Ok(two_dot_out) =
+        run_git(workspace_root, &["diff", "--name-only", &target_default, source_branch])
+    {
+        for l in two_dot_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            affected.insert(unquote_git_path(l));
+        }
+    }
+
+    // Include any staged index changes because `git merge` rejects dirty staged entries
+    let mut staged_set: HashSet<String> = HashSet::new();
+    if let Ok(staged_out) = run_git(workspace_root, &["diff", "--cached", "--name-only"]) {
+        for l in staged_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let p = unquote_git_path(l);
+            affected.insert(p.clone());
+            staged_set.insert(p);
         }
     }
 
     // If we also need to switch branches to `target_default`, include files that differ
     // between current HEAD and `target_default` so `git checkout` won't fail unexpectedly.
     let cur = current_branch(workspace_root)?;
-    if cur.as_deref() != Some(target_default.as_str()) {
+    let needs_branch_switch = cur.as_deref() != Some(target_default.as_str());
+    if needs_branch_switch {
         if let Ok(switch_diff) =
             run_git(workspace_root, &["diff", "--name-only", &target_default, "HEAD"])
         {
             for l in switch_diff.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                affected.insert(l.to_string());
+                affected.insert(unquote_git_path(l));
             }
         }
     }
@@ -706,7 +822,7 @@ pub fn check_branch_merge(
     let dirty_files = list_dirty_files(workspace_root)?;
     let colliding: Vec<String> = dirty_files
         .iter()
-        .filter(|f| affected.contains(*f))
+        .filter(|f| affected.contains(*f) || staged_set.contains(*f))
         .cloned()
         .collect();
     let can_merge = colliding.is_empty();
@@ -731,6 +847,7 @@ pub fn merge_branch(
     default_branch: &str,
     stash_dirty: bool,
 ) -> Result<MergeResult, String> {
+    let _ = cleanup_branch_preview_worktree(workspace_root);
     let target_default = resolve_merge_target_branch(workspace_root, default_branch)?;
     let check = check_branch_merge(workspace_root, source_branch, &target_default)?;
     if !check.can_merge && !stash_dirty {
@@ -747,10 +864,12 @@ pub fn merge_branch(
 
     let previous_branch = current_branch(workspace_root)?;
     let mut stashed = false;
-    if !check.can_merge && stash_dirty {
+    if !check.dirty_files.is_empty() && stash_dirty {
         let msg = format!("game-hub auto-stash before merge {source_branch}");
-        run_git(workspace_root, &["stash", "push", "-u", "-m", &msg])?;
-        stashed = true;
+        let stash_out = run_git(workspace_root, &["stash", "push", "-u", "-m", &msg])?;
+        if !stash_out.contains("No local changes to save") {
+            stashed = true;
+        }
     }
 
     if previous_branch.as_deref() != Some(target_default.as_str()) {
@@ -765,10 +884,20 @@ pub fn merge_branch(
     }
 
     let merge_msg = format!("Merge branch '{source_branch}' into {target_default}");
-    if let Err(err) = run_git(
+    if let Err(err) = run_git_with_author_fallback(
         workspace_root,
         &["merge", "--no-ff", source_branch, "-m", &merge_msg],
     ) {
+        let conflict_files: Vec<String> =
+            run_git(workspace_root, &["diff", "--name-only", "--diff-filter=U"])
+                .map(|out| {
+                    out.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
         let _ = run_git(workspace_root, &["merge", "--abort"]);
         if let Some(prev) = previous_branch.as_deref() {
             if prev != target_default {
@@ -777,6 +906,12 @@ pub fn merge_branch(
         }
         if stashed {
             let _ = run_git(workspace_root, &["stash", "pop"]);
+        }
+        if !conflict_files.is_empty() {
+            return Err(format!(
+                "merge conflict in {} (branch preserved; resolve conflicts or commit pending changes first)",
+                conflict_files.join(", ")
+            ));
         }
         return Err(format!("merge failed (branch preserved): {err}"));
     }
@@ -1131,5 +1266,32 @@ mod tests {
         assert!(merged.stashed);
         assert!(repo.path().join("dash.gd").exists());
         assert_eq!(current_branch(repo.path()).unwrap().as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn commit_changes_and_untracked_subdir_merge_work() {
+        let repo = init_temp_repo();
+        create_branch(repo.path(), "feat/abilities", None).unwrap();
+
+        let scripts_dir = repo.path().join("scripts/abilities");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::write(scripts_dir.join("dash.gd"), "extends Node\n").unwrap();
+
+        let committed = commit_changes(repo.path(), "feat: add dash ability", true).unwrap();
+        assert!(committed.committed);
+        assert_eq!(committed.branch, "feat/abilities");
+        assert_eq!(committed.files_count, 1);
+        assert!(committed.commit_short.is_some());
+
+        // Second commit with nothing staged returns committed = false cleanly
+        let noop = commit_changes(repo.path(), "chore: empty", true).unwrap();
+        assert!(!noop.committed);
+        assert_eq!(noop.files_count, 0);
+
+        // Merge directly while still checked out on feat/abilities
+        let merged = merge_branch(repo.path(), "feat/abilities", "main", false).unwrap();
+        assert!(merged.merged);
+        assert_eq!(current_branch(repo.path()).unwrap().as_deref(), Some("main"));
+        assert!(repo.path().join("scripts/abilities/dash.gd").exists());
     }
 }
