@@ -25,15 +25,17 @@ import {
   PlusIcon,
   RefreshIcon,
   SettingsIcon,
+  SlidersIcon,
   TrashIcon,
 } from './Icons';
+import { LoopModelsManager } from './LoopModelsManager';
 
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-type SettingsTabId = 'general' | 'appearance' | 'updates';
+type SettingsTabId = 'general' | 'appearance' | 'models' | 'updates';
 
 const COLOR_FIELDS: Array<{
   key: ThemeColorKey;
@@ -300,6 +302,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
           >
             <PaletteIcon size={13} />
             <span>{t('settings.tabAppearance')}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'models'}
+            data-testid="settings-tab-models"
+            className={`settings-tab-btn ${activeTab === 'models' ? 'active' : ''}`}
+            onClick={() => setActiveTab('models')}
+          >
+            <SlidersIcon size={13} />
+            <span>{t('settings.tabModels')}</span>
           </button>
           <button
             type="button"
@@ -648,6 +661,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                 )}
               </section>
             </>
+          )}
+
+          {activeTab === 'models' && (
+            <section className="settings-section">
+              <LoopModelsManager />
+            </section>
           )}
 
           {activeTab === 'updates' && (

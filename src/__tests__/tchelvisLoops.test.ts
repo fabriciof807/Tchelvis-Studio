@@ -4,8 +4,28 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { ipc, type LoopRunState } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { LoopsPanel } from '../panels/LoopsPanel';
+import { SettingsModal } from '../components/SettingsModal';
 import { PresetsBar } from '../docking/PresetsBar';
 import { clampDrawerSizesForViewport } from '../docking/DockManager';
+import {
+  createEmptyLoopModelPrefs,
+  LOOP_MODEL_PREFS_STORAGE_KEY,
+} from '../utils/loopModelCatalog';
+
+function pickThemedOption(trigger: HTMLElement, value: string) {
+  fireEvent.click(trigger);
+  const listbox = screen.getByRole('listbox');
+  const options = Array.from(listbox.querySelectorAll<HTMLElement>('[role="option"]'));
+  const match = options.find((el) => el.getAttribute('data-value') === value);
+  if (!match) {
+    throw new Error(
+      `ThemedSelect option "${value}" not found. Available: ${options
+        .map((o) => o.getAttribute('data-value'))
+        .join(', ')}`
+    );
+  }
+  fireEvent.mouseDown(match);
+}
 
 describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
   afterEach(() => {
@@ -14,6 +34,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
 
   beforeEach(() => {
     cleanup();
+    window.localStorage.removeItem(LOOP_MODEL_PREFS_STORAGE_KEY);
     useWorkspaceStore.setState({
       workspace: {
         root_path: '/tmp/mock-game',
@@ -29,6 +50,9 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
         offline_completed_runs: [],
       },
       loopRuns: [],
+      loopWorkflows: [],
+      providerDiscoveryCache: {},
+      loopModelPrefs: createEmptyLoopModelPrefs(),
       chatMessages: [],
       oneShotAttachments: [],
       pendingPanelRequest: null,
@@ -620,7 +644,15 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     fireEvent.click(newLoopBtn);
 
     const wfSelect = await screen.findByLabelText('Workflow');
-    fireEvent.change(wfSelect, { target: { value: 'my-custom-flow' } });
+    await waitFor(() => {
+      fireEvent.click(wfSelect);
+      const listbox = screen.getByRole('listbox');
+      const opt = Array.from(listbox.querySelectorAll<HTMLElement>('[role="option"]')).find(
+        (el) => el.getAttribute('data-value') === 'my-custom-flow'
+      );
+      expect(opt).toBeTruthy();
+      fireEvent.mouseDown(opt!);
+    });
 
     await waitFor(() => {
       expect(screen.getByTestId('stage-model-row-planner')).toBeTruthy();
@@ -779,7 +811,10 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     );
 
     fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
-    await screen.findByRole('option', { name: /custom-flow/i });
+    const wfSelect = await screen.findByLabelText('Workflow');
+    await waitFor(() => {
+      expect(wfSelect.getAttribute('data-value')).toBe('fast-worker-reviewer');
+    });
 
     // While fast-worker-reviewer is still inspecting, submit must be disabled
     const startBtnWhileInspecting = screen.getByRole('button', {
@@ -788,8 +823,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(startBtnWhileInspecting.disabled).toBe(true);
 
     // Switch immediately to custom-flow before fast-worker-reviewer resolves
-    const wfSelect = screen.getByLabelText('Workflow') as HTMLSelectElement;
-    fireEvent.change(wfSelect, { target: { value: 'custom-flow' } });
+    pickThemedOption(wfSelect, 'custom-flow');
 
     // Even before resolveB, stale fast-worker-reviewer stages must NOT stay visible
     expect(screen.queryByTestId('stage-model-row-implement')).toBeNull();
@@ -860,8 +894,8 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Salvar Workflow Local' }));
 
     await waitFor(() => {
-      const selectAfterCreate = screen.getByLabelText('Workflow') as HTMLSelectElement;
-      expect(selectAfterCreate.value).toBe('brand-new-wf');
+      const selectAfterCreate = screen.getByLabelText('Workflow');
+      expect(selectAfterCreate.getAttribute('data-value')).toBe('brand-new-wf');
     });
 
     listWfSpy.mockRestore();
@@ -990,33 +1024,42 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
 
       // Switch implement stage provider to opencode -> triggers automatic discovery
       const implCliSelect = await screen.findByLabelText('implement CLI');
-      fireEvent.change(implCliSelect, { target: { value: 'opencode' } });
+      pickThemedOption(implCliSelect, 'opencode');
 
       await waitFor(() => {
         expect(discoverSpy).toHaveBeenCalledWith('opencode');
       });
 
-      const implModelSelect = (await screen.findByLabelText('implement model')) as HTMLSelectElement;
+      const implModelSelect = await screen.findByLabelText('implement model');
       await waitFor(() => {
-        const optionValues = Array.from(implModelSelect.options).map((o) => o.value);
-        expect(optionValues).toContain('anthropic/claude-opus-4-1');
-        expect(optionValues).toContain('openai/gpt-5');
+        expect(screen.getByTestId('stage-discovery-badge-implement').textContent).toContain(
+          'CLI local · 2'
+        );
       });
 
-      // Badge displays live CLI source + discovered count
-      expect(screen.getByTestId('stage-discovery-badge-implement').textContent).toContain('CLI local · 2');
+      // Open themed model dropdown and verify discovered options are rendered cleanly
+      fireEvent.click(implModelSelect);
+      const implListbox = screen.getByRole('listbox');
+      const implOptionValues = Array.from(
+        implListbox.querySelectorAll<HTMLElement>('[role="option"]')
+      ).map((o) => o.getAttribute('data-value'));
+      expect(implOptionValues).toContain('anthropic/claude-opus-4-1');
+      expect(implOptionValues).toContain('openai/gpt-5');
 
       // Pick discovered model for implement
-      fireEvent.change(implModelSelect, { target: { value: 'anthropic/claude-opus-4-1' } });
+      const opusOpt = Array.from(
+        implListbox.querySelectorAll<HTMLElement>('[role="option"]')
+      ).find((o) => o.getAttribute('data-value') === 'anthropic/claude-opus-4-1');
+      fireEvent.mouseDown(opusOpt!);
 
       // Switch review stage to claude, pick Custom, and enter custom model ID
       const reviewCliSelect = screen.getByLabelText('review CLI');
-      fireEvent.change(reviewCliSelect, { target: { value: 'claude' } });
+      pickThemedOption(reviewCliSelect, 'claude');
       await waitFor(() => {
         expect(discoverSpy).toHaveBeenCalledWith('claude');
       });
-      const reviewModelSelect = screen.getByLabelText('review model') as HTMLSelectElement;
-      fireEvent.change(reviewModelSelect, { target: { value: '__custom_model__' } });
+      const reviewModelSelect = screen.getByLabelText('review model');
+      pickThemedOption(reviewModelSelect, '__custom_model__');
       const customInput = screen.getByPlaceholderText('modelo opcional (padrão da CLI)');
       fireEvent.change(customInput, { target: { value: 'claude-haiku-4-5' } });
 
@@ -1252,5 +1295,178 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(branchesAfter.branches.some((b) => b.name === newBranch)).toBe(true);
 
     dispatchSpy.mockRestore();
+  });
+
+  it('toggles models ON/OFF and adds custom models from + New Loop manager, reflecting immediately in themed dropdowns', async () => {
+    const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValue([
+      {
+        name: 'worker-reviewer',
+        source: 'preset',
+        description: 'Preset',
+        stages: [
+          {
+            id: 'implement',
+            role: 'worker',
+            edits: true,
+            verdict_gate: false,
+            default_model: 'pi:opencode-go/deepseek-v4.1-flash:high',
+          },
+          {
+            id: 'review',
+            role: 'reviewer',
+            edits: false,
+            verdict_gate: true,
+            default_model: 'claude:claude-sonnet-5-5',
+          },
+        ],
+      },
+    ]);
+    const inspectSpy = vi.spyOn(ipc, 'inspectLoopWorkflow').mockResolvedValue({
+      workflow: {
+        name: 'worker-reviewer',
+        source: 'preset',
+        description: 'Preset',
+        stages: [
+          {
+            id: 'implement',
+            role: 'worker',
+            edits: true,
+            verdict_gate: false,
+            default_model: 'pi:opencode-go/deepseek-v4.1-flash:high',
+          },
+          {
+            id: 'review',
+            role: 'reviewer',
+            edits: false,
+            verdict_gate: true,
+            default_model: 'claude:claude-sonnet-5-5',
+          },
+        ],
+      },
+      models_configured: true,
+      pending_confirmation: false,
+      warnings: [],
+      raw_models_output: '',
+    });
+    const discoverSpy = vi.spyOn(ipc, 'discoverProviderModels').mockImplementation(async (prov) => {
+      if (prov === 'pi') {
+        return {
+          provider: 'pi',
+          models: [
+            'pi:opencode-go/deepseek-v4.1-flash:high',
+            'pi:anthropic/claude-sonnet-4-5',
+          ],
+          source: 'config',
+          cli_available: true,
+          note: null,
+        };
+      }
+      if (prov === 'claude') {
+        return {
+          provider: 'claude',
+          models: ['claude-sonnet-5-5', 'sonnet', 'opus'],
+          source: 'config',
+          cli_available: true,
+          note: 'Claude CLI does not list models; loaded from tchelvis config.toml.',
+        };
+      }
+      return {
+        provider: prov,
+        models: ['opencode-go/deepseek-v4.1-flash'],
+        source: 'cli',
+        cli_available: true,
+        note: null,
+      };
+    });
+
+    try {
+      render(
+        React.createElement(LoopsPanel, {
+          params: {},
+          api: {} as never,
+          containerApi: {} as never,
+        })
+      );
+
+      fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
+      const implCli = await screen.findByLabelText('implement CLI');
+
+      // Switch implement to Pi -> configured tchelvis default model is natively selected (not Custom!)
+      pickThemedOption(implCli, 'pi');
+      const implModel = await screen.findByLabelText('implement model');
+      await waitFor(() => {
+        expect(implModel.getAttribute('data-value')).toBe(
+          'pi:opencode-go/deepseek-v4.1-flash:high'
+        );
+      });
+
+      // Open inline Models Manager from + New Loop header
+      fireEvent.click(screen.getByTestId('open-models-manager-btn'));
+      expect(await screen.findByTestId('loop-models-manager')).toBeTruthy();
+
+      // Toggle OFF pi:anthropic/claude-sonnet-4-5
+      const toggleBtn = await screen.findByTestId('toggle-model-pi:anthropic/claude-sonnet-4-5');
+      expect(toggleBtn.getAttribute('aria-checked')).toBe('true');
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn.getAttribute('aria-checked')).toBe('false');
+
+      // Switch to Claude tab, verify hint note, and add a custom model
+      fireEvent.click(screen.getByTestId('models-provider-tab-claude'));
+      expect(screen.getByTestId('models-claude-hint')).toBeTruthy();
+
+      const addInput = screen.getByTestId('models-manager-add-input');
+      fireEvent.change(addInput, { target: { value: 'claude-opus-4-6' } });
+      fireEvent.click(screen.getByTestId('models-manager-add-btn'));
+      expect(screen.getByTestId('toggle-model-claude-opus-4-6')).toBeTruthy();
+
+      // Return to + New Loop form (draft preserved)
+      fireEvent.click(screen.getByTestId('models-manager-back-btn'));
+
+      // Verify hidden pi model is no longer in the implement model dropdown
+      const implModelAfter = await screen.findByLabelText('implement model');
+      fireEvent.click(implModelAfter);
+      const piOptions = Array.from(
+        screen.getByRole('listbox').querySelectorAll<HTMLElement>('[role="option"]')
+      ).map((el) => el.getAttribute('data-value'));
+      expect(piOptions).toContain('pi:opencode-go/deepseek-v4.1-flash:high');
+      expect(piOptions).not.toContain('pi:anthropic/claude-sonnet-4-5');
+      // Close popover
+      fireEvent.click(implModelAfter);
+
+      // Switch review to claude and verify tchelvis default + custom model both appear
+      const reviewCli = screen.getByLabelText('review CLI');
+      pickThemedOption(reviewCli, 'claude');
+      const reviewModel = await screen.findByLabelText('review model');
+      fireEvent.click(reviewModel);
+      const claudeOptions = Array.from(
+        screen.getByRole('listbox').querySelectorAll<HTMLElement>('[role="option"]')
+      ).map((el) => el.getAttribute('data-value'));
+      expect(claudeOptions).toContain('claude-sonnet-5-5');
+      expect(claudeOptions).toContain('claude-opus-4-6');
+
+      // Verify localStorage persisted the disabled + custom model preferences
+      const stored = JSON.parse(
+        window.localStorage.getItem(LOOP_MODEL_PREFS_STORAGE_KEY) || '{}'
+      );
+      expect(stored.disabledModels?.pi).toContain('pi:anthropic/claude-sonnet-4-5');
+      expect(stored.customModels?.claude).toContain('claude-opus-4-6');
+    } finally {
+      listWfSpy.mockRestore();
+      inspectSpy.mockRestore();
+      discoverSpy.mockRestore();
+    }
+  });
+
+  it('exposes the shared Models visibility panel in SettingsModal Models tab', async () => {
+    render(React.createElement(SettingsModal, { open: true, onClose: () => {} }));
+
+    const modelsTab = screen.getByTestId('settings-tab-models');
+    fireEvent.click(modelsTab);
+
+    expect(await screen.findByTestId('loop-models-manager')).toBeTruthy();
+    expect(screen.getByTestId('models-provider-tab-pi')).toBeTruthy();
+    expect(screen.getByTestId('models-provider-tab-opencode')).toBeTruthy();
+    expect(screen.getByTestId('models-provider-tab-claude')).toBeTruthy();
+    expect(screen.getByTestId('models-provider-tab-agy')).toBeTruthy();
   });
 });

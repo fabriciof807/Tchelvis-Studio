@@ -22,7 +22,8 @@ use kanban::KanbanBoardCache;
 use preview::PreviewManager;
 use pty::PtyManager;
 use sidecar::{
-    create_pi_adapter, discover_provider_models as sidecar_discover_provider_models, list_lenses,
+    create_pi_adapter,
+    discover_provider_models_with_workspace as sidecar_discover_provider_models, list_lenses,
     publish_lens, read_lens_html, ControlSocket, DefaultTchelvisAdapter, PiSidecarAdapter,
     TchelvisAdapter,
 };
@@ -638,10 +639,15 @@ pub fn cmd_confirm_loop_models(state: &AppStateInner, workflow: String) -> Resul
 }
 
 pub fn cmd_discover_provider_models(
-    _state: &AppStateInner,
+    state: &AppStateInner,
     provider: String,
 ) -> Result<ProviderModelsDiscovery, String> {
-    sidecar_discover_provider_models(&provider)
+    let root = state
+        .workspace_root
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    sidecar_discover_provider_models(&provider, root.as_deref())
 }
 
 pub fn cmd_sync_tchelvis_loops(

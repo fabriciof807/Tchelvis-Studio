@@ -1938,6 +1938,7 @@ export const ipc = {
     }
     const catalogs: Record<StageProviderId, string[]> = {
       pi: [
+        'pi:opencode-go/deepseek-v4.1-flash:high',
         'pi:opencode-go/deepseek-v4.1-flash',
         'pi:opencode-go/hy4-flash-free',
         'pi:anthropic/claude-sonnet-4-5',
@@ -1948,6 +1949,7 @@ export const ipc = {
         'pi:openrouter/anthropic/claude-sonnet-4.5',
       ],
       claude: [
+        'claude-sonnet-5-5',
         'sonnet',
         'opus',
         'haiku',
@@ -1956,6 +1958,7 @@ export const ipc = {
         'claude-haiku-4-5',
       ],
       opencode: [
+        'opencode-go/deepseek-v4.1-flash',
         'anthropic/claude-sonnet-4-5',
         'anthropic/claude-haiku-4-5',
         'openai/gpt-5',
@@ -1975,9 +1978,12 @@ export const ipc = {
     return {
       provider,
       models: catalogs[provider] ?? [],
-      source: 'fallback',
+      source: provider === 'claude' ? 'config' : 'fallback',
       cli_available: true,
-      note: null,
+      note:
+        provider === 'claude'
+          ? 'Loaded from tchelvis config.toml defaults (Claude CLI has no models list command).'
+          : null,
     };
   },
 

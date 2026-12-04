@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ipc,
@@ -8,12 +8,21 @@ import {
   type LoopWorkflowInfo,
   type LoopWorkflowStageInfo,
   type PiSetupStatus,
-  type ProviderModelsDiscovery,
   type StageProviderId,
 } from '../types/ipc';
-import { useWorkspaceStore } from '../store/workspaceStore';
+import { useWorkspaceStore, type ProviderDiscoveryEntry } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { CloseIcon, RefreshIcon } from './Icons';
+import {
+  buildProviderCatalogEntries,
+  collectTchelvisWorkflowDefaults,
+  FALLBACK_GATE_MODEL,
+  FALLBACK_WORKER_MODEL,
+  STAGE_PROVIDER_IDS,
+  type CatalogModelSource,
+} from '../utils/loopModelCatalog';
+import { ArrowLeftIcon, CloseIcon, RefreshIcon, SlidersIcon } from './Icons';
+import { ThemedSelect, type ThemedSelectOption } from './ThemedSelect';
+import { LoopModelsManager } from './LoopModelsManager';
 
 type StageCliMode = 'default' | StageProviderId | 'custom';
 
@@ -24,15 +33,7 @@ interface StageModelSelection {
   customSpec: string;
 }
 
-interface ProviderDiscoveryEntry {
-  loading: boolean;
-  result: ProviderModelsDiscovery | null;
-  error: string | null;
-}
-
 const DEFAULT_WORKFLOW = 'worker-reviewer';
-const FALLBACK_WORKER_MODEL = 'pi:opencode-go/deepseek-v4.1-flash';
-const FALLBACK_GATE_MODEL = 'pi:opencode-go/hy4-flash-free';
 const CUSTOM_MODEL_OPTION = '__custom_model__';
 
 function isDiscoverableProvider(mode: StageCliMode): mode is StageProviderId {
@@ -61,46 +62,6 @@ export interface LoopCreateModalProps {
   onClose: () => void;
   onOpenCreateWorkflow?: () => void;
   onCreated: (run: LoopRunState) => void;
-}
-
-function collectPiModelOptions(
-  piSetup: PiSetupStatus | null,
-  discoveredPiModels: string[] = []
-): string[] {
-  const options: string[] = [];
-  const seen = new Set<string>();
-  const add = (val: string) => {
-    const trimmed = val.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    options.push(trimmed);
-  };
-
-  if (piSetup?.active_provider && piSetup.active_model) {
-    add(`pi:${piSetup.active_provider}/${piSetup.active_model}`);
-  }
-  if (piSetup?.active_provider) {
-    for (const m of piSetup.available_models ?? []) {
-      add(`pi:${piSetup.active_provider}/${m}`);
-    }
-  }
-  for (const m of discoveredPiModels) {
-    add(m.startsWith('pi:') ? m : `pi:${m}`);
-  }
-  const providers = piSetup?.providers ?? [];
-  const configuredFirst = [...providers].sort(
-    (a, b) => Number(Boolean(b.configured)) - Number(Boolean(a.configured))
-  );
-  for (const prov of configuredFirst) {
-    if (!prov.configured && piSetup?.configured_providers?.length) continue;
-    for (const m of prov.suggested_models ?? []) {
-      add(`pi:${prov.id}/${m}`);
-    }
-  }
-
-  add(FALLBACK_WORKER_MODEL);
-  add(FALLBACK_GATE_MODEL);
-  return options;
 }
 
 function buildInitialSelection(
@@ -181,6 +142,9 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const setPiSetupOpen = useWorkspaceStore((s) => s.setPiSetupOpen);
   const rightCollapsed = useWorkspaceStore((s) => s.rightCollapsed);
   const toggleRight = useWorkspaceStore((s) => s.toggleRight);
+  const loopModelPrefs = useWorkspaceStore((s) => s.loopModelPrefs);
+  const providerDiscovery = useWorkspaceStore((s) => s.providerDiscoveryCache);
+  const discoverModelsForProvider = useWorkspaceStore((s) => s.discoverProviderModels);
 
   const [workflow, setWorkflow] = useState<string>(initialWorkflow || DEFAULT_WORKFLOW);
   const [title, setTitle] = useState<string>(initialTitle ?? '');
@@ -195,9 +159,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [details, setDetails] = useState<LoopWorkflowDetails | null>(null);
   const [inspecting, setInspecting] = useState<boolean>(false);
   const [stageSelections, setStageSelections] = useState<Record<string, StageModelSelection>>({});
-  const [providerDiscovery, setProviderDiscovery] = useState<
-    Partial<Record<StageProviderId, ProviderDiscoveryEntry>>
-  >({});
+  const [modelsManagerProvider, setModelsManagerProvider] = useState<StageProviderId | null>(null);
   const [liveCheck, setLiveCheck] = useState<boolean>(false);
   const [checking, setChecking] = useState<boolean>(false);
   const [checkResult, setCheckResult] = useState<LoopCheckResult | null>(null);
@@ -211,68 +173,26 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const fromRefContainerRef = useRef<HTMLLabelElement | null>(null);
   const branchDropdownOpenRef = useRef(false);
   branchDropdownOpenRef.current = branchDropdownOpen;
+  const modelsManagerOpenRef = useRef(false);
+  modelsManagerOpenRef.current = modelsManagerProvider !== null;
   const inspectReqIdRef = useRef(0);
-  const discoveryReqIdRef = useRef<Record<StageProviderId, number>>({
-    pi: 0,
-    claude: 0,
-    agy: 0,
-    opencode: 0,
-  });
-  const discoveryStateRef = useRef<Partial<Record<StageProviderId, ProviderDiscoveryEntry>>>({});
-  discoveryStateRef.current = providerDiscovery;
-
-  const discoverModelsForProvider = useCallback(
-    async (provider: StageProviderId, force = false) => {
-      const existing = discoveryStateRef.current[provider];
-      if (!force && existing && (existing.loading || existing.result)) {
-        return;
-      }
-      const reqId = ++discoveryReqIdRef.current[provider];
-      setProviderDiscovery((prev) => ({
-        ...prev,
-        [provider]: {
-          loading: true,
-          result: prev[provider]?.result ?? null,
-          error: null,
-        },
-      }));
-      try {
-        const result = await ipc.discoverProviderModels(provider);
-        if (reqId !== discoveryReqIdRef.current[provider]) return;
-        setProviderDiscovery((prev) => ({
-          ...prev,
-          [provider]: {
-            loading: false,
-            result,
-            error: null,
-          },
-        }));
-      } catch (err) {
-        if (reqId !== discoveryReqIdRef.current[provider]) return;
-        setProviderDiscovery((prev) => ({
-          ...prev,
-          [provider]: {
-            loading: false,
-            result: prev[provider]?.result ?? null,
-            error: err instanceof Error ? err.message : String(err),
-          },
-        }));
-      }
-    },
-    []
-  );
 
   useEffect(() => {
     if (!open) return;
     setFeedbackMsg(null);
     setErrorMsg(null);
     setBranchDropdownOpen(false);
+    setModelsManagerProvider(null);
     incrementModalCount();
     void refreshGitBranches().catch(() => {});
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (branchDropdownOpenRef.current) {
           setBranchDropdownOpen(false);
+          return;
+        }
+        if (modelsManagerOpenRef.current) {
+          setModelsManagerProvider(null);
           return;
         }
         onCloseRef.current();
@@ -370,9 +290,47 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     }
   }, [open, stageSelections, discoverModelsForProvider]);
 
-  const piModelOptions = useMemo(
-    () => collectPiModelOptions(piSetupStatus, providerDiscovery.pi?.result?.models ?? []),
-    [piSetupStatus, providerDiscovery.pi?.result]
+  const matchedDetails = details?.workflow.name === workflow ? details : null;
+  const activeStages: LoopWorkflowStageInfo[] = useMemo(
+    () =>
+      matchedDetails?.workflow.stages ??
+      workflows.find((w) => w.name === workflow)?.stages ??
+      [],
+    [matchedDetails, workflows, workflow]
+  );
+
+  const activeStageDefaultSpecs = useMemo(
+    () => activeStages.map((stage) => stage.default_model),
+    [activeStages]
+  );
+
+  const tchelvisDefaultsByProvider = useMemo(
+    () => collectTchelvisWorkflowDefaults(workflows, activeStageDefaultSpecs),
+    [workflows, activeStageDefaultSpecs]
+  );
+
+  const catalogByProvider = useMemo(() => {
+    const map = {} as Record<StageProviderId, ReturnType<typeof buildProviderCatalogEntries>>;
+    for (const prov of STAGE_PROVIDER_IDS) {
+      map[prov] = buildProviderCatalogEntries({
+        provider: prov,
+        prefs: loopModelPrefs,
+        discovery: providerDiscovery[prov]?.result ?? null,
+        piSetup: prov === 'pi' ? piSetupStatus : null,
+        tchelvisDefaults: tchelvisDefaultsByProvider[prov],
+      });
+    }
+    return map;
+  }, [loopModelPrefs, providerDiscovery, piSetupStatus, tchelvisDefaultsByProvider]);
+
+  const enabledPiEntries = useMemo(
+    () => catalogByProvider.pi.filter((entry) => entry.enabled),
+    [catalogByProvider.pi]
+  );
+
+  const enabledPiIds = useMemo(
+    () => enabledPiEntries.map((entry) => entry.id),
+    [enabledPiEntries]
   );
 
   const sortedBranches = useMemo(() => {
@@ -418,11 +376,27 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
   if (!open) return null;
 
-  const matchedDetails = details?.workflow.name === workflow ? details : null;
-  const activeStages: LoopWorkflowStageInfo[] =
-    matchedDetails?.workflow.stages ??
-    workflows.find((w) => w.name === workflow)?.stages ??
-    [];
+  const formatCatalogHint = (source: CatalogModelSource): string | undefined => {
+    switch (source) {
+      case 'tchelvis':
+        return t('loops.manageModelsSourceTchelvis');
+      case 'custom':
+        return t('loops.manageModelsSourceCustom');
+      default:
+        return undefined;
+    }
+  };
+
+  const firstActiveProvider: StageProviderId = (() => {
+    for (const stage of activeStages) {
+      if (stage.role === 'command') continue;
+      const sel = stageSelections[stage.id];
+      if (sel && isDiscoverableProvider(sel.mode)) {
+        return sel.mode;
+      }
+    }
+    return 'pi';
+  })();
 
   const formatDiscoveryBadge = (entry: ProviderDiscoveryEntry | undefined): {
     label: string;
@@ -552,6 +526,11 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       ? workflows
       : [{ name: DEFAULT_WORKFLOW, source: 'preset', description: '' }];
 
+  const workflowSelectOptions: ThemedSelectOption[] = workflowList.map((wf) => ({
+    value: wf.name,
+    label: `${wf.name} [${wf.source}]`,
+  }));
+
   const modalNode = (
     <div
       className="lightbox-backdrop"
@@ -564,10 +543,22 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       <div className="settings-modal loop-modal" onClick={(e) => e.stopPropagation()}>
         <div className="lightbox-header">
           <div className="lightbox-title-group">
-            <span className="lightbox-title">+ {t('loops.newLoop')}</span>
+            {modelsManagerProvider ? (
+              <button
+                type="button"
+                className="btn-ghost-sm loop-models-back-btn"
+                data-testid="models-manager-back-btn"
+                onClick={() => setModelsManagerProvider(null)}
+              >
+                <ArrowLeftIcon size={13} />
+                <span>{t('loops.manageModelsBack')}</span>
+              </button>
+            ) : (
+              <span className="lightbox-title">+ {t('loops.newLoop')}</span>
+            )}
           </div>
           <div className="lightbox-actions">
-            {onOpenCreateWorkflow && (
+            {!modelsManagerProvider && onOpenCreateWorkflow && (
               <button
                 type="button"
                 className="btn-ghost-sm"
@@ -591,25 +582,33 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
           </div>
         </div>
 
+        {modelsManagerProvider ? (
+          <div className="settings-body">
+            <LoopModelsManager
+              initialProvider={modelsManagerProvider}
+              extraDefaultSpecs={activeStageDefaultSpecs}
+              compact
+            />
+          </div>
+        ) : (
         <form className="settings-body" onSubmit={(e) => void handleSubmit(e)}>
           {feedbackMsg && <div className="banner-info">{feedbackMsg}</div>}
           {errorMsg && <div className="banner-error">{errorMsg}</div>}
 
           <div className="loop-launcher-grid">
-            <label className="loop-field">
+            <div className="loop-field">
               <span>{t('loops.workflow')}</span>
-              <select
-                className="select-sm"
+              <ThemedSelect
+                ariaLabel={t('loops.workflow')}
+                testId="loop-workflow-select"
                 value={workflow}
-                onChange={(e) => setWorkflow(e.target.value)}
-              >
-                {workflowList.map((wf) => (
-                  <option key={wf.name} value={wf.name}>
-                    {wf.name} [{wf.source}]
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={workflowSelectOptions}
+                onChange={(nextWf) => setWorkflow(nextWf)}
+                searchable={workflowSelectOptions.length > 6}
+                searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
+                emptyLabel={t('loops.dropdownEmpty')}
+              />
+            </div>
 
             <label className="loop-field">
               <span>{t('loops.maxCycles')}</span>
@@ -649,7 +648,18 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
           <div className="loop-field">
             <div className="stage-models-section-header">
               <span>{t('loops.stageModelsTitle')}</span>
-              {inspecting && <span className="muted-text">{t('loops.stageModelsLoading')}</span>}
+              <div className="stage-models-header-actions">
+                {inspecting && <span className="muted-text">{t('loops.stageModelsLoading')}</span>}
+                <button
+                  type="button"
+                  className="btn-ghost-xs inline-icon-btn"
+                  data-testid="open-models-manager-btn"
+                  onClick={() => setModelsManagerProvider(firstActiveProvider)}
+                >
+                  <SlidersIcon size={12} />
+                  <span>{t('loops.manageModelsBtn')}</span>
+                </button>
+              </div>
             </div>
 
             {matchedDetails?.pending_confirmation && (
@@ -702,16 +712,70 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
                 const isCustomPi =
                   sel.mode === 'pi' &&
-                  (sel.piModel === CUSTOM_MODEL_OPTION || !piModelOptions.includes(sel.piModel));
+                  (sel.piModel === CUSTOM_MODEL_OPTION || !enabledPiIds.includes(sel.piModel));
 
-                const cliDiscoveredModels =
+                const enabledCliEntries =
                   sel.mode === 'claude' || sel.mode === 'agy' || sel.mode === 'opencode'
-                    ? discoveryEntry?.result?.models ?? []
+                    ? catalogByProvider[sel.mode].filter((entry) => entry.enabled)
                     : [];
+                const enabledCliIds = enabledCliEntries.map((entry) => entry.id);
                 const isCustomCli =
                   (sel.mode === 'claude' || sel.mode === 'agy' || sel.mode === 'opencode') &&
                   (sel.cliModel === CUSTOM_MODEL_OPTION ||
-                    (sel.cliModel !== '' && !cliDiscoveredModels.includes(sel.cliModel)));
+                    (sel.cliModel !== '' && !enabledCliIds.includes(sel.cliModel)));
+
+                const cliModeOptions: ThemedSelectOption[] = [
+                  ...(stage.default_model
+                    ? [{ value: 'default', label: t('loops.modelModeDefault') }]
+                    : []),
+                  { value: 'pi', label: t('loops.modelModePi') },
+                  { value: 'claude', label: 'Claude Code (claude)' },
+                  { value: 'agy', label: 'Antigravity (agy)' },
+                  { value: 'opencode', label: 'OpenCode (opencode)' },
+                  {
+                    value: 'custom',
+                    label: t('loops.modelModeCustom'),
+                    dividerBefore: true,
+                  },
+                ];
+
+                const piSelectOptions: ThemedSelectOption[] = [
+                  ...enabledPiEntries.map((entry) => ({
+                    value: entry.id,
+                    label: entry.id,
+                    hint: formatCatalogHint(entry.source),
+                    mono: true,
+                  })),
+                  {
+                    value: CUSTOM_MODEL_OPTION,
+                    label: t('loops.modelModeCustom'),
+                    mono: false,
+                    dividerBefore: enabledPiEntries.length > 0,
+                  },
+                ];
+
+                const cliSelectOptions: ThemedSelectOption[] =
+                  sel.mode === 'claude' || sel.mode === 'agy' || sel.mode === 'opencode'
+                    ? [
+                        {
+                          value: '',
+                          label: t('loops.cliDefaultModelOption', { cli: sel.mode }),
+                          mono: false,
+                        },
+                        ...enabledCliEntries.map((entry) => ({
+                          value: entry.id,
+                          label: entry.id,
+                          hint: formatCatalogHint(entry.source),
+                          mono: true,
+                        })),
+                        {
+                          value: CUSTOM_MODEL_OPTION,
+                          label: t('loops.modelModeCustom'),
+                          mono: false,
+                          dividerBefore: true,
+                        },
+                      ]
+                    : [];
 
                 return (
                   <div
@@ -755,60 +819,61 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                     </div>
 
                     <div className="stage-model-controls">
-                      <select
-                        className="select-sm"
-                        aria-label={`${stage.id} CLI`}
+                      <ThemedSelect
+                        ariaLabel={`${stage.id} CLI`}
+                        testId={`stage-cli-select-${stage.id}`}
                         value={sel.mode}
-                        onClick={() => {
+                        options={cliModeOptions}
+                        onOpen={() => {
                           if (isDiscoverableProvider(sel.mode)) {
                             void discoverModelsForProvider(sel.mode);
                           }
                         }}
-                        onFocus={() => {
-                          if (isDiscoverableProvider(sel.mode)) {
-                            void discoverModelsForProvider(sel.mode);
-                          }
-                        }}
-                        onChange={(e) => {
-                          const nextMode = e.target.value as StageCliMode;
-                          setStageSelections((prev) => ({
-                            ...prev,
-                            [stage.id]: {
-                              ...sel,
-                              mode: nextMode,
-                              cliModel:
-                                nextMode === 'claude' ||
-                                nextMode === 'agy' ||
-                                nextMode === 'opencode'
-                                  ? ''
-                                  : sel.cliModel,
-                            },
-                          }));
+                        onChange={(rawMode) => {
+                          const nextMode = rawMode as StageCliMode;
+                          setStageSelections((prev) => {
+                            const nextPiModel =
+                              nextMode === 'pi' &&
+                              sel.piModel !== CUSTOM_MODEL_OPTION &&
+                              !enabledPiIds.includes(sel.piModel) &&
+                              enabledPiIds.length > 0
+                                ? enabledPiIds[0]
+                                : sel.piModel;
+                            return {
+                              ...prev,
+                              [stage.id]: {
+                                ...sel,
+                                mode: nextMode,
+                                piModel: nextPiModel,
+                                cliModel:
+                                  nextMode === 'claude' ||
+                                  nextMode === 'agy' ||
+                                  nextMode === 'opencode'
+                                    ? ''
+                                    : sel.cliModel,
+                              },
+                            };
+                          });
                           if (isDiscoverableProvider(nextMode)) {
                             void discoverModelsForProvider(nextMode);
                           }
                         }}
-                      >
-                        {stage.default_model && (
-                          <option value="default">{t('loops.modelModeDefault')}</option>
-                        )}
-                        <option value="pi">{t('loops.modelModePi')}</option>
-                        <option value="claude">Claude Code (claude)</option>
-                        <option value="agy">Antigravity (agy)</option>
-                        <option value="opencode">OpenCode (opencode)</option>
-                        <option value="custom">{t('loops.modelModeCustom')}</option>
-                      </select>
+                      />
 
                       {sel.mode === 'pi' && (
                         <>
                           <div className="stage-model-picker-group">
-                            <select
-                              className="select-sm"
-                              aria-label={`${stage.id} model`}
+                            <ThemedSelect
+                              ariaLabel={`${stage.id} model`}
+                              testId={`stage-model-select-${stage.id}`}
                               value={isCustomPi ? CUSTOM_MODEL_OPTION : sel.piModel}
-                              onFocus={() => void discoverModelsForProvider('pi')}
-                              onChange={(e) => {
-                                const val = e.target.value;
+                              options={piSelectOptions}
+                              mono
+                              searchable
+                              searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
+                              emptyLabel={t('loops.dropdownEmpty')}
+                              onOpen={() => void discoverModelsForProvider('pi')}
+                              onChange={(val) => {
                                 setStageSelections((prev) => ({
                                   ...prev,
                                   [stage.id]: {
@@ -819,16 +884,13 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                                   },
                                 }));
                               }}
-                            >
-                              {piModelOptions.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
-                                </option>
-                              ))}
-                              <option value={CUSTOM_MODEL_OPTION}>
-                                {t('loops.modelModeCustom')}
-                              </option>
-                            </select>
+                              footerAction={{
+                                label: t('loops.manageModelsBtn'),
+                                icon: <SlidersIcon size={12} />,
+                                testId: `stage-manage-models-action-${stage.id}`,
+                                onClick: () => setModelsManagerProvider('pi'),
+                              }}
+                            />
                             <button
                               type="button"
                               className="btn-icon-xs"
@@ -837,7 +899,10 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                               title={t('loops.refreshModelsTooltip')}
                               aria-label={`${stage.id} ${t('loops.refreshModelsTooltip')}`}
                             >
-                              <RefreshIcon size={13} />
+                              <RefreshIcon
+                                size={13}
+                                className={discoveryEntry?.loading ? 'spin' : undefined}
+                              />
                             </button>
                           </div>
                           {isCustomPi && (
@@ -862,13 +927,19 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                         sel.mode === 'opencode') && (
                         <>
                           <div className="stage-model-picker-group">
-                            <select
-                              className="select-sm"
-                              aria-label={`${stage.id} model`}
+                            <ThemedSelect
+                              ariaLabel={`${stage.id} model`}
+                              testId={`stage-model-select-${stage.id}`}
                               value={isCustomCli ? CUSTOM_MODEL_OPTION : sel.cliModel}
-                              onFocus={() => void discoverModelsForProvider(sel.mode as StageProviderId)}
-                              onChange={(e) => {
-                                const val = e.target.value;
+                              options={cliSelectOptions}
+                              mono={sel.cliModel !== '' && !isCustomCli}
+                              searchable
+                              searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
+                              emptyLabel={t('loops.dropdownEmpty')}
+                              onOpen={() =>
+                                void discoverModelsForProvider(sel.mode as StageProviderId)
+                              }
+                              onChange={(val) => {
                                 setStageSelections((prev) => ({
                                   ...prev,
                                   [stage.id]: {
@@ -879,19 +950,14 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                                   },
                                 }));
                               }}
-                            >
-                              <option value="">
-                                {t('loops.cliDefaultModelOption', { cli: sel.mode })}
-                              </option>
-                              {cliDiscoveredModels.map((modelId) => (
-                                <option key={modelId} value={modelId}>
-                                  {modelId}
-                                </option>
-                              ))}
-                              <option value={CUSTOM_MODEL_OPTION}>
-                                {t('loops.modelModeCustom')}
-                              </option>
-                            </select>
+                              footerAction={{
+                                label: t('loops.manageModelsBtn'),
+                                icon: <SlidersIcon size={12} />,
+                                testId: `stage-manage-models-action-${stage.id}`,
+                                onClick: () =>
+                                  setModelsManagerProvider(sel.mode as StageProviderId),
+                              }}
+                            />
                             <button
                               type="button"
                               className="btn-icon-xs"
@@ -902,7 +968,10 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                               title={t('loops.refreshModelsTooltip')}
                               aria-label={`${stage.id} ${t('loops.refreshModelsTooltip')}`}
                             >
-                              <RefreshIcon size={13} />
+                              <RefreshIcon
+                                size={13}
+                                className={discoveryEntry?.loading ? 'spin' : undefined}
+                              />
                             </button>
                           </div>
                           {isCustomCli && (
@@ -1204,6 +1273,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
             </div>
           )}
         </form>
+        )}
       </div>
     </div>
   );

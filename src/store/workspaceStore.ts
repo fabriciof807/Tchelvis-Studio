@@ -26,6 +26,13 @@ import {
 } from '../chat/studioManual';
 import { detectProjectStackFromTree } from '../utils/detectProjectStack';
 import {
+  createEmptyLoopModelPrefs,
+  loadLoopModelPrefs,
+  normalizeModelIdForProvider,
+  saveLoopModelPrefs,
+  type LoopModelPrefs,
+} from '../utils/loopModelCatalog';
+import {
   DEFAULT_LOCAL_LLM_URLS,
   ipc,
   MCP_PRESET_TEMPLATES,
@@ -62,7 +69,9 @@ import {
   type PiToolCall,
   type PreviewStatus,
   type ProjectConfig,
+  type ProviderModelsDiscovery,
   type RecentWorkspace,
+  type StageProviderId,
   type TchelvisLoopSyncStatus,
   type UpdateChannel,
   type WorkspaceInfo,
@@ -155,6 +164,32 @@ interface WorkspaceState {
   localLlmProviders: LocalLlmProviderStatus[];
   localLlmProbing: boolean;
   pendingTerminalCommand: string | null;
+
+  // Loop Model Catalog & Visibility Preferences
+  loopModelPrefs: LoopModelPrefs;
+  providerDiscoveryCache: Partial<
+    Record<
+      StageProviderId,
+      { loading: boolean; result: ProviderModelsDiscovery | null; error: string | null }
+    >
+  >;
+  toggleLoopModelEnabled: (
+    provider: StageProviderId,
+    modelId: string,
+    enabled?: boolean
+  ) => void;
+  setLoopModelsEnabledBatch: (
+    provider: StageProviderId,
+    modelIds: string[],
+    enabled: boolean
+  ) => void;
+  addCustomLoopModel: (provider: StageProviderId, rawModelId: string) => string | null;
+  removeCustomLoopModel: (provider: StageProviderId, modelId: string) => void;
+  resetLoopModelPrefs: (provider?: StageProviderId) => void;
+  discoverProviderModels: (
+    provider: StageProviderId,
+    force?: boolean
+  ) => Promise<ProviderModelsDiscovery | null>;
 
   // UI Language, Theme & Update Channel
   locale: Locale;
@@ -843,6 +878,169 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   localLlmProviders: [],
   localLlmProbing: false,
   pendingTerminalCommand: null,
+
+  loopModelPrefs: loadLoopModelPrefs(),
+  providerDiscoveryCache: {},
+  toggleLoopModelEnabled: (provider, modelId, enabled) => {
+    const normalized = normalizeModelIdForProvider(provider, modelId);
+    if (!normalized) return;
+    set((state) => {
+      const prevList = state.loopModelPrefs.disabledModels[provider] ?? [];
+      const currentlyDisabled = prevList.includes(normalized);
+      const nextEnabled = enabled !== undefined ? enabled : currentlyDisabled;
+      const nextDisabled = nextEnabled
+        ? prevList.filter((m) => m !== normalized)
+        : currentlyDisabled
+          ? prevList
+          : [...prevList, normalized];
+      const nextPrefs: LoopModelPrefs = {
+        ...state.loopModelPrefs,
+        disabledModels: {
+          ...state.loopModelPrefs.disabledModels,
+          [provider]: nextDisabled,
+        },
+      };
+      saveLoopModelPrefs(nextPrefs);
+      return { loopModelPrefs: nextPrefs };
+    });
+  },
+  setLoopModelsEnabledBatch: (provider, modelIds, enabled) => {
+    const normalizedSet = new Set(
+      modelIds
+        .map((id) => normalizeModelIdForProvider(provider, id))
+        .filter((id) => Boolean(id) && id !== 'pi:')
+    );
+    if (normalizedSet.size === 0) return;
+    set((state) => {
+      const prevDisabled = new Set(state.loopModelPrefs.disabledModels[provider] ?? []);
+      if (enabled) {
+        for (const id of normalizedSet) {
+          prevDisabled.delete(id);
+        }
+      } else {
+        for (const id of normalizedSet) {
+          prevDisabled.add(id);
+        }
+      }
+      const nextPrefs: LoopModelPrefs = {
+        ...state.loopModelPrefs,
+        disabledModels: {
+          ...state.loopModelPrefs.disabledModels,
+          [provider]: Array.from(prevDisabled),
+        },
+      };
+      saveLoopModelPrefs(nextPrefs);
+      return { loopModelPrefs: nextPrefs };
+    });
+  },
+  addCustomLoopModel: (provider, rawModelId) => {
+    const normalized = normalizeModelIdForProvider(provider, rawModelId);
+    if (!normalized || normalized === 'pi:') return null;
+    set((state) => {
+      const prevCustom = state.loopModelPrefs.customModels[provider] ?? [];
+      const nextCustom = prevCustom.includes(normalized)
+        ? prevCustom
+        : [normalized, ...prevCustom];
+      const nextDisabled = (state.loopModelPrefs.disabledModels[provider] ?? []).filter(
+        (m) => m !== normalized
+      );
+      const nextPrefs: LoopModelPrefs = {
+        disabledModels: {
+          ...state.loopModelPrefs.disabledModels,
+          [provider]: nextDisabled,
+        },
+        customModels: {
+          ...state.loopModelPrefs.customModels,
+          [provider]: nextCustom,
+        },
+      };
+      saveLoopModelPrefs(nextPrefs);
+      return { loopModelPrefs: nextPrefs };
+    });
+    return normalized;
+  },
+  removeCustomLoopModel: (provider, modelId) => {
+    const normalized = normalizeModelIdForProvider(provider, modelId);
+    if (!normalized) return;
+    set((state) => {
+      const nextPrefs: LoopModelPrefs = {
+        disabledModels: {
+          ...state.loopModelPrefs.disabledModels,
+          [provider]: (state.loopModelPrefs.disabledModels[provider] ?? []).filter(
+            (m) => m !== normalized
+          ),
+        },
+        customModels: {
+          ...state.loopModelPrefs.customModels,
+          [provider]: (state.loopModelPrefs.customModels[provider] ?? []).filter(
+            (m) => m !== normalized
+          ),
+        },
+      };
+      saveLoopModelPrefs(nextPrefs);
+      return { loopModelPrefs: nextPrefs };
+    });
+  },
+  resetLoopModelPrefs: (provider) => {
+    set((state) => {
+      const nextPrefs: LoopModelPrefs = provider
+        ? {
+            disabledModels: {
+              ...state.loopModelPrefs.disabledModels,
+              [provider]: [],
+            },
+            customModels: {
+              ...state.loopModelPrefs.customModels,
+              [provider]: [],
+            },
+          }
+        : createEmptyLoopModelPrefs();
+      saveLoopModelPrefs(nextPrefs);
+      return { loopModelPrefs: nextPrefs };
+    });
+  },
+  discoverProviderModels: async (provider, force = false) => {
+    const existing = get().providerDiscoveryCache[provider];
+    if (!force && existing && (existing.loading || existing.result)) {
+      return existing.result;
+    }
+    set((state) => ({
+      providerDiscoveryCache: {
+        ...state.providerDiscoveryCache,
+        [provider]: {
+          loading: true,
+          result: state.providerDiscoveryCache[provider]?.result ?? null,
+          error: null,
+        },
+      },
+    }));
+    try {
+      const result = await ipc.discoverProviderModels(provider);
+      set((state) => ({
+        providerDiscoveryCache: {
+          ...state.providerDiscoveryCache,
+          [provider]: {
+            loading: false,
+            result,
+            error: null,
+          },
+        },
+      }));
+      return result;
+    } catch (err) {
+      set((state) => ({
+        providerDiscoveryCache: {
+          ...state.providerDiscoveryCache,
+          [provider]: {
+            loading: false,
+            result: state.providerDiscoveryCache[provider]?.result ?? null,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        },
+      }));
+      return null;
+    }
+  },
 
   locale: getInitialLocale(),
   setLocale: (locale) => {
