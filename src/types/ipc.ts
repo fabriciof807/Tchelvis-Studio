@@ -2238,6 +2238,24 @@ export const ipc = {
         : specMarkdown.slice(0, 120),
       resumed_from: null,
     };
+    const requestedRef = options?.from_ref?.trim();
+    if (requestedRef) {
+      if (/^-|\s|\.\.|@\{|[~^:?*[\]\\]/.test(requestedRef)) {
+        throw new Error(`invalid branch name '${requestedRef}'`);
+      }
+      const exists = mockBranches.some((b) => b.name === requestedRef);
+      const isHexCommit = /^[0-9a-f]{7,40}$/i.test(requestedRef);
+      if (!exists && !isHexCommit && requestedRef !== 'HEAD') {
+        const cur = mockBranches.find((b) => b.is_current);
+        mockBranches.push({
+          name: requestedRef,
+          is_current: false,
+          is_remote: false,
+          is_merged: true,
+          last_commit_short: cur?.last_commit_short ?? 'a1b2c3d',
+        });
+      }
+    }
     mockLoopRuns.unshift(run);
     return run;
   },

@@ -1182,4 +1182,75 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     checkSpy.mockRestore();
     sendChatSpy.mockRestore();
   });
+
+  it('provides branch autocomplete in LoopCreateModal and auto-creates missing branches on dispatch', async () => {
+    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop');
+
+    useWorkspaceStore.setState({
+      loopRuns: [],
+      gitBranches: {
+        is_git_repo: true,
+        current_branch: 'main',
+        is_detached: false,
+        dirty_files_count: 0,
+        branches: [
+          { name: 'main', is_current: true, is_remote: false, last_commit_short: '111aaaa' },
+          { name: 'feat/combat-ai', is_current: false, is_remote: false, last_commit_short: '222bbbb' },
+        ],
+      },
+    });
+
+    render(
+      React.createElement(LoopsPanel, {
+        params: {},
+        api: {} as never,
+        containerApi: {} as never,
+      })
+    );
+
+    fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
+    const fromRefInput = (await screen.findByTestId('loop-from-ref-input')) as HTMLInputElement;
+
+    // Focus opens autocomplete dropdown with existing branches
+    fireEvent.focus(fromRefInput);
+    expect(screen.getByTestId('loop-from-ref-dropdown')).toBeTruthy();
+    expect(screen.getByTestId('loop-from-ref-option-main')).toBeTruthy();
+
+    // Filter and pick an existing branch
+    fireEvent.change(fromRefInput, { target: { value: 'main' } });
+    fireEvent.mouseDown(screen.getByTestId('loop-from-ref-option-main'));
+    expect(fromRefInput.value).toBe('main');
+    expect(screen.queryByTestId('loop-from-ref-dropdown')).toBeNull();
+
+    // Invalid branch syntax shows error hint and prevents dispatch
+    fireEvent.change(fromRefInput, { target: { value: 'invalid branch' } });
+    expect(screen.getByTestId('loop-from-ref-invalid-hint')).toBeTruthy();
+
+    // Non-existent valid branch shows auto-create option & hint, then auto-creates on submit
+    const newBranch = 'feat/auto-created-loop-base';
+    fireEvent.change(fromRefInput, { target: { value: newBranch } });
+    expect(screen.getByTestId('loop-from-ref-create-option')).toBeTruthy();
+    expect(screen.getByTestId('loop-from-ref-autocreate-hint').textContent).toContain(newBranch);
+
+    const promptInput = screen.getByPlaceholderText('Descreva a tarefa em Markdown...');
+    fireEvent.change(promptInput, { target: { value: 'Criar boss arena na nova branch' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Iniciar Loop' }));
+
+    await waitFor(() => {
+      expect(dispatchSpy).toHaveBeenCalledWith(
+        'worker-reviewer',
+        'Criar boss arena na nova branch',
+        'Criar boss arena na nova branch',
+        expect.objectContaining({
+          from_head: false,
+          from_ref: newBranch,
+        })
+      );
+    });
+
+    const branchesAfter = await ipc.gitListBranches();
+    expect(branchesAfter.branches.some((b) => b.name === newBranch)).toBe(true);
+
+    dispatchSpy.mockRestore();
+  });
 });

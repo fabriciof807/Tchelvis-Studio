@@ -39,6 +39,18 @@ function isDiscoverableProvider(mode: StageCliMode): mode is StageProviderId {
   return mode === 'pi' || mode === 'claude' || mode === 'agy' || mode === 'opencode';
 }
 
+function isValidGitBranchName(name: string): boolean {
+  if (!name || name.length > 200 || name.trim() !== name) return false;
+  if (name === 'HEAD' || name === '@') return false;
+  if (/^[-./]/.test(name)) return false;
+  if (name.endsWith('/') || name.endsWith('.') || name.endsWith('.lock')) return false;
+  if (name.includes('..') || name.includes('//') || name.includes('@{') || name.includes('\\')) {
+    return false;
+  }
+  if (/[\s\u0000-\u001f\u007f~^:?*[\]]/.test(name)) return false;
+  return true;
+}
+
 export interface LoopCreateModalProps {
   open: boolean;
   workflows: LoopWorkflowInfo[];
@@ -161,6 +173,8 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 }) => {
   const { t } = useI18n();
   const piSetupStatus = useWorkspaceStore((s) => s.piSetupStatus);
+  const gitBranches = useWorkspaceStore((s) => s.gitBranches);
+  const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
   const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
@@ -174,6 +188,8 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [maxCycles, setMaxCycles] = useState<number>(3);
   const [fromHead, setFromHead] = useState<boolean>(!initialFromRef);
   const [fromRef, setFromRef] = useState<string>(initialFromRef ?? '');
+  const [branchDropdownOpen, setBranchDropdownOpen] = useState<boolean>(false);
+  const [branchHighlightIdx, setBranchHighlightIdx] = useState<number>(0);
   const [commitOnPass, setCommitOnPass] = useState<boolean>(false);
 
   const [details, setDetails] = useState<LoopWorkflowDetails | null>(null);
@@ -192,6 +208,9 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const fromRefContainerRef = useRef<HTMLLabelElement | null>(null);
+  const branchDropdownOpenRef = useRef(false);
+  branchDropdownOpenRef.current = branchDropdownOpen;
   const inspectReqIdRef = useRef(0);
   const discoveryReqIdRef = useRef<Record<StageProviderId, number>>({
     pi: 0,
@@ -247,9 +266,15 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     if (!open) return;
     setFeedbackMsg(null);
     setErrorMsg(null);
+    setBranchDropdownOpen(false);
     incrementModalCount();
+    void refreshGitBranches().catch(() => {});
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (branchDropdownOpenRef.current) {
+          setBranchDropdownOpen(false);
+          return;
+        }
         onCloseRef.current();
       }
     };
@@ -258,7 +283,21 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       decrementModalCount();
     };
-  }, [open, incrementModalCount, decrementModalCount]);
+  }, [open, incrementModalCount, decrementModalCount, refreshGitBranches]);
+
+  useEffect(() => {
+    if (!branchDropdownOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        fromRefContainerRef.current &&
+        !fromRefContainerRef.current.contains(e.target as Node)
+      ) {
+        setBranchDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [branchDropdownOpen]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -335,6 +374,47 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     () => collectPiModelOptions(piSetupStatus, providerDiscovery.pi?.result?.models ?? []),
     [piSetupStatus, providerDiscovery.pi?.result]
   );
+
+  const sortedBranches = useMemo(() => {
+    const raw = gitBranches?.branches ?? [];
+    const seen = new Set<string>();
+    const unique = raw.filter((b) => {
+      if (!b.name || seen.has(b.name)) return false;
+      seen.add(b.name);
+      return true;
+    });
+    return unique.sort((a, b) => {
+      if (a.is_remote !== b.is_remote) return a.is_remote ? 1 : -1;
+      if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [gitBranches]);
+
+  const trimmedFromRef = fromRef.trim();
+  const filteredBranches = useMemo(() => {
+    const q = trimmedFromRef.toLowerCase();
+    if (!q) return sortedBranches;
+    return sortedBranches.filter((b) => b.name.toLowerCase().includes(q));
+  }, [sortedBranches, trimmedFromRef]);
+
+  const exactBranchMatch = useMemo(
+    () => sortedBranches.some((b) => b.name === trimmedFromRef),
+    [sortedBranches, trimmedFromRef]
+  );
+
+  const isCommitLikeRef =
+    /^[0-9a-f]{7,40}$/i.test(trimmedFromRef) ||
+    trimmedFromRef === 'HEAD' ||
+    trimmedFromRef.startsWith('HEAD~') ||
+    trimmedFromRef.startsWith('HEAD^');
+
+  const isBranchSyntaxValid =
+    !trimmedFromRef || exactBranchMatch || isCommitLikeRef || isValidGitBranchName(trimmedFromRef);
+
+  const willAutoCreateBranch =
+    Boolean(trimmedFromRef) && !exactBranchMatch && !isCommitLikeRef && isBranchSyntaxValid;
+
+  const branchOptionCount = filteredBranches.length + (willAutoCreateBranch ? 1 : 0);
 
   if (!open) return null;
 
@@ -422,11 +502,16 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     e.preventDefault();
     const cleanSpec = specMarkdown.trim();
     if (!cleanSpec || dispatching) return;
+    const cleanFromRef = fromRef.trim();
+    if (cleanFromRef && !isBranchSyntaxValid) {
+      setErrorMsg(t('loops.fromRefInvalidBranch'));
+      return;
+    }
     const cleanTitle = title.trim() || cleanSpec.split('\n')[0]?.slice(0, 60) || workflow;
 
     setDispatching(true);
     setErrorMsg(null);
-    const cleanFromRef = fromRef.trim();
+    setBranchDropdownOpen(false);
     try {
       const run = await ipc.dispatchLoop(workflow, cleanTitle, cleanSpec, {
         use_overrides: buildUseOverrides(),
@@ -435,7 +520,10 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
         from_ref: cleanFromRef || null,
         ...(commitOnPass ? { commit_on_pass: true } : {}),
       });
-      await refreshLoopRuns().catch(() => {});
+      await Promise.all([
+        refreshLoopRuns().catch(() => {}),
+        cleanFromRef ? refreshGitBranches().catch(() => {}) : Promise.resolve(),
+      ]);
       setTitle('');
       setSpecMarkdown('');
       setFromRef('');
@@ -861,22 +949,158 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
             </div>
           </div>
 
-          <label className="loop-field">
+          <label
+            className="loop-field loop-branch-autocomplete"
+            ref={fromRefContainerRef}
+          >
             <span>{t('loops.fromRefLabel')}</span>
             <input
               type="text"
               className="loop-input-sm"
               data-testid="loop-from-ref-input"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded={branchDropdownOpen && branchOptionCount > 0}
+              aria-controls="loop-from-ref-listbox"
+              autoComplete="off"
               placeholder={t('loops.fromRefPlaceholder')}
               value={fromRef}
+              onFocus={() => {
+                setBranchDropdownOpen(true);
+                setBranchHighlightIdx(0);
+              }}
+              onClick={() => {
+                setBranchDropdownOpen(true);
+              }}
               onChange={(e) => {
                 const val = e.target.value;
                 setFromRef(val);
+                setBranchDropdownOpen(true);
+                setBranchHighlightIdx(0);
                 if (val.trim()) {
                   setFromHead(false);
                 }
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  if (!branchDropdownOpen) {
+                    setBranchDropdownOpen(true);
+                    setBranchHighlightIdx(0);
+                  } else if (branchOptionCount > 0) {
+                    setBranchHighlightIdx((prev) => (prev + 1) % branchOptionCount);
+                  }
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  if (!branchDropdownOpen) {
+                    setBranchDropdownOpen(true);
+                    setBranchHighlightIdx(Math.max(0, branchOptionCount - 1));
+                  } else if (branchOptionCount > 0) {
+                    setBranchHighlightIdx(
+                      (prev) => (prev - 1 + branchOptionCount) % branchOptionCount
+                    );
+                  }
+                } else if (e.key === 'Enter' && branchDropdownOpen && branchOptionCount > 0) {
+                  e.preventDefault();
+                  const clamped = Math.min(branchHighlightIdx, branchOptionCount - 1);
+                  if (clamped < filteredBranches.length) {
+                    const picked = filteredBranches[clamped];
+                    setFromRef(picked.name);
+                    setFromHead(false);
+                  } else if (willAutoCreateBranch) {
+                    setFromRef(trimmedFromRef);
+                    setFromHead(false);
+                  }
+                  setBranchDropdownOpen(false);
+                } else if (e.key === 'Escape' && branchDropdownOpen) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setBranchDropdownOpen(false);
+                } else if (e.key === 'Tab') {
+                  setBranchDropdownOpen(false);
+                }
+              }}
             />
+
+            {branchDropdownOpen && branchOptionCount > 0 && (
+              <div
+                id="loop-from-ref-listbox"
+                role="listbox"
+                className="loop-branch-dropdown"
+                data-testid="loop-from-ref-dropdown"
+              >
+                {filteredBranches.map((b, idx) => (
+                  <button
+                    key={b.name}
+                    type="button"
+                    role="option"
+                    aria-selected={branchHighlightIdx === idx}
+                    data-testid={`loop-from-ref-option-${b.name}`}
+                    className={`loop-branch-option ${branchHighlightIdx === idx ? 'is-active' : ''}`}
+                    onMouseEnter={() => setBranchHighlightIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setFromRef(b.name);
+                      setFromHead(false);
+                      setBranchDropdownOpen(false);
+                    }}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                  >
+                    <span className="loop-branch-option-main">
+                      <span className="loop-branch-option-name">{b.name}</span>
+                      {b.is_current && (
+                        <span className="stage-chip">{t('loops.fromRefCurrentTag')}</span>
+                      )}
+                      {b.is_remote && <span className="stage-chip">remote</span>}
+                    </span>
+                    {b.last_commit_short && (
+                      <code className="loop-branch-option-sha">{b.last_commit_short}</code>
+                    )}
+                  </button>
+                ))}
+
+                {willAutoCreateBranch && (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={branchHighlightIdx === filteredBranches.length}
+                    data-testid="loop-from-ref-create-option"
+                    className={`loop-branch-option loop-branch-option-create ${
+                      branchHighlightIdx === filteredBranches.length ? 'is-active' : ''
+                    }`}
+                    onMouseEnter={() => setBranchHighlightIdx(filteredBranches.length)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setFromRef(trimmedFromRef);
+                      setFromHead(false);
+                      setBranchDropdownOpen(false);
+                    }}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                  >
+                    <span className="loop-branch-option-main">
+                      <span>+ {t('loops.fromRefCreateOption', { branch: trimmedFromRef })}</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {willAutoCreateBranch && (
+              <span className="loop-branch-hint" data-testid="loop-from-ref-autocreate-hint">
+                + {t('loops.fromRefAutoCreateHint', { branch: trimmedFromRef })}
+              </span>
+            )}
+            {trimmedFromRef && !isBranchSyntaxValid && (
+              <span className="loop-branch-hint is-error" data-testid="loop-from-ref-invalid-hint">
+                {t('loops.fromRefInvalidBranch')}
+              </span>
+            )}
           </label>
 
           <div className="loop-launcher-footer">

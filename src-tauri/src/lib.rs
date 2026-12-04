@@ -1589,11 +1589,19 @@ mod desktop_ipc {
         spec_markdown: String,
         options: Option<DispatchLoopOptions>,
     ) -> Result<LoopRunState, String> {
+        let had_from_ref = options
+            .as_ref()
+            .and_then(|o| o.from_ref.as_deref())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
         let res = run_blocking(&state, move |s| {
             cmd_dispatch_loop(s, workflow, title, spec_markdown, options)
         })
         .await?;
         let _ = app.emit("loops://updated", ());
+        if had_from_ref {
+            let _ = app.emit("git://branch-changed", ());
+        }
         Ok(res)
     }
 

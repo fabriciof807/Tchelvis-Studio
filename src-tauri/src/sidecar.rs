@@ -3349,6 +3349,18 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         fs::write(&input_abs, final_spec.as_bytes())
             .map_err(|e| format!("failed to write loop spec: {e}"))?;
 
+        let normalized_from_ref = options
+            .from_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ref_val) = normalized_from_ref {
+            if ref_val.starts_with('-') || ref_val.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!("invalid from_ref '{ref_val}'"));
+            }
+            crate::git_ops::ensure_ref_or_create_branch(workspace_root, ref_val)?;
+        }
+
         if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
             let runs_dir = workspace_root.join(".loops/runs");
             let existing_runs = snapshot_run_dirs(&runs_dir);
@@ -3368,15 +3380,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 "--input-file".to_string(),
                 input_abs.to_string_lossy().to_string(),
             ];
-            if let Some(ref_val) = options
-                .from_ref
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if ref_val.starts_with('-') || ref_val.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    return Err(format!("invalid from_ref '{ref_val}'"));
-                }
+            if let Some(ref_val) = normalized_from_ref {
                 args.push("--from-ref".to_string());
                 args.push(ref_val.to_string());
             } else if options.from_head {

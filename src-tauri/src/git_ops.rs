@@ -570,6 +570,26 @@ pub fn create_branch(
     })
 }
 
+/// Ensures `ref_name` resolves to an existing commit in the repository; if it does not exist yet,
+/// validates it as a Git branch name and creates a new local branch at `HEAD` without switching
+/// the working tree. Returns `Ok(true)` if a new branch was created, `Ok(false)` otherwise.
+pub fn ensure_ref_or_create_branch(workspace_root: &Path, ref_name: &str) -> Result<bool, String> {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if run_git(workspace_root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Ok(false);
+    }
+    let commit_ref = format!("{trimmed}^{{commit}}");
+    if run_git(workspace_root, &["rev-parse", "--verify", "--quiet", &commit_ref]).is_ok() {
+        return Ok(false);
+    }
+    validate_branch_name(trimmed)?;
+    run_git(workspace_root, &["branch", trimmed, "HEAD"])?;
+    Ok(true)
+}
+
 /// Resolves the canonical integration target branch (`main`, `master`, configured default, or HEAD).
 pub fn resolve_merge_target_branch(
     workspace_root: &Path,
@@ -1423,5 +1443,20 @@ mod tests {
         let deleted_merged = delete_clean_branch(repo.path(), "feat/unmerged", "main").unwrap();
         assert!(deleted_merged.deleted);
         assert!(!branch_exists(repo.path(), "feat/unmerged"));
+    }
+
+    #[test]
+    fn ensure_ref_or_create_branch_creates_missing_branch_and_reuses_existing() {
+        let repo = init_temp_git_repo();
+        // Existing branch is reused without error
+        assert!(!ensure_ref_or_create_branch(repo.path(), "main").unwrap());
+        // Missing branch is automatically created at HEAD without switching current branch
+        assert!(ensure_ref_or_create_branch(repo.path(), "feat/auto-loop-base").unwrap());
+        assert!(branch_exists(repo.path(), "feat/auto-loop-base"));
+        assert_eq!(current_branch(repo.path()).unwrap().as_deref(), Some("main"));
+        // Second call sees it already exists
+        assert!(!ensure_ref_or_create_branch(repo.path(), "feat/auto-loop-base").unwrap());
+        // Invalid branch name returns an error
+        assert!(ensure_ref_or_create_branch(repo.path(), "bad branch name").is_err());
     }
 }
