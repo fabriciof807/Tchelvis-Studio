@@ -603,6 +603,24 @@ export interface GitSwitchBranchResult {
   message: string;
 }
 
+export interface GitBranchFileChange {
+  status: string;
+  path: string;
+}
+
+export interface GitBranchDiffResult {
+  branch: string;
+  base_branch: string;
+  is_current: boolean;
+  ahead_count: number;
+  behind_count: number;
+  uncommitted_count: number;
+  commits: string[];
+  files: GitBranchFileChange[];
+  diff: string;
+  truncated: boolean;
+}
+
 export type KanbanPriority = 'low' | 'medium' | 'high' | 'urgent';
 
 export interface KanbanColumn {
@@ -2460,6 +2478,32 @@ export const ipc = {
     };
   },
 
+  async previewStartBranch(branchName: string): Promise<PreviewStatus> {
+    if (isTauriEnv()) {
+      return invoke<PreviewStatus>('preview_start_branch', { branchName });
+    }
+    const clean = validateMockBranchName(branchName);
+    const exists = mockBranches.some((b) => b.name === clean);
+    if (!exists) {
+      throw new Error(`Branch '${clean}' not found`);
+    }
+    const isCurrent = clean === mockCurrentBranch;
+    const wtPath = isCurrent ? null : `.hub/branch-preview`;
+    mockPreviewRunning = true;
+    return {
+      running: true,
+      mode: isCurrent ? 'main' : 'staging',
+      engine: 'web',
+      url: 'about:blank',
+      pid: 99998,
+      worktree_path: wtPath,
+      compositor_available: false,
+      can_capture: true,
+      degraded_reason: `Modo navegador (mock na branch ${clean})`,
+      logs: [`[preview] Servidor mock iniciado na branch ${clean}`],
+    };
+  },
+
   async previewStop(): Promise<void> {
     if (isTauriEnv()) {
       return invoke<void>('preview_stop');
@@ -2583,6 +2627,93 @@ export const ipc = {
       current_branch: clean,
       created: true,
       message: `Created and switched to branch '${clean}' (mock).`,
+    };
+  },
+
+  async gitDiffBranch(branchName: string): Promise<GitBranchDiffResult> {
+    if (isTauriEnv()) {
+      return invoke<GitBranchDiffResult>('git_diff_branch', { branchName });
+    }
+    const clean = validateMockBranchName(branchName);
+    const exists = mockBranches.some((b) => b.name === clean);
+    if (!exists) {
+      throw new Error(`Branch '${clean}' not found`);
+    }
+    const baseBranch = mockBranches.some((b) => b.name === 'main')
+      ? 'main'
+      : mockBranches[0]?.name ?? 'main';
+    const isSame = clean === baseBranch;
+    return {
+      branch: clean,
+      base_branch: baseBranch,
+      is_current: clean === mockCurrentBranch,
+      ahead_count: isSame ? 0 : 2,
+      behind_count: 0,
+      uncommitted_count: 0,
+      commits: isSame
+        ? []
+        : [
+            `d4e5f6a feat(${clean}): tune gameplay feel & visuals`,
+            `9b8c7d6 refactor(${clean}): update scene setup`,
+          ],
+      files: isSame
+        ? []
+        : [
+            { status: 'M', path: 'data/heat-config.json' },
+            { status: 'A', path: `game/src/${clean.replace(/[^a-zA-Z0-9_-]/g, '_')}.ts` },
+          ],
+      diff: isSame
+        ? ''
+        : [
+            `diff --git a/data/heat-config.json b/data/heat-config.json`,
+            `--- a/data/heat-config.json`,
+            `+++ b/data/heat-config.json`,
+            `@@ -1,4 +1,4 @@`,
+            ` {`,
+            `-  "dashHeatCost": 14,`,
+            `+  "dashHeatCost": 10,`,
+            `   "maxHeat": 100`,
+            ` }`,
+          ].join('\n'),
+      truncated: false,
+    };
+  },
+
+  async gitCheckBranchMerge(branchName: string): Promise<GitMergeCheckResult> {
+    if (isTauriEnv()) {
+      return invoke<GitMergeCheckResult>('git_check_branch_merge', { branchName });
+    }
+    const clean = validateMockBranchName(branchName);
+    if (clean === 'main') {
+      throw new Error("cannot merge branch 'main' into itself");
+    }
+    return {
+      can_merge: true,
+      can_merge_cleanly: true,
+      dirty_files: [],
+      colliding_files: [],
+      conflicting_dirty_files: [],
+      requires_stash: false,
+      worktree_path: null,
+      branch: clean,
+    };
+  },
+
+  async gitMergeBranch(branchName: string, stashDirty: boolean): Promise<GitMergeResult> {
+    if (isTauriEnv()) {
+      return invoke<GitMergeResult>('git_merge_branch', { branchName, stashDirty });
+    }
+    const clean = validateMockBranchName(branchName);
+    if (clean === 'main') {
+      throw new Error("cannot merge branch 'main' into itself");
+    }
+    mockCurrentBranch = 'main';
+    mockBranches = mockBranches.map((b) => ({ ...b, is_current: b.name === 'main' }));
+    emitMockEvent('git://branch-changed', 'main');
+    return {
+      merged: true,
+      stashed: stashDirty,
+      message: `Merged '${clean}' into 'main' (mock).`,
     };
   },
 
@@ -3341,12 +3472,20 @@ export const ipc = {
     };
   },
 
-  async runNativeProjectCommand(command: string, engine: string): Promise<NativeRunResult> {
+  async runNativeProjectCommand(
+    command: string,
+    engine: string,
+    branchName?: string | null
+  ): Promise<NativeRunResult> {
     const cleanCmd = command.trim();
+    const cleanBranch = branchName?.trim() || null;
     const started = Date.now();
     if (isTauriEnv()) {
       try {
-        return await invoke<NativeRunResult>('run_project_command', { command: cleanCmd });
+        return await invoke<NativeRunResult>('run_project_command', {
+          command: cleanCmd,
+          branchName: cleanBranch,
+        });
       } catch {
         // fallback structured log when running in preview mode
       }
@@ -3362,6 +3501,9 @@ export const ipc = {
     }
     const profile = getEngineProfile(engine);
     const logs: Array<{ level: ConsoleLogLevel; line: string }> = [
+      ...(cleanBranch
+        ? [{ level: 'info' as ConsoleLogLevel, line: `[branch: ${cleanBranch}] Executando no worktree da branch` }]
+        : []),
       { level: 'info', line: `$ ${cleanCmd}` },
       { level: 'info', line: `[runner] Perfil ${profile.label} (${profile.language}) · entrada ${profile.entryFile}` },
     ];

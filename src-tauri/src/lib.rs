@@ -34,13 +34,14 @@ use std::time::{Duration, SystemTime};
 use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
-    FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchListResult, GitSwitchBranchResult,
-    GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopInspectResult,
-    LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult,
-    MergeResult, NativeRunLogLine, NativeRunResult, PiAuthCheckResult, PiConfigureProviderRequest,
-    PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig, ProviderModelsDiscovery,
-    RecentWorkspace, ResumeLoopOptions, TchelvisLoopSyncStatus, UpdateApplyResult,
-    UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo, WriteMarkdownResult,
+    FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchDiffResult, GitBranchListResult,
+    GitSwitchBranchResult, GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult,
+    LoopInspectResult, LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload,
+    MergeCheckResult, MergeResult, NativeRunLogLine, NativeRunResult, PiAuthCheckResult,
+    PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
+    ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions, TchelvisLoopSyncStatus,
+    UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo,
+    WriteMarkdownResult,
 };
 #[cfg(feature = "desktop")]
 use types::{LocalLlmChatRequest, LocalLlmChatResponse, LocalLlmProviderStatus};
@@ -346,6 +347,7 @@ pub fn cmd_detect_project_stack(
 pub fn cmd_run_project_command(
     state: &AppStateInner,
     command: String,
+    branch_name: Option<String>,
 ) -> Result<NativeRunResult, String> {
     let root = state.active_root()?;
     let clean = command.trim().to_string();
@@ -362,17 +364,36 @@ pub fn cmd_run_project_command(
         });
     }
 
+    let trimmed_branch = branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(String::from);
+
+    let run_dir = if let Some(ref br) = trimmed_branch {
+        let (dir, _) = git_ops::prepare_branch_preview_worktree(&root, br)?;
+        dir
+    } else {
+        root.clone()
+    };
+
     let started = std::time::Instant::now();
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(&clean)
-        .current_dir(&root)
+        .current_dir(&run_dir)
         .output()
         .map_err(|e| format!("failed to execute `{clean}`: {e}"))?;
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code = output.status.code().unwrap_or(1);
     let mut logs = Vec::new();
+    if let Some(ref br) = trimmed_branch {
+        logs.push(NativeRunLogLine {
+            level: "info".to_string(),
+            line: format!("[branch: {br}] cwd: {}", run_dir.display()),
+        });
+    }
     logs.push(NativeRunLogLine {
         level: "info".to_string(),
         line: format!("$ {clean}"),
@@ -965,6 +986,24 @@ pub fn cmd_preview_start(
     run_preview_start(params, mode, worktree_path)
 }
 
+pub fn cmd_preview_start_branch(
+    state: &AppStateInner,
+    branch_name: String,
+) -> Result<PreviewStatus, String> {
+    let params = collect_preview_start_params(state)?;
+    let (target_dir, is_worktree) =
+        git_ops::prepare_branch_preview_worktree(&params.root, &branch_name)?;
+    if is_worktree {
+        run_preview_start(
+            params,
+            "staging".to_string(),
+            Some(target_dir.to_string_lossy().to_string()),
+        )
+    } else {
+        run_preview_start(params, "main".to_string(), None)
+    }
+}
+
 pub fn cmd_preview_stop(state: &AppStateInner) -> Result<(), String> {
     let mut pm = state
         .preview_manager
@@ -1037,6 +1076,35 @@ pub fn cmd_git_create_branch(
         pm.stop();
     }
     git_ops::create_branch(&root, &branch_name, from_ref.as_deref())
+}
+
+pub fn cmd_git_diff_branch(
+    state: &AppStateInner,
+    branch_name: String,
+) -> Result<GitBranchDiffResult, String> {
+    let root = state.active_root()?;
+    git_ops::diff_branch(&root, &branch_name, &state.default_branch())
+}
+
+pub fn cmd_git_check_branch_merge(
+    state: &AppStateInner,
+    branch_name: String,
+) -> Result<MergeCheckResult, String> {
+    let root = state.active_root()?;
+    git_ops::check_branch_merge(&root, &branch_name, &state.default_branch())
+}
+
+pub fn cmd_git_merge_branch(
+    state: &AppStateInner,
+    branch_name: String,
+    stash_dirty: bool,
+) -> Result<MergeResult, String> {
+    let root = state.active_root()?;
+    if let Ok(mut pm) = state.preview_manager.lock() {
+        pm.stop();
+    }
+    let _ = git_ops::cleanup_branch_preview_worktree(&root);
+    git_ops::merge_branch(&root, &branch_name, &state.default_branch(), stash_dirty)
 }
 
 pub fn cmd_git_list_orphan_worktrees(state: &AppStateInner) -> Result<Vec<String>, String> {
@@ -1598,6 +1666,29 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn preview_start_branch(
+        state: State<'_, AppState>,
+        branch_name: String,
+    ) -> Result<PreviewStatus, String> {
+        let params = collect_preview_start_params(&state)?;
+        tokio::task::spawn_blocking(move || {
+            let (target_dir, is_worktree) =
+                git_ops::prepare_branch_preview_worktree(&params.root, &branch_name)?;
+            if is_worktree {
+                run_preview_start(
+                    params,
+                    "staging".to_string(),
+                    Some(target_dir.to_string_lossy().to_string()),
+                )
+            } else {
+                run_preview_start(params, "main".to_string(), None)
+            }
+        })
+        .await
+        .map_err(|e| format!("preview_start_branch task failed: {e}"))?
+    }
+
+    #[tauri::command]
     pub async fn preview_stop(state: State<'_, AppState>) -> Result<(), String> {
         let pm = Arc::clone(&state.preview_manager);
         tokio::task::spawn_blocking(move || {
@@ -2046,6 +2137,39 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn git_diff_branch(
+        state: State<'_, AppState>,
+        branch_name: String,
+    ) -> Result<GitBranchDiffResult, String> {
+        run_blocking(&state, move |s| cmd_git_diff_branch(s, branch_name)).await
+    }
+
+    #[tauri::command]
+    pub async fn git_check_branch_merge(
+        state: State<'_, AppState>,
+        branch_name: String,
+    ) -> Result<MergeCheckResult, String> {
+        run_blocking(&state, move |s| cmd_git_check_branch_merge(s, branch_name)).await
+    }
+
+    #[tauri::command]
+    pub async fn git_merge_branch(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        branch_name: String,
+        stash_dirty: bool,
+    ) -> Result<MergeResult, String> {
+        let res = run_blocking(&state, move |s| {
+            cmd_git_merge_branch(s, branch_name, stash_dirty)
+        })
+        .await?;
+        if res.merged {
+            let _ = app.emit("git://branch-changed", "main");
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
     pub async fn detect_project_stack(
         state: State<'_, AppState>,
         persist: Option<bool>,
@@ -2058,8 +2182,12 @@ mod desktop_ipc {
     pub async fn run_project_command(
         state: State<'_, AppState>,
         command: String,
+        branch_name: Option<String>,
     ) -> Result<NativeRunResult, String> {
-        run_blocking(&state, move |s| cmd_run_project_command(s, command)).await
+        run_blocking(&state, move |s| {
+            cmd_run_project_command(s, command, branch_name)
+        })
+        .await
     }
 
     pub fn run_desktop(global_config: GlobalConfig) {
@@ -2132,6 +2260,7 @@ mod desktop_ipc {
                 resume_loop,
                 stop_loop,
                 preview_start,
+                preview_start_branch,
                 preview_stop,
                 preview_capture,
                 git_check_worktree_merge,
@@ -2168,6 +2297,9 @@ mod desktop_ipc {
                 git_list_branches,
                 git_switch_branch,
                 git_create_branch,
+                git_diff_branch,
+                git_check_branch_merge,
+                git_merge_branch,
             ])
             .run(tauri::generate_context!())
             .expect("error while running Game Dev Hub");

@@ -1,7 +1,7 @@
 use crate::fs_watcher::parse_loop_run_state;
 use crate::types::{
-    GitBranchInfo, GitBranchListResult, GitSwitchBranchResult, LoopRunState, MergeCheckResult,
-    MergeResult,
+    GitBranchDiffResult, GitBranchFileChange, GitBranchInfo, GitBranchListResult,
+    GitSwitchBranchResult, LoopRunState, MergeCheckResult, MergeResult,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -281,11 +281,21 @@ pub fn list_orphan_worktrees(workspace_root: &Path) -> Result<Vec<String>, Strin
         .to_string_lossy()
         .to_string();
 
+    let preview_wt = workspace_root.join(".hub/branch-preview");
+    let canonical_preview_wt = fs::canonicalize(&preview_wt)
+        .unwrap_or_else(|_| preview_wt.clone())
+        .to_string_lossy()
+        .to_string();
+
     let mut orphans = Vec::new();
     for line in out.lines() {
         if let Some(wt_path) = line.strip_prefix("worktree ") {
             let trimmed = wt_path.trim();
-            if trimmed != canonical_root && trimmed != workspace_root.to_string_lossy() {
+            if trimmed != canonical_root
+                && trimmed != workspace_root.to_string_lossy()
+                && trimmed != canonical_preview_wt
+                && trimmed != preview_wt.to_string_lossy()
+            {
                 orphans.push(trimmed.to_string());
             }
         }
@@ -505,6 +515,371 @@ pub fn create_branch(
     })
 }
 
+/// Resolves the canonical integration target branch (`main`, `master`, configured default, or HEAD).
+pub fn resolve_merge_target_branch(
+    workspace_root: &Path,
+    configured_default: &str,
+) -> Result<String, String> {
+    let trimmed = configured_default.trim();
+    if !trimmed.is_empty() && branch_exists(workspace_root, trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    if branch_exists(workspace_root, "main") {
+        return Ok("main".to_string());
+    }
+    if branch_exists(workspace_root, "master") {
+        return Ok("master".to_string());
+    }
+    resolve_default_branch(workspace_root, configured_default)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+    if input.len() <= max_bytes {
+        return (input.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    (input[..end].to_string(), true)
+}
+
+fn parse_name_status_lines(raw: &str) -> Vec<GitBranchFileChange> {
+    let mut files = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let status_raw = parts.next().unwrap_or("M").trim();
+        let first_path = parts.next().unwrap_or("").trim();
+        let second_path = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        if first_path.is_empty() {
+            continue;
+        }
+        let status = status_raw.chars().next().unwrap_or('M').to_string();
+        let path = match second_path {
+            Some(new_path) => format!("{first_path} -> {new_path}"),
+            None => first_path.to_string(),
+        };
+        files.push(GitBranchFileChange { status, path });
+    }
+    files
+}
+
+/// Computes commits, changed files, and unified diff for `branch_name` relative to `base_branch`
+/// (typically `main`). When inspecting the currently checked-out branch, uncommitted working-tree
+/// changes are also included so users can review everything before playtesting or merging.
+pub fn diff_branch(
+    workspace_root: &Path,
+    branch_name: &str,
+    default_branch: &str,
+) -> Result<GitBranchDiffResult, String> {
+    validate_branch_name(branch_name)?;
+    if !branch_exists(workspace_root, branch_name) {
+        return Err(format!("branch '{branch_name}' does not exist"));
+    }
+
+    let base_branch = resolve_merge_target_branch(workspace_root, default_branch)?;
+    let cur = current_branch(workspace_root)?;
+    let is_current = cur.as_deref() == Some(branch_name);
+
+    let mut ahead_count = 0usize;
+    let mut behind_count = 0usize;
+    let mut commits = Vec::new();
+    let mut files = Vec::new();
+    let mut diff_combined = String::new();
+
+    if branch_name != base_branch {
+        let rev_range = format!("{base_branch}...{branch_name}");
+        if let Ok(counts_raw) =
+            run_git(workspace_root, &["rev-list", "--left-right", "--count", &rev_range])
+        {
+            let mut nums = counts_raw.split_whitespace();
+            behind_count = nums.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            ahead_count = nums.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        }
+
+        let log_range = format!("{base_branch}..{branch_name}");
+        if let Ok(log_raw) = run_git(workspace_root, &["log", "--oneline", "-n", "50", &log_range])
+        {
+            commits = log_raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+        }
+
+        let name_status_raw =
+            run_git(workspace_root, &["diff", "--name-status", &rev_range]).unwrap_or_default();
+        files = parse_name_status_lines(&name_status_raw);
+
+        diff_combined =
+            run_git(workspace_root, &["diff", "--no-color", &rev_range]).unwrap_or_default();
+    }
+
+    let mut uncommitted_count = 0usize;
+    if is_current {
+        let dirty = list_dirty_files(workspace_root).unwrap_or_default();
+        uncommitted_count = dirty.len();
+        if uncommitted_count > 0 {
+            let mut existing_paths: HashSet<String> =
+                files.iter().map(|f| f.path.clone()).collect();
+            for path in &dirty {
+                if existing_paths.insert(path.clone()) {
+                    files.push(GitBranchFileChange {
+                        status: "W".to_string(),
+                        path: path.clone(),
+                    });
+                }
+            }
+            let wt_diff = run_git(workspace_root, &["diff", "--no-color", "HEAD"])
+                .unwrap_or_default();
+            if !wt_diff.trim().is_empty() {
+                if !diff_combined.trim().is_empty() {
+                    diff_combined.push_str("\n# --- Uncommitted working tree changes ---\n");
+                }
+                diff_combined.push_str(&wt_diff);
+            }
+        }
+    }
+
+    const MAX_DIFF_BYTES: usize = 180_000;
+    let (diff, truncated) = truncate_utf8(&diff_combined, MAX_DIFF_BYTES);
+
+    Ok(GitBranchDiffResult {
+        branch: branch_name.to_string(),
+        base_branch,
+        is_current,
+        ahead_count,
+        behind_count,
+        uncommitted_count,
+        commits,
+        files,
+        diff,
+        truncated,
+    })
+}
+
+/// Checks whether `source_branch` can be merged cleanly into `target_default` without
+/// colliding with uncommitted working-tree files.
+pub fn check_branch_merge(
+    workspace_root: &Path,
+    source_branch: &str,
+    default_branch: &str,
+) -> Result<MergeCheckResult, String> {
+    validate_branch_name(source_branch)?;
+    if !branch_exists(workspace_root, source_branch) {
+        return Err(format!("branch '{source_branch}' does not exist"));
+    }
+
+    let target_default = resolve_merge_target_branch(workspace_root, default_branch)?;
+    if source_branch == target_default {
+        return Err(format!(
+            "cannot merge branch '{source_branch}' into itself"
+        ));
+    }
+
+    let mut affected: HashSet<String> = HashSet::new();
+    let merge_range = format!("{target_default}...{source_branch}");
+    if let Ok(changed_out) = run_git(workspace_root, &["diff", "--name-only", &merge_range]) {
+        for l in changed_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            affected.insert(l.to_string());
+        }
+    }
+
+    // If we also need to switch branches to `target_default`, include files that differ
+    // between current HEAD and `target_default` so `git checkout` won't fail unexpectedly.
+    let cur = current_branch(workspace_root)?;
+    if cur.as_deref() != Some(target_default.as_str()) {
+        if let Ok(switch_diff) =
+            run_git(workspace_root, &["diff", "--name-only", &target_default, "HEAD"])
+        {
+            for l in switch_diff.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                affected.insert(l.to_string());
+            }
+        }
+    }
+
+    let dirty_files = list_dirty_files(workspace_root)?;
+    let colliding: Vec<String> = dirty_files
+        .iter()
+        .filter(|f| affected.contains(*f))
+        .cloned()
+        .collect();
+    let can_merge = colliding.is_empty();
+
+    Ok(MergeCheckResult {
+        can_merge,
+        can_merge_cleanly: can_merge,
+        dirty_files,
+        colliding_files: colliding.clone(),
+        conflicting_dirty_files: colliding,
+        requires_stash: !can_merge,
+        worktree_path: None,
+        branch: source_branch.to_string(),
+    })
+}
+
+/// Merges `source_branch` into the resolved default branch (`main` / `master`),
+/// optionally auto-stashing dirty files before checkout/merge and restoring them afterward.
+pub fn merge_branch(
+    workspace_root: &Path,
+    source_branch: &str,
+    default_branch: &str,
+    stash_dirty: bool,
+) -> Result<MergeResult, String> {
+    let target_default = resolve_merge_target_branch(workspace_root, default_branch)?;
+    let check = check_branch_merge(workspace_root, source_branch, &target_default)?;
+    if !check.can_merge && !stash_dirty {
+        return Ok(MergeResult {
+            merged: false,
+            stashed: false,
+            cleaned_worktree: false,
+            message: format!(
+                "Aborted merge due to dirty file collision: {}",
+                check.conflicting_dirty_files.join(", ")
+            ),
+        });
+    }
+
+    let previous_branch = current_branch(workspace_root)?;
+    let mut stashed = false;
+    if !check.can_merge && stash_dirty {
+        let msg = format!("game-hub auto-stash before merge {source_branch}");
+        run_git(workspace_root, &["stash", "push", "-u", "-m", &msg])?;
+        stashed = true;
+    }
+
+    if previous_branch.as_deref() != Some(target_default.as_str()) {
+        if let Err(checkout_err) = run_git(workspace_root, &["checkout", &target_default]) {
+            if stashed {
+                let _ = run_git(workspace_root, &["stash", "pop"]);
+            }
+            return Err(format!(
+                "failed to switch to '{target_default}' before merge: {checkout_err}"
+            ));
+        }
+    }
+
+    let merge_msg = format!("Merge branch '{source_branch}' into {target_default}");
+    if let Err(err) = run_git(
+        workspace_root,
+        &["merge", "--no-ff", source_branch, "-m", &merge_msg],
+    ) {
+        let _ = run_git(workspace_root, &["merge", "--abort"]);
+        if let Some(prev) = previous_branch.as_deref() {
+            if prev != target_default {
+                let _ = run_git(workspace_root, &["checkout", prev]);
+            }
+        }
+        if stashed {
+            let _ = run_git(workspace_root, &["stash", "pop"]);
+        }
+        return Err(format!("merge failed (branch preserved): {err}"));
+    }
+
+    let mut extra = String::new();
+    if stashed {
+        if let Err(pop_err) = run_git(workspace_root, &["stash", "pop"]) {
+            extra = format!(" (warning: git stash pop reported: {pop_err})");
+        }
+    }
+
+    Ok(MergeResult {
+        merged: true,
+        stashed,
+        cleaned_worktree: false,
+        message: format!("Merged '{source_branch}' into '{target_default}'{extra}"),
+    })
+}
+
+fn find_worktree_for_branch(workspace_root: &Path, branch_name: &str) -> Option<PathBuf> {
+    let out = run_git(workspace_root, &["worktree", "list", "--porcelain"]).ok()?;
+    let target_ref = format!("refs/heads/{branch_name}");
+    let mut current_wt: Option<PathBuf> = None;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(path_str) = trimmed.strip_prefix("worktree ") {
+            current_wt = Some(PathBuf::from(path_str.trim()));
+        } else if let Some(br) = trimmed.strip_prefix("branch ") {
+            if br.trim() == target_ref {
+                if let Some(wt) = current_wt.clone() {
+                    if wt.exists() {
+                        return Some(wt);
+                    }
+                }
+            }
+        } else if trimmed.is_empty() {
+            current_wt = None;
+        }
+    }
+    None
+}
+
+/// Prepares a directory to playtest/run `branch_name` without altering the user's active branch:
+/// - If `branch_name` is the currently checked-out branch, returns `(workspace_root, false)`.
+/// - If `branch_name` is already checked out in a worktree (e.g. a loop worktree), reuses it.
+/// - Otherwise checks out a detached preview worktree at `<workspace_root>/.hub/branch-preview`.
+pub fn prepare_branch_preview_worktree(
+    workspace_root: &Path,
+    branch_name: &str,
+) -> Result<(PathBuf, bool), String> {
+    validate_branch_name(branch_name)?;
+    if !branch_exists(workspace_root, branch_name) {
+        return Err(format!("branch '{branch_name}' does not exist"));
+    }
+
+    let cur = current_branch(workspace_root)?;
+    if cur.as_deref() == Some(branch_name) {
+        return Ok((workspace_root.to_path_buf(), false));
+    }
+
+    if let Some(existing) = find_worktree_for_branch(workspace_root, branch_name) {
+        return Ok((existing, true));
+    }
+
+    let preview_wt = workspace_root.join(".hub/branch-preview");
+    if preview_wt.exists() {
+        let wt_str = preview_wt.to_string_lossy().to_string();
+        let _ = run_git(workspace_root, &["worktree", "remove", "--force", &wt_str]);
+        if preview_wt.exists() {
+            let _ = fs::remove_dir_all(&preview_wt);
+        }
+        let _ = run_git(workspace_root, &["worktree", "prune"]);
+    }
+
+    if let Some(parent) = preview_wt.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create .hub directory: {e}"))?;
+    }
+
+    let wt_str = preview_wt.to_string_lossy().to_string();
+    let ref_name = format!("refs/heads/{branch_name}");
+    run_git(
+        workspace_root,
+        &["worktree", "add", "--detach", &wt_str, &ref_name],
+    )?;
+
+    Ok((preview_wt, true))
+}
+
+/// Cleans up the managed `.hub/branch-preview` worktree if present.
+pub fn cleanup_branch_preview_worktree(workspace_root: &Path) -> Result<(), String> {
+    let preview_wt = workspace_root.join(".hub/branch-preview");
+    if preview_wt.exists() {
+        let wt_str = preview_wt.to_string_lossy().to_string();
+        let _ = run_git(workspace_root, &["worktree", "remove", "--force", &wt_str]);
+        if preview_wt.exists() {
+            let _ = fs::remove_dir_all(&preview_wt);
+        }
+    }
+    let _ = run_git(workspace_root, &["worktree", "prune"]);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +1070,66 @@ mod tests {
         assert_eq!(switched.previous_branch.as_deref(), Some("feat/kanban"));
         assert_eq!(switched.current_branch, "main");
         assert_eq!(current_branch(dir.path()).unwrap().as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn diff_branch_preview_worktree_and_merge_branch_into_main_work() {
+        let repo = init_temp_repo();
+
+        // Create feature branch with a new file and a modified file
+        run_git(repo.path(), &["checkout", "-b", "dash-mission"]).unwrap();
+        fs::write(repo.path().join("README.md"), "base\ndash mission\n").unwrap();
+        fs::write(repo.path().join("dash.gd"), "extends Node\nfunc dash(): pass\n").unwrap();
+        run_git(repo.path(), &["add", "."]).unwrap();
+        run_git(repo.path(), &["commit", "-m", "feat: add dash mission"]).unwrap();
+
+        // Switch back to main
+        run_git(repo.path(), &["checkout", "main"]).unwrap();
+
+        // Inspect diff of dash-mission vs main
+        let diff_res = diff_branch(repo.path(), "dash-mission", "main").unwrap();
+        assert_eq!(diff_res.branch, "dash-mission");
+        assert_eq!(diff_res.base_branch, "main");
+        assert!(!diff_res.is_current);
+        assert_eq!(diff_res.ahead_count, 1);
+        assert_eq!(diff_res.behind_count, 0);
+        assert_eq!(diff_res.commits.len(), 1);
+        assert!(diff_res.files.iter().any(|f| f.path == "dash.gd" && f.status == "A"));
+        assert!(diff_res.files.iter().any(|f| f.path == "README.md" && f.status == "M"));
+        assert!(diff_res.diff.contains("func dash(): pass"));
+
+        // Prepare branch preview worktree without touching main
+        let (wt_path, is_wt) =
+            prepare_branch_preview_worktree(repo.path(), "dash-mission").unwrap();
+        assert!(is_wt);
+        assert!(wt_path.join("dash.gd").exists());
+        assert!(!repo.path().join("dash.gd").exists());
+        // Preview worktree must not show up as an orphan loop worktree
+        assert!(list_orphan_worktrees(repo.path()).unwrap().is_empty());
+
+        // Current branch returns workspace root directly
+        let (main_path, is_main_wt) =
+            prepare_branch_preview_worktree(repo.path(), "main").unwrap();
+        assert!(!is_main_wt);
+        assert_eq!(main_path, repo.path());
+
+        cleanup_branch_preview_worktree(repo.path()).unwrap();
+        assert!(!wt_path.exists());
+
+        // Dirty file collision on main blocks merge until stash_dirty = true
+        fs::write(repo.path().join("README.md"), "dirty edit on main\n").unwrap();
+        let check = check_branch_merge(repo.path(), "dash-mission", "main").unwrap();
+        assert!(!check.can_merge);
+        assert!(check.requires_stash);
+        assert_eq!(check.conflicting_dirty_files, vec!["README.md"]);
+
+        let aborted = merge_branch(repo.path(), "dash-mission", "main", false).unwrap();
+        assert!(!aborted.merged);
+
+        let merged = merge_branch(repo.path(), "dash-mission", "main", true).unwrap();
+        assert!(merged.merged);
+        assert!(merged.stashed);
+        assert!(repo.path().join("dash.gd").exists());
+        assert_eq!(current_branch(repo.path()).unwrap().as_deref(), Some("main"));
     }
 }

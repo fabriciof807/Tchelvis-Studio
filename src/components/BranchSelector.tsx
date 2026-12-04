@@ -1,7 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { GitBranchIcon, PlusIcon } from './Icons';
+import {
+  FileDiffIcon,
+  GitBranchIcon,
+  GitMergeIcon,
+  PlayIcon,
+  PlusIcon,
+} from './Icons';
 
 export const BranchSelector: React.FC = () => {
   const { t } = useI18n();
@@ -9,6 +15,9 @@ export const BranchSelector: React.FC = () => {
   const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const switchGitBranch = useWorkspaceStore((s) => s.switchGitBranch);
   const createGitBranch = useWorkspaceStore((s) => s.createGitBranch);
+  const openBranchReview = useWorkspaceStore((s) => s.openBranchReview);
+  const startBranchPreview = useWorkspaceStore((s) => s.startBranchPreview);
+  const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
   const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
 
@@ -56,11 +65,20 @@ export const BranchSelector: React.FC = () => {
     return list.filter((b) => !b.is_remote && (!q || b.name.toLowerCase().includes(q)));
   }, [gitBranches, filter]);
 
+  const baseBranchName = useMemo(() => {
+    const list = gitBranches?.branches ?? [];
+    if (list.some((b) => !b.is_remote && b.name === 'main')) return 'main';
+    if (list.some((b) => !b.is_remote && b.name === 'master')) return 'master';
+    return 'main';
+  }, [gitBranches]);
+
   if (!gitBranches || !gitBranches.is_git_repo) {
     return null;
   }
 
-  const currentLabel = gitBranches.current_branch || (gitBranches.is_detached ? 'HEAD (detached)' : 'git');
+  const currentBranch = gitBranches.current_branch;
+  const currentLabel = currentBranch || (gitBranches.is_detached ? 'HEAD (detached)' : 'git');
+  const isCurrentFeatureBranch = Boolean(currentBranch && currentBranch !== baseBranchName);
 
   const handleSwitch = async (branchName: string) => {
     if (busy || branchName === gitBranches.current_branch) {
@@ -77,6 +95,17 @@ export const BranchSelector: React.FC = () => {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleReviewBranch = (branchName: string) => {
+    setOpen(false);
+    openBranchReview(branchName);
+  };
+
+  const handlePlayBranch = async (branchName: string) => {
+    setOpen(false);
+    requestOpenPanel('preview', t('playtest.tabTitle'), {});
+    await startBranchPreview(branchName);
   };
 
   const trimmedFilter = filter.trim();
@@ -138,11 +167,16 @@ export const BranchSelector: React.FC = () => {
         <GitBranchIcon size={13} />
         <span className="branch-trigger-name">{currentLabel}</span>
         {gitBranches.dirty_files_count > 0 && (
-          <span className="branch-dirty-badge" title={t('git.dirtyFiles', { count: gitBranches.dirty_files_count })}>
+          <span
+            className="branch-dirty-badge"
+            title={t('git.dirtyFiles', { count: gitBranches.dirty_files_count })}
+          >
             {gitBranches.dirty_files_count}
           </span>
         )}
-        <span className="branch-caret" aria-hidden="true">▾</span>
+        <span className="branch-caret" aria-hidden="true">
+          ▾
+        </span>
       </button>
 
       <button
@@ -163,6 +197,19 @@ export const BranchSelector: React.FC = () => {
       >
         <PlusIcon size={12} />
       </button>
+
+      {isCurrentFeatureBranch && currentBranch && (
+        <button
+          type="button"
+          className="btn-ghost-sm inline-icon-btn branch-quick-merge-btn"
+          data-testid="topbar-branch-review-btn"
+          onClick={() => handleReviewBranch(currentBranch)}
+          title={t('git.reviewBranchTooltip')}
+        >
+          <GitMergeIcon size={12} />
+          <span>{t('git.mergeIntoMainShort', { base: baseBranchName })}</span>
+        </button>
+      )}
 
       {open && (
         <div className="branch-popover" role="dialog" aria-label={t('git.branchesTitle')}>
@@ -185,18 +232,46 @@ export const BranchSelector: React.FC = () => {
             ) : (
               <>
                 {localBranches.map((b) => (
-                  <button
+                  <div
                     key={b.name}
-                    type="button"
-                    className={`branch-item ${b.is_current ? 'active' : ''}`}
-                    disabled={busy}
-                    onClick={() => void handleSwitch(b.name)}
+                    className={`branch-item-row ${b.is_current ? 'active' : ''}`}
                   >
-                    <span className="branch-item-name">{b.name}</span>
-                    {b.last_commit_short && (
-                      <code className="branch-item-sha">{b.last_commit_short}</code>
-                    )}
-                  </button>
+                    <button
+                      type="button"
+                      className="branch-item-main"
+                      disabled={busy}
+                      onClick={() => void handleSwitch(b.name)}
+                    >
+                      <span className="branch-item-name">{b.name}</span>
+                      {b.last_commit_short && (
+                        <code className="branch-item-sha">{b.last_commit_short}</code>
+                      )}
+                    </button>
+                    <div className="branch-item-actions">
+                      <button
+                        type="button"
+                        className="btn-icon-xs branch-row-action-btn"
+                        data-testid={`branch-play-${b.name}`}
+                        disabled={busy}
+                        onClick={() => void handlePlayBranch(b.name)}
+                        title={t('git.playBranchTooltip')}
+                        aria-label={`${t('git.playBranch')} ${b.name}`}
+                      >
+                        <PlayIcon size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-icon-xs branch-row-action-btn"
+                        data-testid={`branch-review-${b.name}`}
+                        disabled={busy}
+                        onClick={() => handleReviewBranch(b.name)}
+                        title={t('git.reviewBranchTooltip')}
+                        aria-label={`${t('git.reviewBranch')} ${b.name}`}
+                      >
+                        <FileDiffIcon size={12} />
+                      </button>
+                    </div>
+                  </div>
                 ))}
                 {canQuickCreate && (
                   <button
@@ -214,6 +289,18 @@ export const BranchSelector: React.FC = () => {
             )}
           </div>
 
+          {isCurrentFeatureBranch && currentBranch && (
+            <button
+              type="button"
+              className="btn-primary-sm inline-icon-btn branch-popover-merge-cta"
+              data-testid="branch-popover-merge-current-btn"
+              onClick={() => handleReviewBranch(currentBranch)}
+            >
+              <GitMergeIcon size={12} />
+              <span>{t('git.mergeIntoMain', { base: baseBranchName })}</span>
+            </button>
+          )}
+
           <div className="branch-popover-footer">
             {creating ? (
               <form className="branch-create-form" onSubmit={(e) => void handleCreate(e)}>
@@ -226,7 +313,11 @@ export const BranchSelector: React.FC = () => {
                   disabled={busy}
                   autoFocus
                 />
-                <button type="submit" className="btn-primary-sm" disabled={busy || !newBranchName.trim()}>
+                <button
+                  type="submit"
+                  className="btn-primary-sm"
+                  disabled={busy || !newBranchName.trim()}
+                >
                   {t('git.create')}
                 </button>
               </form>
@@ -246,3 +337,4 @@ export const BranchSelector: React.FC = () => {
     </div>
   );
 };
+

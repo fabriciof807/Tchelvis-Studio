@@ -833,6 +833,28 @@ pub struct GitSwitchBranchResult {
     pub message: String,
 }
 
+/// File entry changed on a branch compared to its base branch.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitBranchFileChange {
+    pub status: String,
+    pub path: String,
+}
+
+/// Result returned by `git_diff_branch`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitBranchDiffResult {
+    pub branch: String,
+    pub base_branch: String,
+    pub is_current: bool,
+    pub ahead_count: usize,
+    pub behind_count: usize,
+    pub uncommitted_count: usize,
+    pub commits: Vec<String>,
+    pub files: Vec<GitBranchFileChange>,
+    pub diff: String,
+    pub truncated: bool,
+}
+
 /// Status returned by `sync_tchelvis_loops` describing CLI version, update check,
 /// and internal loop workflow sync state.
 #[derive(Serialize, Deserialize, Debug, Clone)]

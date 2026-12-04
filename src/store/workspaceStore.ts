@@ -24,7 +24,10 @@ import {
   type ConsoleLogSource,
   type FileTreeNode,
   type GameEngineId,
+  type GitBranchDiffResult,
   type GitBranchListResult,
+  type GitMergeCheckResult,
+  type GitMergeResult,
   type GitSwitchBranchResult,
   type KanbanBoard,
   type LensInfo,
@@ -124,7 +127,9 @@ interface WorkspaceState {
   lenses: LensInfo[];
   kanbanBoard: KanbanBoard | null;
   gitBranches: GitBranchListResult | null;
+  branchReviewTarget: string | null;
   previewStatus: PreviewStatus | null;
+  previewBranch: string | null;
   previewLightboxOpen: boolean;
 
   piSetupStatus: PiSetupStatus | null;
@@ -181,7 +186,10 @@ interface WorkspaceState {
   closeWorkspace: () => void;
   updateProjectRunCommand: (runCommand: string, buildCommand?: string) => void;
   redetectProjectStack: (persist?: boolean) => Promise<ProjectConfig | null>;
-  runProjectCommand: (commandOverride?: string) => Promise<NativeRunResult>;
+  runProjectCommand: (
+    commandOverride?: string,
+    branchName?: string | null
+  ) => Promise<NativeRunResult>;
   openCommandInTerminal: (command: string) => void;
   refreshFileTree: () => Promise<void>;
   createWorkspaceFile: (relPath: string, content: string) => Promise<void>;
@@ -194,6 +202,11 @@ interface WorkspaceState {
   refreshGitBranches: () => Promise<void>;
   switchGitBranch: (branchName: string) => Promise<GitSwitchBranchResult>;
   createGitBranch: (branchName: string, fromRef?: string | null) => Promise<GitSwitchBranchResult>;
+  openBranchReview: (branchName: string) => void;
+  closeBranchReview: () => void;
+  getBranchDiff: (branchName: string) => Promise<GitBranchDiffResult>;
+  checkBranchMerge: (branchName: string) => Promise<GitMergeCheckResult>;
+  mergeBranchIntoMain: (branchName: string, stashDirty: boolean) => Promise<GitMergeResult>;
 
   // MCP Bridges Actions
   refreshMcpServers: () => Promise<void>;
@@ -255,6 +268,7 @@ interface WorkspaceState {
   handlePiEvent: (event: PiEventPayload) => void;
 
   startPreview: (mode: 'main' | 'staging', worktreePath?: string) => Promise<void>;
+  startBranchPreview: (branchName: string) => Promise<void>;
   stopPreview: () => Promise<void>;
   capturePreviewFrame: () => Promise<void>;
   setPreviewLightboxOpen: (open: boolean) => void;
@@ -717,7 +731,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   lenses: [],
   kanbanBoard: null,
   gitBranches: null,
+  branchReviewTarget: null,
   previewStatus: null,
+  previewBranch: null,
   previewLightboxOpen: false,
 
   piSetupStatus: null,
@@ -1053,14 +1069,21 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     return detected;
   },
 
-  runProjectCommand: async (commandOverride?: string) => {
+  runProjectCommand: async (commandOverride?: string, branchName?: string | null) => {
     const ws = get().workspace;
     const engine = ws?.project_config?.engine ?? 'custom';
     const cmd = (commandOverride ?? ws?.project_config?.run_command ?? '').trim();
+    const cleanBranch = branchName?.trim() || null;
     set({ nativeRunning: true });
-    get().appendConsoleLog('info', 'build', `Executando comando: ${cmd || '(vazio)'}`);
+    get().appendConsoleLog(
+      'info',
+      'build',
+      cleanBranch
+        ? `Executando comando na branch ${cleanBranch}: ${cmd || '(vazio)'}`
+        : `Executando comando: ${cmd || '(vazio)'}`
+    );
     try {
-      const res = await ipc.runNativeProjectCommand(cmd, engine);
+      const res = await ipc.runNativeProjectCommand(cmd, engine, cleanBranch);
       for (const item of res.logs) {
         get().appendConsoleLog(item.level, 'build', item.line);
       }
@@ -1115,6 +1138,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       loopWorkflows: [],
       kanbanBoard: null,
       gitBranches: null,
+      branchReviewTarget: null,
       assetTags: {},
       mcpServers: [],
       lastNativeRun: null,
@@ -1122,6 +1146,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       consoleLogs: [],
       commandPaletteOpen: false,
       previewStatus: null,
+      previewBranch: null,
       previewLightboxOpen: false,
     });
   },
@@ -1338,6 +1363,32 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       get().refreshLoopRuns().catch(() => {}),
       get().refreshLenses().catch(() => {}),
     ]);
+    return res;
+  },
+
+  openBranchReview: (branchName: string) => set({ branchReviewTarget: branchName }),
+
+  closeBranchReview: () => set({ branchReviewTarget: null }),
+
+  getBranchDiff: async (branchName: string) => ipc.gitDiffBranch(branchName),
+
+  checkBranchMerge: async (branchName: string) => ipc.gitCheckBranchMerge(branchName),
+
+  mergeBranchIntoMain: async (branchName: string, stashDirty: boolean) => {
+    const res = await ipc.gitMergeBranch(branchName, stashDirty);
+    if (res.merged) {
+      set({ previewStatus: null, previewBranch: null, previewLightboxOpen: false });
+      get().appendConsoleLog('success', 'workspace', res.message);
+      await Promise.all([
+        get().refreshGitBranches().catch(() => {}),
+        get().refreshFileTree().catch(() => {}),
+        get().refreshKanbanBoard().catch(() => {}),
+        get().refreshLoopRuns().catch(() => {}),
+        get().refreshLenses().catch(() => {}),
+      ]);
+    } else {
+      get().appendConsoleLog('warn', 'workspace', res.message);
+    }
     return res;
   },
 
@@ -2557,8 +2608,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   startPreview: async (mode, worktreePath) => {
     try {
       const status = await ipc.previewStart(mode, worktreePath);
+      const currentBranch = get().gitBranches?.current_branch ?? 'main';
       set({
         previewStatus: status,
+        previewBranch: mode === 'main' ? currentBranch : null,
         previewLightboxOpen: status.engine === 'web' && status.running,
       });
     } catch (err) {
@@ -2572,6 +2625,48 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       };
       set((s) => ({
         previewStatus: null,
+        previewBranch: null,
+        previewLightboxOpen: false,
+        chatMessages: [...s.chatMessages, errorMsg],
+      }));
+    }
+  },
+
+  startBranchPreview: async (branchName: string) => {
+    const clean = branchName.trim();
+    if (!clean) return;
+    const engine = get().workspace?.project_config?.engine ?? 'web';
+    get().appendConsoleLog('info', 'preview', `Iniciando jogo na branch '${clean}' (${engine})...`);
+    if (engine !== 'godot' && engine !== 'web') {
+      await get().runProjectCommand(undefined, clean);
+      return;
+    }
+    try {
+      const status = await ipc.previewStartBranch(clean);
+      set({
+        previewStatus: status,
+        previewBranch: clean,
+        previewLightboxOpen: status.engine === 'web' && status.running,
+      });
+      get().appendConsoleLog(
+        'success',
+        'preview',
+        `Preview iniciado na branch '${clean}' (${status.engine}${status.pid ? ` · PID ${status.pid}` : ''})`
+      );
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : String(err);
+      get().appendConsoleLog('error', 'preview', `Falha ao iniciar branch '${clean}': ${errText}`);
+      const errorMsg: ChatMessage = {
+        id: `preview-err-${Date.now()}`,
+        role: 'system',
+        text: translate(get().locale, 'preview.startError', {
+          error: errText,
+        }),
+        timestamp: new Date().toISOString(),
+      };
+      set((s) => ({
+        previewStatus: null,
+        previewBranch: null,
         previewLightboxOpen: false,
         chatMessages: [...s.chatMessages, errorMsg],
       }));
@@ -2580,7 +2675,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
   stopPreview: async () => {
     await ipc.previewStop();
-    set({ previewStatus: null, previewLightboxOpen: false });
+    set({ previewStatus: null, previewBranch: null, previewLightboxOpen: false });
   },
 
   capturePreviewFrame: async () => {

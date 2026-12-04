@@ -341,6 +341,23 @@ export const GitBranchIcon: React.FC<IconProps> = ({ size = 14, className }) => 
   </svg>
 );
 
+export const GitMergeIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <circle cx="18" cy="18" r="3" />
+    <circle cx="6" cy="6" r="3" />
+    <path d="M6 21V9a9 9 0 0 0 9 9" />
+  </svg>
+);
+
+export const FileDiffIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+    <path d="M9 10h6" />
+    <path d="M12 13V7" />
+    <path d="M9 17h6" />
+  </svg>
+);
+
 export const CodeIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   <svg {...baseProps(size, className)}>
     <polyline points="16 18 22 12 16 6" />

@@ -20,6 +20,7 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { ConsolePanel } from '../panels/ConsolePanel';
 import { PreviewLightbox } from '../panels/PreviewLightbox';
 import { SettingsModal } from '../components/SettingsModal';
+import { BranchReviewModal } from '../components/BranchReviewModal';
 import { CommandPalette } from '../components/CommandPalette';
 import { getFileKind, getLanguageLabel, getMediaKind } from '../panels/mediaUtils';
 import {
@@ -1334,6 +1335,7 @@ export const DockManager: React.FC = () => {
       </div>
 
       <PreviewLightbox />
+      <BranchReviewModal />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <CommandPalette
         onOpenSettings={() => setSettingsOpen(true)}

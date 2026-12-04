@@ -9,7 +9,10 @@ import {
   CameraIcon,
   CodeIcon,
   CpuIcon,
+  FileDiffIcon,
   GamepadIcon,
+  GitBranchIcon,
+  GitMergeIcon,
   MaximizeIcon,
   PauseIcon,
   PlayIcon,
@@ -97,8 +100,12 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
   const setPreviewLightboxOpen = useWorkspaceStore((s) => s.setPreviewLightboxOpen);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
+  const startBranchPreview = useWorkspaceStore((s) => s.startBranchPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
+  const previewBranch = useWorkspaceStore((s) => s.previewBranch);
+  const gitBranches = useWorkspaceStore((s) => s.gitBranches);
+  const openBranchReview = useWorkspaceStore((s) => s.openBranchReview);
   const nativeRunning = useWorkspaceStore((s) => s.nativeRunning);
   const lastNativeRun = useWorkspaceStore((s) => s.lastNativeRun);
   const updateProjectRunCommand = useWorkspaceStore((s) => s.updateProjectRunCommand);
@@ -106,6 +113,31 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   const runProjectCommand = useWorkspaceStore((s) => s.runProjectCommand);
   const openCommandInTerminal = useWorkspaceStore((s) => s.openCommandInTerminal);
   const openBottomTab = useWorkspaceStore((s) => s.openBottomTab);
+
+  const localBranches = useMemo(
+    () => (gitBranches?.branches ?? []).filter((b) => !b.is_remote),
+    [gitBranches]
+  );
+  const baseBranchName = useMemo(() => {
+    if (localBranches.some((b) => b.name === 'main')) return 'main';
+    if (localBranches.some((b) => b.name === 'master')) return 'master';
+    return 'main';
+  }, [localBranches]);
+  const [selectedBranch, setSelectedBranch] = useState<string>(
+    gitBranches?.current_branch ?? ''
+  );
+
+  useEffect(() => {
+    const names = localBranches.map((b) => b.name);
+    if (selectedBranch && names.includes(selectedBranch)) return;
+    if (gitBranches?.current_branch) {
+      setSelectedBranch(gitBranches.current_branch);
+    } else if (names.length > 0) {
+      setSelectedBranch(names[0]);
+    } else {
+      setSelectedBranch('');
+    }
+  }, [gitBranches?.current_branch, localBranches, selectedBranch]);
 
   const engineId = workspace?.project_config?.engine ?? 'web';
   const engineProfile = getEngineProfile(engineId);
@@ -657,18 +689,26 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
     }
   };
 
+  const handleLaunchPreview = async () => {
+    if (selectedBranch) {
+      await startBranchPreview(selectedBranch);
+    } else {
+      await startPreview('main');
+    }
+  };
+
   const handleOpenLightbox = () => {
     if (previewStatus?.running && previewStatus.engine === 'web') {
       setPreviewLightboxOpen(true);
     } else {
-      void startPreview('main');
+      void handleLaunchPreview();
     }
   };
 
   const handleExecuteNativeRun = async (commandToRun?: string) => {
     const cmd = (commandToRun ?? runCmdDraft).trim();
     updateProjectRunCommand(runCmdDraft, buildCmdDraft);
-    await runProjectCommand(cmd);
+    await runProjectCommand(cmd, selectedBranch || null);
   };
 
   const handleRedetectStack = async () => {
@@ -830,6 +870,69 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
         </div>
       </div>
 
+      {gitBranches?.is_git_repo && localBranches.length > 0 && (
+        <div className="playtest-branch-bar" data-testid="playtest-branch-bar">
+          <div className="playtest-branch-bar-left">
+            <GitBranchIcon size={13} />
+            <span className="playtest-branch-bar-label">{t('git.playtestBranchLabel')}:</span>
+            <select
+              className="loop-input-sm playtest-branch-select"
+              data-testid="playtest-branch-select"
+              value={selectedBranch}
+              onChange={(e) => setSelectedBranch(e.target.value)}
+            >
+              {localBranches.map((b) => (
+                <option key={b.name} value={b.name}>
+                  {b.name}
+                  {b.is_current ? ' *' : ''}
+                </option>
+              ))}
+            </select>
+            {previewStatus?.running && previewBranch && (
+              <span className="branch-stat-chip running" data-testid="playtest-running-branch-badge">
+                {t('git.runningBranch', { branch: previewBranch })}
+              </span>
+            )}
+          </div>
+          <div className="playtest-branch-bar-right">
+            <button
+              type="button"
+              className="btn-ghost-sm inline-icon-btn"
+              data-testid="playtest-branch-play-btn"
+              disabled={!selectedBranch || nativeRunning}
+              onClick={() => void handleLaunchPreview()}
+              title={t('git.playBranchTooltip')}
+            >
+              <PlayIcon size={11} />
+              <span>{t('git.playBranch')}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-sm inline-icon-btn"
+              data-testid="playtest-branch-diff-btn"
+              disabled={!selectedBranch}
+              onClick={() => selectedBranch && openBranchReview(selectedBranch)}
+              title={t('git.reviewBranchTooltip')}
+            >
+              <FileDiffIcon size={12} />
+              <span>{t('git.reviewBranch')}</span>
+            </button>
+            {selectedBranch && selectedBranch !== baseBranchName && (
+              <button
+                type="button"
+                className="btn-primary-sm inline-icon-btn"
+                data-testid="playtest-branch-merge-btn"
+                onClick={() => openBranchReview(selectedBranch)}
+                title={t('git.mergeIntoMain', { base: baseBranchName })}
+              >
+                <GitMergeIcon size={12} />
+                <span>{t('git.mergeIntoMainShort', { base: baseBranchName })}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {viewMode === 'canvas' ? (
         <div
           className="playtest-stage-wrap"
@@ -898,7 +1001,7 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
                       type="button"
                       className="btn-primary-sm inline-icon-btn"
                       data-testid="launch-engine-preview-btn"
-                      onClick={() => void startPreview('main')}
+                      onClick={() => void handleLaunchPreview()}
                     >
                       <GamepadIcon size={12} />
                       <span>
