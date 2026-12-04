@@ -2,11 +2,11 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ipc, type LoopRunState } from '../types/ipc';
-import { useWorkspaceStore } from '../store/workspaceStore';
+import { ARCHIVED_LOOPS_STORAGE_KEY, useWorkspaceStore } from '../store/workspaceStore';
 import { LoopsPanel } from '../panels/LoopsPanel';
 import { SettingsModal } from '../components/SettingsModal';
 import { PresetsBar } from '../docking/PresetsBar';
-import { clampDrawerSizesForViewport } from '../docking/DockManager';
+import { clampDrawerSizesForViewport, LoopsDrawerSection } from '../docking/DockManager';
 import {
   createEmptyLoopModelPrefs,
   LOOP_MODEL_PREFS_STORAGE_KEY,
@@ -35,6 +35,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
   beforeEach(() => {
     cleanup();
     window.localStorage.removeItem(LOOP_MODEL_PREFS_STORAGE_KEY);
+    window.localStorage.removeItem(ARCHIVED_LOOPS_STORAGE_KEY);
     useWorkspaceStore.setState({
       workspace: {
         root_path: '/tmp/mock-game',
@@ -50,6 +51,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
         offline_completed_runs: [],
       },
       loopRuns: [],
+      archivedLoopRunIds: [],
       loopWorkflows: [],
       providerDiscoveryCache: {},
       loopModelPrefs: createEmptyLoopModelPrefs(),
@@ -1468,5 +1470,81 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(screen.getByTestId('models-provider-tab-opencode')).toBeTruthy();
     expect(screen.getByTestId('models-provider-tab-claude')).toBeTruthy();
     expect(screen.getByTestId('models-provider-tab-agy')).toBeTruthy();
+  });
+
+  it('archives finished loops into a collapsible Archived bar in the Loops drawer respecting locale', () => {
+    const now = new Date().toISOString();
+    const runningRun: LoopRunState = {
+      run_id: 'run-active',
+      workflow: 'worker-reviewer',
+      title: 'Loop em andamento',
+      status: 'running',
+      raw_status: 'RUNNING',
+      current_cycle: 1,
+      max_cycles: 3,
+      created_at: now,
+      updated_at: now,
+      stages: [],
+    };
+    const completedRun: LoopRunState = {
+      run_id: 'run-done',
+      workflow: 'worker-reviewer',
+      title: 'Corrigir bugs',
+      status: 'completed',
+      raw_status: 'PASS',
+      current_cycle: 1,
+      max_cycles: 3,
+      created_at: now,
+      updated_at: now,
+      stages: [],
+    };
+
+    useWorkspaceStore.setState({
+      loopRuns: [runningRun, completedRun],
+      archivedLoopRunIds: [],
+      locale: 'pt-BR',
+    });
+
+    render(React.createElement(LoopsDrawerSection));
+
+    // Running loop cannot be archived; finished loop can
+    expect(screen.queryByRole('button', { name: 'Arquivar loop: Loop em andamento' })).toBeNull();
+    const archiveBtn = screen.getByRole('button', { name: 'Arquivar loop: Corrigir bugs' });
+
+    // Archived bar starts collapsed with count 0
+    const archivedBar = screen.getByRole('button', { name: /Arquivados/i });
+    expect(archivedBar.getAttribute('aria-expanded')).toBe('false');
+    expect(archivedBar.textContent).toContain('0');
+
+    // Archive finished loop -> disappears from active list, count becomes 1, persisted in localStorage
+    fireEvent.click(archiveBtn);
+    expect(screen.queryByText('Corrigir bugs')).toBeNull();
+    expect(archivedBar.textContent).toContain('1');
+    const persisted = JSON.parse(
+      window.localStorage.getItem(ARCHIVED_LOOPS_STORAGE_KEY) || '{}'
+    );
+    expect(persisted['/tmp/mock-game']).toEqual(['run-done']);
+
+    // Expand Archived bar -> archived loop is revealed and can be unarchived
+    fireEvent.click(archivedBar);
+    expect(archivedBar.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('Corrigir bugs')).toBeTruthy();
+
+    // Respects locale changes (EN and CN)
+    act(() => {
+      useWorkspaceStore.setState({ locale: 'en' });
+    });
+    expect(screen.getByRole('button', { name: /Archived/i })).toBeTruthy();
+
+    act(() => {
+      useWorkspaceStore.setState({ locale: 'zh-CN' });
+    });
+    expect(screen.getByRole('button', { name: /已归档/i })).toBeTruthy();
+
+    // Unarchive restores the loop to the active list and updates count to 0
+    const unarchiveBtn = screen.getByRole('button', { name: '取消归档: Corrigir bugs' });
+    fireEvent.click(unarchiveBtn);
+    expect(screen.getByRole('button', { name: /已归档/i }).textContent).toContain('0');
+    expect(screen.getByText('Corrigir bugs')).toBeTruthy();
   });
 });

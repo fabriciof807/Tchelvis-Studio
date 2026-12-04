@@ -77,6 +77,49 @@ import {
   type WorkspaceInfo,
 } from '../types/ipc';
 
+export const ARCHIVED_LOOPS_STORAGE_KEY = 'tchelvis.studio.archivedLoops.v1';
+
+function readArchivedLoopsMap(): Record<string, string[]> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(ARCHIVED_LOOPS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        out[k] = v.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function loadArchivedLoopRunIds(workspaceRoot?: string | null): string[] {
+  const key = workspaceRoot?.trim() || '__default__';
+  const map = readArchivedLoopsMap();
+  return map[key] ?? [];
+}
+
+function saveArchivedLoopRunIds(workspaceRoot: string | null | undefined, ids: string[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const key = workspaceRoot?.trim() || '__default__';
+    const map = readArchivedLoopsMap();
+    if (ids.length === 0) {
+      delete map[key];
+    } else {
+      map[key] = ids;
+    }
+    window.localStorage.setItem(ARCHIVED_LOOPS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export interface ProviderDiscoveryEntry {
   loading: boolean;
   result: ProviderModelsDiscovery | null;
@@ -151,6 +194,9 @@ interface WorkspaceState {
 
   // Loops, Lenses, Kanban, Git, Preview
   loopRuns: LoopRunState[];
+  archivedLoopRunIds: string[];
+  archiveLoopRun: (runId: string) => void;
+  unarchiveLoopRun: (runId: string) => void;
   loopWorkflows: LoopWorkflowInfo[];
   tchelvisSyncStatus: TchelvisLoopSyncStatus | null;
   syncingTchelvis: boolean;
@@ -860,6 +906,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   dataVersion: 0,
 
   loopRuns: [],
+  archivedLoopRunIds: loadArchivedLoopRunIds(null),
+  archiveLoopRun: (runId: string) => {
+    const trimmed = runId.trim();
+    if (!trimmed) return;
+    set((state) => {
+      const target = state.loopRuns.find((r) => r.run_id === trimmed);
+      if (target && target.status === 'running') return state;
+      if (state.archivedLoopRunIds.includes(trimmed)) return state;
+      const next = [...state.archivedLoopRunIds, trimmed];
+      saveArchivedLoopRunIds(state.workspace?.root_path, next);
+      return { archivedLoopRunIds: next };
+    });
+  },
+  unarchiveLoopRun: (runId: string) => {
+    const trimmed = runId.trim();
+    if (!trimmed) return;
+    set((state) => {
+      if (!state.archivedLoopRunIds.includes(trimmed)) return state;
+      const next = state.archivedLoopRunIds.filter((id) => id !== trimmed);
+      saveArchivedLoopRunIds(state.workspace?.root_path, next);
+      return { archivedLoopRunIds: next };
+    });
+  },
   loopWorkflows: [],
   tchelvisSyncStatus: null,
   syncingTchelvis: false,
@@ -1327,6 +1396,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       fileTree: tree,
       lenses,
       loopRuns: runs,
+      archivedLoopRunIds: loadArchivedLoopRunIds(effectiveWorkspace.root_path),
       loopWorkflows: workflows,
       kanbanBoard,
       gitBranches,
@@ -1510,6 +1580,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       chatThinkingStartedAt: null,
       lenses: [],
       loopRuns: [],
+      archivedLoopRunIds: [],
       loopWorkflows: [],
       kanbanBoard: null,
       gitBranches: null,
