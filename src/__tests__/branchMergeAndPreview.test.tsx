@@ -163,7 +163,12 @@ describe('Branch review, playtest on branch, and merge into main', () => {
       logs: [],
     });
 
-    const view = render(<PlaytestPreviewPanel {...({} as IDockviewPanelProps)} />);
+    const view = render(
+      <>
+        <PlaytestPreviewPanel {...({} as IDockviewPanelProps)} />
+        <BranchReviewModal />
+      </>
+    );
 
     const select = view.getByTestId('playtest-branch-select') as HTMLSelectElement;
     expect(select.value).toBe('dash-mission');
@@ -175,6 +180,17 @@ describe('Branch review, playtest on branch, and merge into main', () => {
 
     fireEvent.click(view.getByTestId('playtest-branch-diff-btn'));
     expect(useWorkspaceStore.getState().branchReviewTarget).toBe('dash-mission');
+    await waitFor(() => {
+      const backdrop = view.getByTestId('branch-review-modal-backdrop');
+      expect(backdrop.className).toContain('lightbox-backdrop');
+    });
+
+    useWorkspaceStore.getState().closeBranchReview();
+    fireEvent.click(view.getByTestId('playtest-branch-merge-btn'));
+    expect(useWorkspaceStore.getState().branchReviewTarget).toBe('dash-mission');
+    await waitFor(() => {
+      expect(view.getByTestId('branch-review-modal-backdrop')).toBeTruthy();
+    });
   });
 
   it('shows quick merge trigger in BranchSelector when on a feature branch', () => {

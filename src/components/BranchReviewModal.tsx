@@ -230,7 +230,8 @@ export const BranchReviewModal: React.FC = () => {
 
   const modalContent = (
     <div
-      className="hub-modal-backdrop"
+      className="lightbox-backdrop"
+      data-testid="branch-review-modal-backdrop"
       role="dialog"
       aria-modal="true"
       aria-label={t('git.branchReviewTitle')}
@@ -240,11 +241,11 @@ export const BranchReviewModal: React.FC = () => {
         }
       }}
     >
-      <div className="hub-modal-card branch-review-modal">
-        <div className="hub-modal-header">
+      <div className="settings-modal branch-review-modal">
+        <div className="lightbox-header">
           <div className="branch-review-header-left">
             <FileDiffIcon size={16} />
-            <span className="hub-modal-title">{t('git.branchReviewTitle')}</span>
+            <span className="lightbox-title">{t('git.branchReviewTitle')}</span>
             <div className="branch-review-picker">
               <GitBranchIcon size={13} />
               <select
