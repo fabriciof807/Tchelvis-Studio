@@ -2933,6 +2933,14 @@ pub struct DefaultTchelvisAdapter {
     pub bin_name: String,
 }
 
+impl DefaultTchelvisAdapter {
+    pub fn new(bin_name: impl Into<String>) -> Self {
+        Self {
+            bin_name: bin_name.into(),
+        }
+    }
+}
+
 impl TchelvisAdapter for DefaultTchelvisAdapter {
     fn list_workflows(&self, workspace_root: &Path) -> Result<Vec<LoopWorkflowInfo>, String> {
         let local = scan_local_workflows(workspace_root);

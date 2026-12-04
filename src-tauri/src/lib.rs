@@ -35,14 +35,15 @@ use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
     FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchListResult, GitSwitchBranchResult,
-    GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LocalLlmChatRequest, LocalLlmChatResponse,
-    LocalLlmProviderStatus, LoopCheckResult, LoopInspectResult, LoopRunState, LoopWorkflowDetails,
-    LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult, PiAuthCheckResult,
-    PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
-    ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions, TchelvisLoopSyncStatus,
-    UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo,
-    WriteMarkdownResult,
+    GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopInspectResult,
+    LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult,
+    MergeResult, PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck,
+    PreviewStatus, ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions,
+    TchelvisLoopSyncStatus, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
+    WorkspaceInfo, WriteMarkdownResult,
 };
+#[cfg(feature = "desktop")]
+use types::{LocalLlmChatRequest, LocalLlmChatResponse, LocalLlmProviderStatus};
 
 const MAX_BINARY_ASSET_CACHE_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 const MAX_BINARY_ASSET_ENTRY_BYTES: usize = 3 * 1024 * 1024; // 3 MiB
