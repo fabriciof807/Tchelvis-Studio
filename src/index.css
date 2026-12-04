@@ -2826,6 +2826,69 @@ button:disabled {
   pointer-events: none;
 }
 
+/* Settings Tabs & Appearance Customizer */
+.settings-modal-tabbed {
+  width: min(700px, 94vw);
+  max-height: 88vh;
+}
+
+.settings-version-meta {
+  font-size: 11.5px;
+  font-family: var(--hub-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--hub-muted);
+}
+
+.settings-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--hub-border);
+  background: var(--hub-surface);
+  overflow-x: auto;
+}
+
+.settings-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--hub-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.settings-tab-btn:hover {
+  color: var(--hub-text-bright);
+}
+
+.settings-tab-btn.active {
+  color: var(--hub-text-bright);
+  border-bottom-color: var(--hub-accent);
+}
+
+.appearance-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.appearance-modified-meta {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--hub-accent);
+}
+
 /* Theme Picker & Restart Confirmation */
 .theme-grid {
   display: grid;
@@ -2845,6 +2908,7 @@ button:disabled {
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
+  min-width: 0;
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
@@ -2859,10 +2923,63 @@ button:disabled {
   box-shadow: 0 0 0 1px var(--hub-accent);
 }
 
+.theme-card-custom {
+  padding: 0 6px 0 0;
+  gap: 4px;
+}
+
+.theme-card-select-area {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 6px 9px 12px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.theme-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.theme-card-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--hub-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.65;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.theme-card-custom:hover .theme-card-delete-btn,
+.theme-card-delete-btn:focus-visible {
+  opacity: 1;
+}
+
+.theme-card-delete-btn:hover {
+  color: var(--hub-danger);
+  background: rgba(239, 83, 80, 0.14);
+}
+
 .theme-swatches {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-shrink: 0;
 }
 
 .theme-swatch {
@@ -2870,6 +2987,172 @@ button:disabled {
   height: 12px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.appearance-preview-strip {
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hub-border);
+}
+
+.appearance-preview-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--hub-border);
+}
+
+.appearance-preview-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.appearance-preview-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.appearance-preview-meta {
+  font-size: 11px;
+  font-family: var(--hub-font-mono);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+.appearance-preview-cta {
+  padding: 5px 11px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffffff;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.appearance-color-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--hub-border-subtle);
+}
+
+.appearance-color-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--hub-border-subtle);
+}
+
+.appearance-color-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.appearance-color-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--hub-text-bright);
+}
+
+.appearance-color-desc {
+  font-size: 11.5px;
+  color: var(--hub-muted);
+}
+
+.appearance-color-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.appearance-swatch-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.appearance-color-picker {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+  border: none;
+  padding: 0;
+}
+
+.appearance-swatch-preview {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  pointer-events: none;
+}
+
+.appearance-hex-input {
+  width: 86px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  color: var(--hub-text-bright);
+  font-family: var(--hub-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-transform: uppercase;
+  outline: none;
+  transition: border-color 0.14s ease;
+}
+
+.appearance-hex-input:focus {
+  border-color: var(--hub-accent);
+  box-shadow: 0 0 0 2px var(--hub-accent-glow);
+}
+
+.appearance-hex-input.invalid {
+  border-color: var(--hub-danger);
+}
+
+.appearance-color-reset-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.appearance-preset-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.appearance-preset-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+
+.appearance-preset-notice {
+  font-size: 12px;
+  color: var(--hub-success);
 }
 
 .update-apply-header {

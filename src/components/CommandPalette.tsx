@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { THEME_OPTIONS, type ThemeId } from '../themes';
+import { THEME_OPTIONS, type ThemeSelection } from '../themes';
 import type { FileTreeNode } from '../types/ipc';
 import { getFileKind, getMediaKind } from '../panels/mediaUtils';
 import {
@@ -66,6 +66,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const gitBranches = useWorkspaceStore((s) => s.gitBranches);
   const activeTheme = useWorkspaceStore((s) => s.theme);
+  const customThemePresets = useWorkspaceStore((s) => s.customThemePresets);
   const explorerViewMode = useWorkspaceStore((s) => s.explorerViewMode);
   const editorVimMode = useWorkspaceStore((s) => s.editorVimMode);
   const editorRelativeLineNumbers = useWorkspaceStore((s) => s.editorRelativeLineNumbers);
@@ -315,15 +316,24 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       };
     });
 
-    const themes = THEME_OPTIONS.map<CommandItem>((opt) => ({
+    const allThemeItems: Array<{ id: ThemeSelection; name: string; metaTag: string }> = [
+      ...THEME_OPTIONS.map((opt) => ({ id: opt.id as ThemeSelection, name: opt.name, metaTag: opt.id })),
+      ...customThemePresets.map((preset) => ({
+        id: `custom:${preset.id}` as ThemeSelection,
+        name: preset.name,
+        metaTag: 'preset',
+      })),
+    ];
+
+    const themes = allThemeItems.map<CommandItem>((opt) => ({
       id: `theme-${opt.id}`,
       group: groupThemes,
       title: t('cmd.themePrefix', { name: opt.name }),
-      meta: opt.id === activeTheme ? t('cmd.themeActive') : opt.id,
-      keywords: `tema theme paleta palette color ${opt.name} ${opt.id}`,
+      meta: opt.id === activeTheme ? t('cmd.themeActive') : opt.metaTag,
+      keywords: `tema theme paleta palette color preset ${opt.name} ${opt.id}`,
       icon: <PaletteIcon size={14} />,
       run: () => {
-        setTheme(opt.id as ThemeId);
+        setTheme(opt.id);
         appendConsoleLog('info', 'workspace', t('cmd.themeChangedLog', { name: opt.name }));
       },
     }));
@@ -350,6 +360,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     fileTree,
     gitBranches,
     activeTheme,
+    customThemePresets,
     explorerViewMode,
     editorVimMode,
     editorRelativeLineNumbers,

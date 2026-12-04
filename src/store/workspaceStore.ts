@@ -5,7 +5,20 @@ import {
   translate,
   type Locale,
 } from '../i18n';
-import { applyTheme, getInitialTheme, type ThemeId } from '../themes';
+import {
+  applyThemeState,
+  getInitialCustomThemePresets,
+  getInitialThemeOverrides,
+  getInitialThemeSelection,
+  normalizeHexColor,
+  resolveBaseTheme,
+  resolveEffectivePalette,
+  saveCustomThemePresetsToStorage,
+  type CustomThemePreset,
+  type ThemeColorKey,
+  type ThemeColorOverrides,
+  type ThemeSelection,
+} from '../themes';
 import {
   buildStudioManualSystemPrompt,
   renderChatHelpMarkdown,
@@ -145,8 +158,15 @@ interface WorkspaceState {
   // UI Language, Theme & Update Channel
   locale: Locale;
   setLocale: (locale: Locale) => void;
-  theme: ThemeId;
-  setTheme: (theme: ThemeId) => void;
+  theme: ThemeSelection;
+  customThemeColors: ThemeColorOverrides;
+  customThemePresets: CustomThemePreset[];
+  setTheme: (theme: ThemeSelection) => void;
+  setCustomThemeColor: (key: ThemeColorKey, hex: string) => void;
+  resetCustomThemeColor: (key: ThemeColorKey) => void;
+  resetCustomThemeColors: () => void;
+  saveCustomThemePreset: (name: string) => CustomThemePreset | null;
+  deleteCustomThemePreset: (id: string) => void;
   updateChannel: UpdateChannel;
   setUpdateChannel: (channel: UpdateChannel) => void;
 
@@ -818,10 +838,87 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     }
     set({ locale });
   },
-  theme: getInitialTheme(),
+  theme: getInitialThemeSelection(getInitialCustomThemePresets()),
+  customThemeColors: getInitialThemeOverrides(),
+  customThemePresets: getInitialCustomThemePresets(),
   setTheme: (theme) => {
-    applyTheme(theme);
-    set({ theme });
+    const presets = get().customThemePresets;
+    applyThemeState(theme, {}, presets);
+    set({ theme, customThemeColors: {} });
+  },
+  setCustomThemeColor: (key, hex) => {
+    const normalized = normalizeHexColor(hex);
+    if (!normalized) return;
+    const { theme, customThemeColors, customThemePresets } = get();
+    const nextOverrides: ThemeColorOverrides = {
+      ...customThemeColors,
+      [key]: normalized,
+    };
+    applyThemeState(theme, nextOverrides, customThemePresets);
+    set({ customThemeColors: nextOverrides });
+  },
+  resetCustomThemeColor: (key) => {
+    const { theme, customThemeColors, customThemePresets } = get();
+    if (!(key in customThemeColors)) return;
+    const nextOverrides: ThemeColorOverrides = { ...customThemeColors };
+    delete nextOverrides[key];
+    applyThemeState(theme, nextOverrides, customThemePresets);
+    set({ customThemeColors: nextOverrides });
+  },
+  resetCustomThemeColors: () => {
+    const { theme, customThemePresets } = get();
+    applyThemeState(theme, {}, customThemePresets);
+    set({ customThemeColors: {} });
+  },
+  saveCustomThemePreset: (name) => {
+    const cleanName = name.trim();
+    if (!cleanName) return null;
+    const { theme, customThemeColors, customThemePresets } = get();
+    const baseTheme = resolveBaseTheme(theme, customThemePresets);
+    const colors = resolveEffectivePalette(theme, customThemeColors, customThemePresets);
+    const slug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    const id = `${slug || 'preset'}-${Date.now().toString(36)}`;
+    const preset: CustomThemePreset = {
+      id,
+      name: cleanName,
+      baseTheme,
+      colors,
+      swatches: [colors.bg, colors.surface, colors.accent],
+      createdAt: new Date().toISOString(),
+    };
+    const nextPresets = [...customThemePresets, preset];
+    saveCustomThemePresetsToStorage(nextPresets);
+    const nextSelection: ThemeSelection = `custom:${id}`;
+    applyThemeState(nextSelection, {}, nextPresets);
+    set({
+      customThemePresets: nextPresets,
+      theme: nextSelection,
+      customThemeColors: {},
+    });
+    return preset;
+  },
+  deleteCustomThemePreset: (id) => {
+    const { theme, customThemeColors, customThemePresets } = get();
+    const target = customThemePresets.find((p) => p.id === id);
+    if (!target) return;
+    const nextPresets = customThemePresets.filter((p) => p.id !== id);
+    saveCustomThemePresetsToStorage(nextPresets);
+    if (theme === `custom:${id}`) {
+      const fallback: ThemeSelection = target.baseTheme;
+      applyThemeState(fallback, {}, nextPresets);
+      set({
+        customThemePresets: nextPresets,
+        theme: fallback,
+        customThemeColors: {},
+      });
+    } else {
+      applyThemeState(theme, customThemeColors, nextPresets);
+      set({ customThemePresets: nextPresets });
+    }
   },
   updateChannel: getInitialUpdateChannel(),
   setUpdateChannel: (updateChannel) => {
