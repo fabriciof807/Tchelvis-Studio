@@ -158,6 +158,6 @@ jobs:
           )
           gh release create "$TAG" \
             release-assets/* \
-            --title "Game Dev Hub ${TAG} (Stable)" \
+            --title "Tchelvis Game Studio ${TAG} (Stable)" \
             --notes "$NOTES" \
             --latest
