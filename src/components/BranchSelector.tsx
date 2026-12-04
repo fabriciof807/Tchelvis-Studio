@@ -7,6 +7,7 @@ import {
   GitMergeIcon,
   PlayIcon,
   PlusIcon,
+  TrashIcon,
 } from './Icons';
 
 export const BranchSelector: React.FC = () => {
@@ -15,6 +16,7 @@ export const BranchSelector: React.FC = () => {
   const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const switchGitBranch = useWorkspaceStore((s) => s.switchGitBranch);
   const createGitBranch = useWorkspaceStore((s) => s.createGitBranch);
+  const deleteCleanGitBranch = useWorkspaceStore((s) => s.deleteCleanGitBranch);
   const openBranchReview = useWorkspaceStore((s) => s.openBranchReview);
   const startBranchPreview = useWorkspaceStore((s) => s.startBranchPreview);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
@@ -106,6 +108,19 @@ export const BranchSelector: React.FC = () => {
     setOpen(false);
     requestOpenPanel('preview', t('playtest.tabTitle'), {});
     await startBranchPreview(branchName);
+  };
+
+  const handleDeleteCleanBranch = async (branchName: string) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteCleanGitBranch(branchName);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const trimmedFilter = filter.trim();
@@ -231,48 +246,73 @@ export const BranchSelector: React.FC = () => {
               <div className="branch-empty">{t('git.noBranches')}</div>
             ) : (
               <>
-                {localBranches.map((b) => (
-                  <div
-                    key={b.name}
-                    className={`branch-item-row ${b.is_current ? 'active' : ''}`}
-                  >
-                    <button
-                      type="button"
-                      className="branch-item-main"
-                      disabled={busy}
-                      onClick={() => void handleSwitch(b.name)}
+                {localBranches.map((b) => {
+                  const canDeleteClean = Boolean(
+                    b.is_merged &&
+                      !b.is_current &&
+                      b.name !== baseBranchName &&
+                      b.name !== 'main' &&
+                      b.name !== 'master'
+                  );
+                  return (
+                    <div
+                      key={b.name}
+                      className={`branch-item-row ${b.is_current ? 'active' : ''}`}
                     >
-                      <span className="branch-item-name">{b.name}</span>
-                      {b.last_commit_short && (
-                        <code className="branch-item-sha">{b.last_commit_short}</code>
-                      )}
-                    </button>
-                    <div className="branch-item-actions">
                       <button
                         type="button"
-                        className="btn-icon-xs branch-row-action-btn"
-                        data-testid={`branch-play-${b.name}`}
+                        className="branch-item-main"
                         disabled={busy}
-                        onClick={() => void handlePlayBranch(b.name)}
-                        title={t('git.playBranchTooltip')}
-                        aria-label={`${t('git.playBranch')} ${b.name}`}
+                        onClick={() => void handleSwitch(b.name)}
                       >
-                        <PlayIcon size={11} />
+                        <span className="branch-item-name">{b.name}</span>
+                        {canDeleteClean && (
+                          <span className="branch-clean-tag">{t('git.mergedCleanBadge')}</span>
+                        )}
+                        {b.last_commit_short && (
+                          <code className="branch-item-sha">{b.last_commit_short}</code>
+                        )}
                       </button>
-                      <button
-                        type="button"
-                        className="btn-icon-xs branch-row-action-btn"
-                        data-testid={`branch-review-${b.name}`}
-                        disabled={busy}
-                        onClick={() => handleReviewBranch(b.name)}
-                        title={t('git.reviewBranchTooltip')}
-                        aria-label={`${t('git.reviewBranch')} ${b.name}`}
-                      >
-                        <FileDiffIcon size={12} />
-                      </button>
+                      <div className="branch-item-actions">
+                        <button
+                          type="button"
+                          className="btn-icon-xs branch-row-action-btn"
+                          data-testid={`branch-play-${b.name}`}
+                          disabled={busy}
+                          onClick={() => void handlePlayBranch(b.name)}
+                          title={t('git.playBranchTooltip')}
+                          aria-label={`${t('git.playBranch')} ${b.name}`}
+                        >
+                          <PlayIcon size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-icon-xs branch-row-action-btn"
+                          data-testid={`branch-review-${b.name}`}
+                          disabled={busy}
+                          onClick={() => handleReviewBranch(b.name)}
+                          title={t('git.reviewBranchTooltip')}
+                          aria-label={`${t('git.reviewBranch')} ${b.name}`}
+                        >
+                          <FileDiffIcon size={12} />
+                        </button>
+                        {canDeleteClean && (
+                          <button
+                            type="button"
+                            className="btn-icon-xs branch-row-action-btn branch-delete-btn"
+                            data-testid={`branch-delete-${b.name}`}
+                            disabled={busy}
+                            onClick={() => void handleDeleteCleanBranch(b.name)}
+                            title={t('git.deleteCleanBranchTooltip')}
+                            aria-label={`${t('git.deleteCleanBranch')} ${b.name}`}
+                          >
+                            <TrashIcon size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {canQuickCreate && (
                   <button
                     type="button"

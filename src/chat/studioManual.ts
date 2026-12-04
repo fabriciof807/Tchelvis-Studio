@@ -69,16 +69,16 @@ export const STUDIO_MANUAL_ITEMS: ManualCapabilityItem[] = [
       'zh-CN': '启动新的自主 Loop',
     },
     summary: {
-      'pt-BR': 'Dispara um workflow do Tchelvis (ex.: fast-worker-reviewer) a partir de HEAD ou de uma branch específica (--from-ref).',
-      en: 'Dispatches a Tchelvis workflow (e.g. fast-worker-reviewer) from HEAD or a specific branch (--from-ref).',
-      'zh-CN': '从 HEAD 或指定分支 (--from-ref) 启动 Tchelvis 工作流。',
+      'pt-BR': 'Dispara um workflow do Tchelvis (ex.: worker-reviewer, planner-worker-reviewer, worker) a partir de HEAD, branch específica (--from-ref) ou com --commit-on-pass.',
+      en: 'Dispatches a Tchelvis workflow (e.g. worker-reviewer, planner-worker-reviewer, worker) from HEAD, a specific branch (--from-ref), or with --commit-on-pass.',
+      'zh-CN': '从 HEAD、指定分支 (--from-ref) 或启用 --commit-on-pass 启动 Tchelvis 工作流。',
     },
-    slashCommand: '/loop [workflow:] <spec>',
+    slashCommand: '/loop [workflow:] [--commit-on-pass] <spec>',
     hubAction: 'dispatch_loop',
     examplePrompt: {
-      'pt-BR': 'Inicie um loop fast-worker-reviewer para ajustar o dash térmico sem atravessar quinas.',
-      en: 'Start a fast-worker-reviewer loop to fix thermal dash corner clipping.',
-      'zh-CN': '启动 fast-worker-reviewer 循环修复冲刺穿墙问题。',
+      'pt-BR': 'Inicie um loop worker-reviewer para ajustar o dash térmico sem atravessar quinas.',
+      en: 'Start a worker-reviewer loop to fix thermal dash corner clipping.',
+      'zh-CN': '启动 worker-reviewer 循环修复冲刺穿墙问题。',
     },
   },
   {
@@ -238,8 +238,8 @@ export const STUDIO_MANUAL_ITEMS: ManualCapabilityItem[] = [
       en: 'Commit pending edits, create or switch branches, review branch diffs, and merge a branch into `main` (with optional auto-stash) directly from chat.',
       'zh-CN': '直接在聊天中提交更改、创建或切换分支、查看差异并将分支合并到 `main`。',
     },
-    slashCommand: '/commit <msg> · /branch <nome> · /merge [branch] [--stash] · /git status',
-    hubAction: 'git_commit / git_create_branch / git_switch_branch / git_merge_branch',
+    slashCommand: '/commit <msg> · /branch <nome> · /merge [branch] [--stash] · /git delete <branch> · /git status',
+    hubAction: 'git_commit / git_create_branch / git_switch_branch / git_merge_branch / git_delete_branch',
     examplePrompt: {
       'pt-BR': 'Faça commit das alterações atuais com mensagem "feat: ajusta dash" e faça merge na main.',
       en: 'Commit current changes with message "feat: tune dash" and merge into main.',
@@ -256,7 +256,7 @@ export function buildStudioManualSystemPrompt(ctx: StudioManualContext): string 
   const workflowsDesc =
     ctx.availableWorkflows && ctx.availableWorkflows.length > 0
       ? ctx.availableWorkflows.join(', ')
-      : 'fast-worker-reviewer, designer-worker-reviewer, worker-reviewer-critic';
+      : 'worker-reviewer, planner-worker-reviewer, worker';
   const latestLoopDesc = ctx.latestLoop
     ? `${ctx.latestLoop.run_id} (${ctx.latestLoop.status}) — ${ctx.latestLoop.title}`
     : 'none';
@@ -281,9 +281,9 @@ export function buildStudioManualSystemPrompt(ctx: StudioManualContext): string 
     '```hub-action',
     '{"action":"kanban_delete_column","column_id":"backlog"}',
     '```',
-    '3. Start a Tchelvis loop (supports from_head or from_ref):',
+    '3. Start a Tchelvis loop (supports from_head, from_ref, and commit_on_pass):',
     '```hub-action',
-    '{"action":"dispatch_loop","workflow":"fast-worker-reviewer","title":"Short title","spec_markdown":"Markdown spec","max_cycles":3,"from_head":true}',
+    '{"action":"dispatch_loop","workflow":"worker-reviewer","title":"Short title","spec_markdown":"Markdown spec","max_cycles":3,"from_head":true,"commit_on_pass":false}',
     '```',
     '4. Inspect a loop run (structured diagnostics, artifacts, logs):',
     '```hub-action',
@@ -317,6 +317,10 @@ export function buildStudioManualSystemPrompt(ctx: StudioManualContext): string 
     '```hub-action',
     '{"action":"git_diff_branch","branch":"dash-mission"}',
     '```',
+    '12. Safely delete a clean/merged local branch (`git branch -d`, refuses unmerged or protected branches):',
+    '```hub-action',
+    '{"action":"git_delete_branch","branch":"dash-mission"}',
+    '```',
     'Only emit ```hub-action blocks when the user asks you to perform a concrete Studio action; otherwise answer directly and concisely.',
   ]
     .filter(Boolean)
@@ -346,7 +350,7 @@ export function renderChatHelpMarkdown(locale: Locale, ctx: StudioManualContext)
   const workflowsLine =
     ctx.availableWorkflows && ctx.availableWorkflows.length > 0
       ? ctx.availableWorkflows.map((w) => `\`${w}\``).join(', ')
-      : '`fast-worker-reviewer`';
+      : '`worker-reviewer`, `planner-worker-reviewer`, `worker`';
 
   const bullets = STUDIO_MANUAL_ITEMS.map((item) => {
     const cmd = item.slashCommand ? ` · \`${item.slashCommand}\`` : '';

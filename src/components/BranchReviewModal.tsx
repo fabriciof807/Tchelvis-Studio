@@ -13,6 +13,7 @@ import {
   GitMergeIcon,
   RefreshIcon,
   SquareIcon,
+  TrashIcon,
 } from './Icons';
 
 interface DiffSection {
@@ -50,6 +51,7 @@ export const BranchReviewModal: React.FC = () => {
   const checkBranchMerge = useWorkspaceStore((s) => s.checkBranchMerge);
   const mergeBranchIntoMain = useWorkspaceStore((s) => s.mergeBranchIntoMain);
   const commitGitChanges = useWorkspaceStore((s) => s.commitGitChanges);
+  const deleteCleanGitBranch = useWorkspaceStore((s) => s.deleteCleanGitBranch);
   const startBranchPreview = useWorkspaceStore((s) => s.startBranchPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
@@ -70,6 +72,7 @@ export const BranchReviewModal: React.FC = () => {
   const [launchingBranch, setLaunchingBranch] = useState(false);
   const [commitMessage, setCommitMessage] = useState('');
   const [commitBusy, setCommitBusy] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const open = Boolean(branchReviewTarget);
 
@@ -147,6 +150,14 @@ export const BranchReviewModal: React.FC = () => {
   const baseBranch = diffData?.base_branch ?? 'main';
   const isBaseBranch = branchReviewTarget === baseBranch;
   const isPlayingThisBranch = Boolean(previewStatus?.running && previewBranch === branchReviewTarget);
+  const canDeleteCleanBranch = Boolean(
+    !isBaseBranch &&
+      branchReviewTarget !== 'main' &&
+      branchReviewTarget !== 'master' &&
+      diffData &&
+      !diffData.is_current &&
+      diffData.ahead_count === 0
+  );
 
   const handlePlayBranch = async () => {
     setLaunchingBranch(true);
@@ -225,6 +236,24 @@ export const BranchReviewModal: React.FC = () => {
       setMergeError(err instanceof Error ? err.message : String(err));
     } finally {
       setCommitBusy(false);
+    }
+  };
+
+  const handleDeleteCleanBranch = async () => {
+    if (!canDeleteCleanBranch || deleteBusy) return;
+    setDeleteBusy(true);
+    setMergeError(null);
+    try {
+      const res = await deleteCleanGitBranch(branchReviewTarget);
+      if (res.deleted) {
+        closeBranchReview();
+      } else {
+        setMergeError(res.message);
+      }
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -347,6 +376,20 @@ export const BranchReviewModal: React.FC = () => {
             >
               <span>{t('git.openPlaytestPanel')}</span>
             </button>
+
+            {canDeleteCleanBranch && (
+              <button
+                type="button"
+                className="btn-ghost-sm inline-icon-btn branch-delete-btn"
+                data-testid="branch-review-delete-btn"
+                disabled={deleteBusy || mergeBusy}
+                onClick={() => void handleDeleteCleanBranch()}
+                title={t('git.deleteCleanBranchTooltip')}
+              >
+                <TrashIcon size={12} />
+                <span>{deleteBusy ? t('git.deletingBranch') : t('git.deleteCleanBranch')}</span>
+              </button>
+            )}
 
             <button
               type="button"

@@ -109,7 +109,7 @@ describe('Spec 06: Create Project-Local Loop Workflows & Chat Integration', () =
     );
   });
 
-  it('parses /loop --workflow and /loop <workflow>: <prompt> variants', () => {
+  it('parses /loop --workflow, --commit-on-pass, and /loop <workflow>: <prompt> variants', () => {
     expect(
       parseLoopSlashCommand('/loop --workflow custom-gameplay-loop Implementar pulo duplo')
     ).toEqual({
@@ -125,9 +125,25 @@ describe('Spec 06: Create Project-Local Loop Workflows & Chat Integration', () =
     });
 
     expect(parseLoopSlashCommand('/loop Adicionar som de passos')).toEqual({
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-reviewer',
       title: 'Adicionar som de passos',
       prompt: 'Adicionar som de passos',
+    });
+
+    expect(parseLoopSlashCommand('/loop --commit-on-pass Ajustar hitbox')).toEqual({
+      workflow: 'worker-reviewer',
+      title: 'Ajustar hitbox',
+      prompt: 'Ajustar hitbox',
+      commitOnPass: true,
+    });
+
+    expect(
+      parseLoopSlashCommand('/loop --workflow worker --commit-on-pass Corrigir shader')
+    ).toEqual({
+      workflow: 'worker',
+      title: 'Corrigir shader',
+      prompt: 'Corrigir shader',
+      commitOnPass: true,
     });
   });
 

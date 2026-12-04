@@ -206,6 +206,7 @@ export interface DispatchLoopOptions {
   max_cycles?: number | null;
   from_head?: boolean;
   from_ref?: string | null;
+  commit_on_pass?: boolean;
 }
 
 export interface ResumeLoopOptions {
@@ -585,6 +586,7 @@ export interface GitBranchInfo {
   name: string;
   is_current: boolean;
   is_remote: boolean;
+  is_merged?: boolean;
   last_commit_short?: string | null;
 }
 
@@ -626,6 +628,12 @@ export interface GitCommitResult {
   branch: string;
   commit_short?: string | null;
   files_count: number;
+  message: string;
+}
+
+export interface GitDeleteBranchResult {
+  deleted: boolean;
+  branch: string;
   message: string;
 }
 
@@ -1136,43 +1144,54 @@ pre { font-size: 12px; color: #94a3b8; white-space: pre-wrap; }
 
 const mockWorkflows: LoopWorkflowInfo[] = [
   {
-    name: 'fast-worker-reviewer',
+    name: 'worker-reviewer',
     source: 'preset',
-    description: 'Implementa e revisa em ciclo rápido',
+    description: 'Implementa, valida com gate determinístico e revisa',
     stages: [
       { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      {
+        id: 'gate',
+        role: 'command',
+        edits: false,
+        verdict_gate: false,
+        default_model: 'auto-detect',
+        model_source: 'command',
+      },
       { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
     ],
   },
   {
-    name: 'designer-worker-reviewer',
+    name: 'planner-worker-reviewer',
     source: 'preset',
-    description: 'Projeta a solução, implementa e revisa antes de aprovar',
-    stages: [
-      { id: 'design', role: 'designer', edits: false, verdict_gate: false },
-      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
-      { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
-    ],
-  },
-  {
-    name: 'worker-reviewer-critic',
-    source: 'preset',
-    description: 'Implementa, revisa e audita antes de aprovar',
-    stages: [
-      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
-      { id: 'review', role: 'reviewer', edits: false, verdict_gate: false },
-      { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
-    ],
-  },
-  {
-    name: 'planner-worker-tester-critic',
-    source: 'preset',
-    description: 'Planeja, implementa, testa e audita antes de aprovar',
+    description: 'Planeja, implementa, valida com gate e revisa antes de aprovar',
     stages: [
       { id: 'plan', role: 'planner', edits: false, verdict_gate: false },
       { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
-      { id: 'test', role: 'tester', edits: true, verdict_gate: false },
-      { id: 'audit', role: 'critic', edits: false, verdict_gate: true },
+      {
+        id: 'gate',
+        role: 'command',
+        edits: false,
+        verdict_gate: false,
+        default_model: 'auto-detect',
+        model_source: 'command',
+      },
+      { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+    ],
+  },
+  {
+    name: 'worker',
+    source: 'preset',
+    description: 'Implementa e encerra automaticamente quando o gate determinístico passa',
+    stages: [
+      { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+      {
+        id: 'gate',
+        role: 'command',
+        edits: false,
+        verdict_gate: false,
+        default_model: 'auto-detect',
+        model_source: 'command',
+      },
     ],
   },
 ];
@@ -1191,11 +1210,11 @@ const mockLoopSpecs = new Map<string, string>([
 const mockLoopRuns: LoopRunState[] = [
   {
     run_id: 'run-20261203-esc01',
-    workflow: 'fast-worker-reviewer',
+    workflow: 'worker-reviewer',
     title: 'Refatorar colisão em quinas e invulnerabilidade do dash',
     status: 'escalated',
     raw_status: 'ESCALATE',
-    branch: 'loop/fast-worker-reviewer-run-20261203-esc01',
+    branch: 'loop/worker-reviewer-run-20261203-esc01',
     worktree_path: null,
     current_stage: 'review',
     current_cycle: 3,
@@ -1270,11 +1289,11 @@ const mockLoopRuns: LoopRunState[] = [
   },
   {
     run_id: 'run-20261123-01',
-    workflow: 'fast-worker-reviewer',
+    workflow: 'worker-reviewer',
     title: 'Implementar barra de calor no HUD',
     status: 'completed',
     raw_status: 'PASS',
-    branch: 'loop/fast-worker-reviewer-run-20261123-01',
+    branch: 'loop/worker-reviewer-run-20261123-01',
     worktree_path: null,
     current_stage: 'review',
     current_cycle: 1,
@@ -1366,8 +1385,8 @@ let mockKanbanBoard: KanbanBoard = {
 };
 
 let mockBranches: GitBranchInfo[] = [
-  { name: 'main', is_current: true, is_remote: false, last_commit_short: 'a1b2c3d' },
-  { name: 'feat/heat-bar', is_current: false, is_remote: false, last_commit_short: 'd4e5f6a' },
+  { name: 'main', is_current: true, is_remote: false, is_merged: false, last_commit_short: 'a1b2c3d' },
+  { name: 'feat/heat-bar', is_current: false, is_remote: false, is_merged: false, last_commit_short: 'd4e5f6a' },
 ];
 let mockCurrentBranch: string | null = 'main';
 
@@ -1898,7 +1917,8 @@ export const ipc = {
     const stages = found.stages ?? [];
     return {
       workflow: { ...found, stages: stages.map((s) => ({ ...s })) },
-      models_configured: stages.length > 0 && stages.every((s) => Boolean(s.default_model)),
+      models_configured:
+        stages.length > 0 && stages.every((s) => s.role === 'command' || Boolean(s.default_model)),
       pending_confirmation: false,
       warnings: [],
       raw_models_output: '',
@@ -2716,7 +2736,11 @@ export const ipc = {
       throw new Error("cannot merge branch 'main' into itself");
     }
     mockCurrentBranch = 'main';
-    mockBranches = mockBranches.map((b) => ({ ...b, is_current: b.name === 'main' }));
+    mockBranches = mockBranches.map((b) => ({
+      ...b,
+      is_current: b.name === 'main',
+      is_merged: b.name === clean ? true : b.is_merged,
+    }));
     emitMockEvent('git://branch-changed', 'main');
     return {
       merged: true,
@@ -2745,6 +2769,35 @@ export const ipc = {
       commit_short: sha,
       files_count: 1,
       message: `Committed changes on '${currentBranch}' (${sha}): ${cleanMsg} (mock).`,
+    };
+  },
+
+  async gitDeleteBranch(branchName: string): Promise<GitDeleteBranchResult> {
+    if (isTauriEnv()) {
+      return invoke<GitDeleteBranchResult>('git_delete_branch', { branchName });
+    }
+    const clean = validateMockBranchName(branchName);
+    if (clean === 'main' || clean === 'master') {
+      throw new Error(`cannot delete protected base branch '${clean}'`);
+    }
+    if (clean === mockCurrentBranch) {
+      throw new Error(`cannot delete currently checked-out branch '${clean}'`);
+    }
+    const target = mockBranches.find((b) => !b.is_remote && b.name === clean);
+    if (!target) {
+      throw new Error(`branch '${clean}' does not exist`);
+    }
+    if (!target.is_merged) {
+      throw new Error(
+        `branch '${clean}' is not clean/merged into 'main'; only merged branches with no unmerged commits can be deleted`
+      );
+    }
+    mockBranches = mockBranches.filter((b) => b.is_remote || b.name !== clean);
+    emitMockEvent('git://branch-changed', mockCurrentBranch ?? 'main');
+    return {
+      deleted: true,
+      branch: clean,
+      message: `Deleted clean branch '${clean}' (mock).`,
     };
   },
 

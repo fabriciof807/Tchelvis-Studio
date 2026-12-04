@@ -385,4 +385,165 @@ describe('Branch review, playtest on branch, and merge into main', () => {
     expect(toolNames).toEqual(['git_commit', 'git_merge_branch']);
     expect(lastMsg?.tool_calls?.every((tc) => tc.status === 'completed')).toBe(true);
   });
+
+  it('shows clean-branch delete button in BranchSelector only for merged non-current non-base branches', async () => {
+    useWorkspaceStore.setState({
+      gitBranches: {
+        is_git_repo: true,
+        current_branch: 'main',
+        is_detached: false,
+        dirty_files_count: 0,
+        branches: [
+          { name: 'main', is_current: true, is_remote: false, is_merged: false, last_commit_short: '1112223' },
+          { name: 'feat/merged-clean', is_current: false, is_remote: false, is_merged: true, last_commit_short: 'aaa1111' },
+          { name: 'feat/unmerged-wip', is_current: false, is_remote: false, is_merged: false, last_commit_short: 'bbb2222' },
+        ],
+      },
+    });
+
+    const deleteSpy = vi.spyOn(ipc, 'gitDeleteBranch').mockResolvedValue({
+      deleted: true,
+      branch: 'feat/merged-clean',
+      message: "Removed clean branch 'feat/merged-clean'.",
+    });
+    vi.spyOn(ipc, 'gitListBranches').mockResolvedValue({
+      is_git_repo: true,
+      current_branch: 'main',
+      is_detached: false,
+      dirty_files_count: 0,
+      branches: [
+        { name: 'main', is_current: true, is_remote: false, is_merged: false, last_commit_short: '1112223' },
+        { name: 'feat/unmerged-wip', is_current: false, is_remote: false, is_merged: false, last_commit_short: 'bbb2222' },
+      ],
+    });
+
+    const view = render(<BranchSelector />);
+    // Open branch selector popover
+    fireEvent.click(view.getByRole('button', { name: /main/i }));
+
+    expect(view.queryByTestId('branch-delete-main')).toBeNull();
+    expect(view.queryByTestId('branch-delete-feat/unmerged-wip')).toBeNull();
+    const cleanDeleteBtn = view.getByTestId('branch-delete-feat/merged-clean');
+    expect(cleanDeleteBtn).toBeTruthy();
+
+    fireEvent.click(cleanDeleteBtn);
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('feat/merged-clean');
+    });
+  });
+
+  it('allows deleting a clean merged branch from BranchReviewModal', async () => {
+    useWorkspaceStore.setState({
+      gitBranches: {
+        is_git_repo: true,
+        current_branch: 'main',
+        is_detached: false,
+        dirty_files_count: 0,
+        branches: [
+          { name: 'main', is_current: true, is_remote: false, is_merged: false, last_commit_short: '1112223' },
+          { name: 'feat/merged-clean', is_current: false, is_remote: false, is_merged: true, last_commit_short: 'aaa1111' },
+        ],
+      },
+    });
+
+    vi.spyOn(ipc, 'gitDiffBranch').mockResolvedValue({
+      branch: 'feat/merged-clean',
+      base_branch: 'main',
+      is_current: false,
+      ahead_count: 0,
+      behind_count: 0,
+      uncommitted_count: 0,
+      commits: [],
+      files: [],
+      diff: '',
+      truncated: false,
+    });
+    const deleteSpy = vi.spyOn(ipc, 'gitDeleteBranch').mockResolvedValue({
+      deleted: true,
+      branch: 'feat/merged-clean',
+      message: "Removed clean branch 'feat/merged-clean'.",
+    });
+    vi.spyOn(ipc, 'gitListBranches').mockResolvedValue({
+      is_git_repo: true,
+      current_branch: 'main',
+      is_detached: false,
+      dirty_files_count: 0,
+      branches: [
+        { name: 'main', is_current: true, is_remote: false, is_merged: false, last_commit_short: '1112223' },
+      ],
+    });
+
+    useWorkspaceStore.getState().openBranchReview('feat/merged-clean');
+    const view = render(<BranchReviewModal />);
+
+    const deleteBtn = await waitFor(() => view.getByTestId('branch-review-delete-btn'));
+    fireEvent.click(deleteBtn);
+
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('feat/merged-clean');
+      expect(useWorkspaceStore.getState().branchReviewTarget).toBeNull();
+    });
+  });
+
+  it('supports /git delete slash command and git_delete_branch hub-action in Chat Assistant', async () => {
+    expect(parseGitSlashCommand('/git delete feat/merged-clean')).toEqual({
+      kind: 'delete_branch',
+      branch: 'feat/merged-clean',
+    });
+    expect(parseGitSlashCommand('/git delete-branch feat/old')).toEqual({
+      kind: 'delete_branch',
+      branch: 'feat/old',
+    });
+
+    useWorkspaceStore.setState({
+      chatMessages: [],
+      isSendingChat: false,
+      chatBackendMode: 'local',
+      localLlmConfig: {
+        provider: 'llamacpp',
+        model: 'lfm3-1.7b',
+        baseUrls: {
+          ollama: 'http://127.0.0.1:11434',
+          lmstudio: 'http://127.0.0.1:1234',
+          llamacpp: 'http://127.0.0.1:8080',
+        },
+      },
+    });
+
+    const deleteSpy = vi.spyOn(ipc, 'gitDeleteBranch').mockResolvedValue({
+      deleted: true,
+      branch: 'feat/merged-clean',
+      message: "Removed clean branch 'feat/merged-clean'.",
+    });
+    vi.spyOn(ipc, 'gitListBranches').mockResolvedValue({
+      is_git_repo: true,
+      current_branch: 'main',
+      is_detached: false,
+      dirty_files_count: 0,
+      branches: [
+        { name: 'main', is_current: true, is_remote: false, is_merged: false, last_commit_short: '1112223' },
+      ],
+    });
+
+    await useWorkspaceStore.getState().sendChatMessage('/git delete feat/merged-clean');
+    expect(deleteSpy).toHaveBeenCalledWith('feat/merged-clean');
+
+    deleteSpy.mockClear();
+    vi.spyOn(ipc, 'localLlmChat').mockResolvedValue({
+      reply_text: [
+        'Vou remover a branch limpa agora:',
+        '```hub-action',
+        '{"action":"git_delete_branch","branch":"feat/merged-clean"}',
+        '```',
+      ].join('\n'),
+      provider: 'llamacpp',
+      model: 'lfm3-1.7b',
+    });
+
+    await useWorkspaceStore.getState().sendChatMessage('Remova a branch limpa feat/merged-clean');
+    expect(deleteSpy).toHaveBeenCalledWith('feat/merged-clean');
+    const lastMsg = useWorkspaceStore.getState().chatMessages.at(-1);
+    expect(lastMsg?.tool_calls?.map((tc) => tc.name)).toEqual(['git_delete_branch']);
+    expect(lastMsg?.tool_calls?.[0]?.status).toBe('completed');
+  });
 });

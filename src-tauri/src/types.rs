@@ -404,6 +404,7 @@ pub struct DispatchLoopOptions {
     pub max_cycles: Option<u32>,
     pub from_head: bool,
     pub from_ref: Option<String>,
+    pub commit_on_pass: bool,
 }
 
 /// Optional flags passed when resuming a loop via `tchelvis loop resume <run_id>`.
@@ -811,6 +812,8 @@ pub struct GitBranchInfo {
     pub name: String,
     pub is_current: bool,
     pub is_remote: bool,
+    #[serde(default)]
+    pub is_merged: bool,
     pub last_commit_short: Option<String>,
 }
 
@@ -862,6 +865,14 @@ pub struct GitCommitResult {
     pub branch: String,
     pub commit_short: Option<String>,
     pub files_count: usize,
+    pub message: String,
+}
+
+/// Result returned by `git_delete_branch` (safe clean/merged local branch removal).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GitDeleteBranchResult {
+    pub deleted: bool,
+    pub branch: String,
     pub message: String,
 }
 

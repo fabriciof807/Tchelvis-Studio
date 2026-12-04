@@ -7106,6 +7106,32 @@ button:disabled {
   }
 }
 
+.branch-clean-tag {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--hub-success);
+  background: color-mix(in srgb, var(--hub-success) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--hub-success) 28%, transparent);
+  border-radius: 3px;
+  padding: 0 5px;
+  line-height: 16px;
+  flex-shrink: 0;
+}
+
+.branch-delete-btn {
+  color: var(--hub-muted);
+}
+
+.branch-delete-btn:hover:not(:disabled) {
+  color: var(--hub-danger);
+  border-color: color-mix(in srgb, var(--hub-danger) 40%, transparent);
+}
+
+.stage-command-row {
+  background: color-mix(in srgb, var(--hub-surface-2) 60%, transparent);
+  border-style: dashed;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

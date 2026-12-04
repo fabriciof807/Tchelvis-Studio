@@ -35,11 +35,11 @@ use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
     FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchDiffResult, GitBranchListResult,
-    GitCommitResult, GitSwitchBranchResult, GlobalConfig, KanbanBoard, KanbanCard, LensInfo,
-    LoopCheckResult, LoopInspectResult, LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo,
-    MarkdownFilePayload, MergeCheckResult, MergeResult, NativeRunLogLine, NativeRunResult,
-    PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus,
-    ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions,
+    GitCommitResult, GitDeleteBranchResult, GitSwitchBranchResult, GlobalConfig, KanbanBoard,
+    KanbanCard, LensInfo, LoopCheckResult, LoopInspectResult, LoopRunState, LoopWorkflowDetails,
+    LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult, NativeRunLogLine,
+    NativeRunResult, PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck,
+    PreviewStatus, ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions,
     TchelvisLoopSyncStatus, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
     WorkspaceInfo, WriteMarkdownResult,
 };
@@ -1114,6 +1114,14 @@ pub fn cmd_git_commit(
 ) -> Result<GitCommitResult, String> {
     let root = state.active_root()?;
     git_ops::commit_changes(&root, &message, stage_all)
+}
+
+pub fn cmd_git_delete_branch(
+    state: &AppStateInner,
+    branch_name: String,
+) -> Result<GitDeleteBranchResult, String> {
+    let root = state.active_root()?;
+    git_ops::delete_clean_branch(&root, &branch_name, &state.default_branch())
 }
 
 pub fn cmd_git_list_orphan_worktrees(state: &AppStateInner) -> Result<Vec<String>, String> {
@@ -2197,6 +2205,19 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn git_delete_branch(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        branch_name: String,
+    ) -> Result<GitDeleteBranchResult, String> {
+        let res = run_blocking(&state, move |s| cmd_git_delete_branch(s, branch_name)).await?;
+        if res.deleted {
+            let _ = app.emit("git://branch-changed", &res.branch);
+        }
+        Ok(res)
+    }
+
+    #[tauri::command]
     pub async fn detect_project_stack(
         state: State<'_, AppState>,
         persist: Option<bool>,
@@ -2328,6 +2349,7 @@ mod desktop_ipc {
                 git_check_branch_merge,
                 git_merge_branch,
                 git_commit,
+                git_delete_branch,
             ])
             .run(tauri::generate_context!())
             .expect("error while running Game Dev Hub");
@@ -2391,7 +2413,7 @@ mod tests {
         assert_eq!(cmd_list_lenses(&state).unwrap().len(), 1);
 
         let workflows = cmd_list_loop_workflows(&state).unwrap();
-        assert!(workflows.iter().any(|w| w.name == "fast-worker-reviewer"));
+        assert!(workflows.iter().any(|w| w.name == "worker-reviewer"));
 
         let mut custom_state = AppState::new(GlobalConfig {
             sidecar: types::SidecarConfig {
@@ -2401,12 +2423,12 @@ mod tests {
             ..GlobalConfig::default()
         });
         let _ = cmd_open_workspace(&custom_state, dir.path().to_string_lossy().to_string()).unwrap();
-        let check = cmd_check_loop(&custom_state, "fast-worker-reviewer".into(), None, None).unwrap();
+        let check = cmd_check_loop(&custom_state, "worker-reviewer".into(), None, None).unwrap();
         assert!(!check.tchelvis_available);
 
         let dispatched = cmd_dispatch_loop(
             &custom_state,
-            "fast-worker-reviewer".into(),
+            "worker-reviewer".into(),
             "Dash".into(),
             "Implement dash".into(),
             Some(DispatchLoopOptions {
@@ -2414,6 +2436,7 @@ mod tests {
                 max_cycles: Some(2),
                 from_head: true,
                 from_ref: None,
+                commit_on_pass: false,
             }),
         )
         .unwrap();

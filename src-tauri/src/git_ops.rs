@@ -1,7 +1,7 @@
 use crate::fs_watcher::parse_loop_run_state;
 use crate::types::{
     GitBranchDiffResult, GitBranchFileChange, GitBranchInfo, GitBranchListResult, GitCommitResult,
-    GitSwitchBranchResult, LoopRunState, MergeCheckResult, MergeResult,
+    GitDeleteBranchResult, GitSwitchBranchResult, LoopRunState, MergeCheckResult, MergeResult,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -411,6 +411,20 @@ pub fn list_branches(workspace_root: &Path) -> Result<GitBranchListResult, Strin
         .map(|v| v.len())
         .unwrap_or(0);
 
+    let base_branch = resolve_merge_target_branch(workspace_root, "main").ok();
+    let mut merged_into_base: HashSet<String> = HashSet::new();
+    if let Some(ref base) = base_branch {
+        let merged_arg = format!("--merged={base}");
+        if let Ok(merged_out) = run_git(
+            workspace_root,
+            &["for-each-ref", &merged_arg, "--format=%(refname:short)", "refs/heads"],
+        ) {
+            for line in merged_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                merged_into_base.insert(line.to_string());
+            }
+        }
+    }
+
     let mut branches = Vec::new();
 
     if let Ok(local_out) = run_git(
@@ -431,10 +445,15 @@ pub fn list_branches(workspace_root: &Path) -> Result<GitBranchListResult, Strin
                 .map(|(n, c)| (n.trim().to_string(), Some(c.trim().to_string())))
                 .unwrap_or_else(|| (trimmed.to_string(), None));
             let is_current = cur.as_deref() == Some(name.as_str());
+            let is_protected = name == "main"
+                || name == "master"
+                || base_branch.as_deref() == Some(name.as_str());
+            let is_merged = !is_protected && merged_into_base.contains(&name);
             branches.push(GitBranchInfo {
                 name,
                 is_current,
                 is_remote: false,
+                is_merged,
                 last_commit_short: commit.filter(|c| !c.is_empty()),
             });
         }
@@ -464,6 +483,7 @@ pub fn list_branches(workspace_root: &Path) -> Result<GitBranchListResult, Strin
                 name,
                 is_current: false,
                 is_remote: true,
+                is_merged: false,
                 last_commit_short: commit.filter(|c| !c.is_empty()),
             });
         }
@@ -931,6 +951,68 @@ pub fn merge_branch(
     })
 }
 
+/// Safely deletes a clean/merged local branch (`git branch -d`, never `-D`).
+/// Refuses to delete protected base branches (`main`, `master`, default branch),
+/// the currently checked-out branch, branches checked out in another worktree,
+/// or branches that still have commits not merged into the base branch.
+pub fn delete_clean_branch(
+    workspace_root: &Path,
+    branch_name: &str,
+    default_branch: &str,
+) -> Result<GitDeleteBranchResult, String> {
+    validate_branch_name(branch_name)?;
+    if run_git(workspace_root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Err("workspace is not a Git repository".to_string());
+    }
+    if !branch_exists(workspace_root, branch_name) {
+        return Err(format!("branch '{branch_name}' does not exist"));
+    }
+
+    let base_branch = resolve_merge_target_branch(workspace_root, default_branch)?;
+    if branch_name == "main" || branch_name == "master" || branch_name == base_branch {
+        return Err(format!(
+            "cannot delete protected base branch '{branch_name}'"
+        ));
+    }
+
+    let cur = current_branch(workspace_root)?;
+    if cur.as_deref() == Some(branch_name) {
+        return Err(format!(
+            "cannot delete currently checked-out branch '{branch_name}'; switch to '{base_branch}' first"
+        ));
+    }
+
+    let _ = cleanup_branch_preview_worktree(workspace_root);
+
+    if let Some(wt) = find_worktree_for_branch(workspace_root, branch_name) {
+        return Err(format!(
+            "branch '{branch_name}' is currently checked out in worktree '{}'",
+            wt.display()
+        ));
+    }
+
+    let branch_ref = format!("refs/heads/{branch_name}");
+    let base_ref = format!("refs/heads/{base_branch}");
+    if run_git(
+        workspace_root,
+        &["merge-base", "--is-ancestor", &branch_ref, &base_ref],
+    )
+    .is_err()
+    {
+        return Err(format!(
+            "branch '{branch_name}' is not clean/merged into '{base_branch}'; only merged branches with no unmerged commits can be deleted"
+        ));
+    }
+
+    run_git(workspace_root, &["branch", "-d", branch_name])?;
+
+    Ok(GitDeleteBranchResult {
+        deleted: true,
+        branch: branch_name.to_string(),
+        message: format!("Deleted clean branch '{branch_name}'"),
+    })
+}
+
 fn find_worktree_for_branch(workspace_root: &Path, branch_name: &str) -> Option<PathBuf> {
     let out = run_git(workspace_root, &["worktree", "list", "--porcelain"]).ok()?;
     let target_ref = format!("refs/heads/{branch_name}");
@@ -1293,5 +1375,53 @@ mod tests {
         assert!(merged.merged);
         assert_eq!(current_branch(repo.path()).unwrap().as_deref(), Some("main"));
         assert!(repo.path().join("scripts/abilities/dash.gd").exists());
+    }
+
+    #[test]
+    fn delete_clean_branch_removes_merged_and_blocks_unmerged_or_protected() {
+        let repo = init_temp_repo();
+
+        // Create an unmerged branch with a commit
+        create_branch(repo.path(), "feat/unmerged", None).unwrap();
+        fs::write(repo.path().join("wip.txt"), "wip\n").unwrap();
+        commit_changes(repo.path(), "wip commit", true).unwrap();
+
+        // Create a clean branch at main (zero unmerged commits)
+        switch_branch(repo.path(), "main").unwrap();
+        create_branch(repo.path(), "chore/clean-empty", None).unwrap();
+
+        // Cannot delete currently checked-out branch
+        let cur_err = delete_clean_branch(repo.path(), "chore/clean-empty", "main").unwrap_err();
+        assert!(cur_err.contains("currently checked-out"));
+
+        switch_branch(repo.path(), "main").unwrap();
+
+        // Cannot delete protected base branch
+        let main_err = delete_clean_branch(repo.path(), "main", "main").unwrap_err();
+        assert!(main_err.contains("protected"));
+
+        // Cannot delete unmerged branch
+        let unmerged_err = delete_clean_branch(repo.path(), "feat/unmerged", "main").unwrap_err();
+        assert!(unmerged_err.contains("not clean/merged"));
+
+        // list_branches marks clean/merged branch with is_merged = true and unmerged = false
+        let listed = list_branches(repo.path()).unwrap();
+        let clean_info = listed.branches.iter().find(|b| b.name == "chore/clean-empty").unwrap();
+        let unmerged_info = listed.branches.iter().find(|b| b.name == "feat/unmerged").unwrap();
+        assert!(clean_info.is_merged);
+        assert!(!unmerged_info.is_merged);
+
+        // Clean branch deletes safely
+        let deleted = delete_clean_branch(repo.path(), "chore/clean-empty", "main").unwrap();
+        assert!(deleted.deleted);
+        assert_eq!(deleted.branch, "chore/clean-empty");
+        assert!(!branch_exists(repo.path(), "chore/clean-empty"));
+
+        // After merging feat/unmerged, it becomes clean/merged and can be deleted
+        let merged = merge_branch(repo.path(), "feat/unmerged", "main", false).unwrap();
+        assert!(merged.merged);
+        let deleted_merged = delete_clean_branch(repo.path(), "feat/unmerged", "main").unwrap();
+        assert!(deleted_merged.deleted);
+        assert!(!branch_exists(repo.path(), "feat/unmerged"));
     }
 }

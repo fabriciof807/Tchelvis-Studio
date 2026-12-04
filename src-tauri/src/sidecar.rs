@@ -88,25 +88,6 @@ fn extract_run_id_from_output(stdout: &str, stderr: &str) -> Option<String> {
     None
 }
 
-fn find_new_run_dir(runs_dir: &Path, existing_runs: &HashSet<String>) -> Option<PathBuf> {
-    let entries = fs::read_dir(runs_dir).ok()?;
-    let mut candidates: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    candidates.sort();
-    for run_dir in candidates.into_iter().rev() {
-        let Some(name) = run_dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !existing_runs.contains(name) {
-            return Some(run_dir);
-        }
-    }
-    None
-}
-
 /// Resolves the Pi Durable CLI binary, falling back from legacy `dpi-backend` to `pi`.
 pub fn resolve_pi_binary(bin_name: &str) -> Option<PathBuf> {
     if let Some(path) = find_binary_in_path(bin_name) {
@@ -1322,7 +1303,7 @@ pub fn loop_tool_definition() -> serde_json::Value {
             "properties": {
                 "workflow": {
                     "type": "string",
-                    "description": "Workflow name (e.g. fast-worker-reviewer, designer-worker-reviewer)."
+                    "description": "Workflow name (e.g. worker-reviewer, planner-worker-reviewer, worker)."
                 },
                 "title": {
                     "type": "string",
@@ -1341,6 +1322,10 @@ pub fn loop_tool_definition() -> serde_json::Value {
                 "from_head": {
                     "type": "boolean",
                     "description": "Start from HEAD even if the workspace has uncommitted changes."
+                },
+                "commit_on_pass": {
+                    "type": "boolean",
+                    "description": "Publish/commit the loop branch only if the loop finishes with PASS (--commit-on-pass)."
                 },
                 "use_overrides": {
                     "type": "array",
@@ -1538,7 +1523,7 @@ impl ProcessPiAdapter {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("unknown");
         let workflows_label = if envelope.active_context.available_workflows.is_empty() {
-            "fast-worker-reviewer".to_string()
+            "worker-reviewer, planner-worker-reviewer, worker".to_string()
         } else {
             envelope.active_context.available_workflows.join(", ")
         };
@@ -2188,12 +2173,23 @@ fn parse_workflow_toml(path: &Path, stem: &str, source: &str) -> LoopWorkflowInf
                     let Some(tbl) = item.as_table() else {
                         continue;
                     };
+                    let command_val = tbl
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
                     let role = tbl
                         .get("role")
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "worker".to_string());
+                        .unwrap_or_else(|| {
+                            if command_val.is_some() {
+                                "command".to_string()
+                            } else {
+                                "worker".to_string()
+                            }
+                        });
                     let count = role_counts.entry(role.clone()).or_insert(0);
                     *count += 1;
                     let fallback_id = if *count == 1 {
@@ -2207,21 +2203,32 @@ fn parse_workflow_toml(path: &Path, stem: &str, source: &str) -> LoopWorkflowInf
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(fallback_id);
-                    let edits = tbl
-                        .get("edits")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or_else(|| role_default_edits(&role));
-                    let verdict_gate = tbl
-                        .get("verdict_gate")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or_else(|| role_default_verdict_gate(&role));
+                    let is_command = role == "command";
+                    let edits = if is_command {
+                        false
+                    } else {
+                        tbl.get("edits")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| role_default_edits(&role))
+                    };
+                    let verdict_gate = if is_command {
+                        false
+                    } else {
+                        tbl.get("verdict_gate")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| role_default_verdict_gate(&role))
+                    };
                     stages.push(LoopWorkflowStageInfo {
                         id,
                         role,
                         edits,
                         verdict_gate,
-                        default_model: None,
-                        model_source: None,
+                        default_model: if is_command { command_val } else { None },
+                        model_source: if is_command {
+                            Some("command".to_string())
+                        } else {
+                            None
+                        },
                     });
                 }
             }
@@ -2283,7 +2290,31 @@ fn preset_stages(name: &str) -> Vec<LoopWorkflowStageInfo> {
         default_model: None,
         model_source: None,
     };
+    let make_gate = || LoopWorkflowStageInfo {
+        id: "gate".to_string(),
+        role: "command".to_string(),
+        edits: false,
+        verdict_gate: false,
+        default_model: Some("auto-detect".to_string()),
+        model_source: Some("command".to_string()),
+    };
     match name {
+        "worker-reviewer" => vec![
+            make("implement", "worker", true, false),
+            make_gate(),
+            make("review", "reviewer", false, true),
+        ],
+        "planner-worker-reviewer" => vec![
+            make("plan", "planner", false, false),
+            make("implement", "worker", true, false),
+            make_gate(),
+            make("review", "reviewer", false, true),
+        ],
+        "worker" => vec![
+            make("implement", "worker", true, false),
+            make_gate(),
+        ],
+        // Legacy preset definitions kept for older custom .loops/workflows/ compatibility
         "fast-worker-reviewer" => vec![
             make("implement", "worker", true, false),
             make("review", "reviewer", false, true),
@@ -2343,28 +2374,22 @@ fn merge_workflows_with_priority(
 fn default_preset_workflows() -> Vec<LoopWorkflowInfo> {
     vec![
         LoopWorkflowInfo {
-            name: "fast-worker-reviewer".to_string(),
+            name: "worker-reviewer".to_string(),
             source: "preset".to_string(),
-            description: "Implementa e revisa em ciclo rápido".to_string(),
-            stages: preset_stages("fast-worker-reviewer"),
+            description: "Implementa, valida com gate determinístico e revisa".to_string(),
+            stages: preset_stages("worker-reviewer"),
         },
         LoopWorkflowInfo {
-            name: "designer-worker-reviewer".to_string(),
+            name: "planner-worker-reviewer".to_string(),
             source: "preset".to_string(),
-            description: "Projeta a solução, implementa e revisa antes de aprovar".to_string(),
-            stages: preset_stages("designer-worker-reviewer"),
+            description: "Planeja, implementa, valida com gate e revisa antes de aprovar".to_string(),
+            stages: preset_stages("planner-worker-reviewer"),
         },
         LoopWorkflowInfo {
-            name: "worker-reviewer-critic".to_string(),
+            name: "worker".to_string(),
             source: "preset".to_string(),
-            description: "Implementa, revisa e audita antes de aprovar".to_string(),
-            stages: preset_stages("worker-reviewer-critic"),
-        },
-        LoopWorkflowInfo {
-            name: "planner-worker-tester-critic".to_string(),
-            source: "preset".to_string(),
-            description: "Planeja, implementa, testa e audita antes de aprovar".to_string(),
-            stages: preset_stages("planner-worker-tester-critic"),
+            description: "Implementa e encerra automaticamente quando o gate determinístico passa".to_string(),
+            stages: preset_stages("worker"),
         },
     ]
 }
@@ -2460,15 +2485,25 @@ fn parse_loop_models_output(output: &str, workflow: &mut LoopWorkflowInfo) -> (b
                     (right_trimmed, None)
                 };
                 if !stage_id.is_empty() && !model_part.is_empty() {
+                    let is_command = role == "command";
                     if let Some(existing) = workflow.stages.iter_mut().find(|s| s.id == stage_id) {
+                        if is_command {
+                            existing.role = "command".to_string();
+                            existing.edits = false;
+                            existing.verdict_gate = false;
+                        }
                         existing.default_model = Some(model_part.to_string());
                         existing.model_source = source_part;
                     } else {
                         workflow.stages.push(LoopWorkflowStageInfo {
                             id: stage_id.to_string(),
                             role: role.to_string(),
-                            edits: role_default_edits(role),
-                            verdict_gate: role_default_verdict_gate(role),
+                            edits: if is_command { false } else { role_default_edits(role) },
+                            verdict_gate: if is_command {
+                                false
+                            } else {
+                                role_default_verdict_gate(role)
+                            },
                             default_model: Some(model_part.to_string()),
                             model_source: source_part,
                         });
@@ -2479,7 +2514,10 @@ fn parse_loop_models_output(output: &str, workflow: &mut LoopWorkflowInfo) -> (b
     }
 
     let models_configured = !workflow.stages.is_empty()
-        && workflow.stages.iter().all(|s| s.default_model.is_some())
+        && workflow
+            .stages
+            .iter()
+            .all(|s| s.role == "command" || s.default_model.is_some())
         && warnings.is_empty();
     (models_configured, pending_confirmation, warnings)
 }
@@ -3352,6 +3390,9 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 args.push("--use".to_string());
                 args.push(entry.clone());
             }
+            if options.commit_on_pass {
+                args.push("--commit-on-pass".to_string());
+            }
 
             let mut cmd = Command::new(bin_path);
             cmd.current_dir(workspace_root)
@@ -3892,16 +3933,32 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             }
         }
 
-        // Native path: invoke `tchelvis loop resume <run_id> --detach` when CLI is installed
+        // Native path: spawn `tchelvis loop resume <run_id>` in a detached setsid() session
+        // (avoiding `--detach`, which in Tchelvis requires running inside a Herdr terminal).
         if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
             let runs_dir = workspace_root.join(".loops/runs");
             let existing_runs = snapshot_run_dirs(&runs_dir);
+
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let launch_log_rel = format!(".loops/inputs/resume-{ts}-{run_id}.launch.log");
+            let launch_log_abs = canonicalize_in_workspace(workspace_root, &launch_log_rel)?;
+            if let Some(parent) = launch_log_abs.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create .loops/inputs: {e}"))?;
+            }
+            let log_stdout = fs::File::create(&launch_log_abs)
+                .map_err(|e| format!("failed to create resume launch log: {e}"))?;
+            let log_stderr = log_stdout
+                .try_clone()
+                .map_err(|e| format!("failed to clone resume launch log handle: {e}"))?;
 
             let mut args: Vec<String> = vec![
                 "loop".to_string(),
                 "resume".to_string(),
                 run_id.to_string(),
-                "--detach".to_string(),
             ];
             if let Some(ec) = resume_opts.extra_cycles {
                 args.push("--extra-cycles".to_string());
@@ -3923,46 +3980,75 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 args.push(note.clone());
             }
 
-            let out = Command::new(&bin_path)
-                .current_dir(workspace_root)
+            let mut cmd = Command::new(&bin_path);
+            cmd.current_dir(workspace_root)
                 .args(&args)
-                .output()
-                .map_err(|e| format!("failed to run tchelvis loop resume: {e}"))?;
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_stdout))
+                .stderr(Stdio::from(log_stderr));
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to launch tchelvis loop resume: {e}"))?;
 
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-
-            if out.status.success() {
-                // Poll briefly for newly created run_dir / state.json
-                let parsed_id = extract_run_id_from_output(&stdout, &stderr);
-                for _ in 0..40 {
-                    if let Some(ref new_id) = parsed_id {
-                        let new_dir = runs_dir.join(new_id);
-                        if let Ok(raw) = fs::read_to_string(new_dir.join("state.json")) {
-                            if let Ok(mut st) = parse_loop_run_state(new_id, &new_dir, &raw) {
-                                if st.resumed_from.is_none() {
-                                    st.resumed_from = Some(run_id.to_string());
-                                }
+            let mut early_legacy_cli = false;
+            for _ in 0..50 {
+                if let Some(mut st) =
+                    try_detect_started_run(&runs_dir, &existing_runs, &launch_log_abs)
+                {
+                    if st.resumed_from.is_none() {
+                        st.resumed_from = Some(run_id.to_string());
+                    }
+                    return Ok(st);
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let log_output = fs::read_to_string(&launch_log_abs).unwrap_or_default();
+                        if let Some(mut st) =
+                            try_detect_started_run(&runs_dir, &existing_runs, &launch_log_abs)
+                        {
+                            if st.resumed_from.is_none() {
+                                st.resumed_from = Some(run_id.to_string());
+                            }
+                            if status.success() {
                                 return Ok(st);
                             }
                         }
-                    }
-                    if let Some(new_dir) = find_new_run_dir(&runs_dir, &existing_runs) {
-                        if let Some(new_id) = new_dir.file_name().and_then(|s| s.to_str()) {
-                            if let Ok(raw) = fs::read_to_string(new_dir.join("state.json")) {
-                                if let Ok(mut st) = parse_loop_run_state(new_id, &new_dir, &raw) {
-                                    if st.resumed_from.is_none() {
-                                        st.resumed_from = Some(run_id.to_string());
-                                    }
-                                    return Ok(st);
-                                }
+                        if !status.success() {
+                            let err_lower = log_output.to_ascii_lowercase();
+                            let is_legacy_cli = err_lower.contains("unrecognized subcommand")
+                                || err_lower.contains("unknown subcommand")
+                                || err_lower.contains("invalid subcommand")
+                                || err_lower.contains("unexpected argument 'resume'");
+                            if is_legacy_cli {
+                                early_legacy_cli = true;
+                                break;
                             }
+                            let detail = log_output.trim();
+                            return Err(if detail.is_empty() {
+                                format!("tchelvis loop resume failed with status {status}")
+                            } else {
+                                detail.to_string()
+                            });
                         }
+                        break;
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!("failed to poll tchelvis resume process: {e}"));
+                    }
                 }
+                thread::sleep(Duration::from_millis(50));
+            }
 
-                // If detached successfully before state.json appeared, return synthetic running state
+            if !early_legacy_cli {
+                let log_output = fs::read_to_string(&launch_log_abs).unwrap_or_default();
+                let parsed_id = extract_run_id_from_output(&log_output, "");
                 let parent_dir = runs_dir.join(run_id);
                 let parent_state = fs::read_to_string(parent_dir.join("state.json"))
                     .ok()
@@ -3979,7 +4065,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                     workflow: parent_state
                         .as_ref()
                         .map(|s| s.workflow.clone())
-                        .unwrap_or_else(|| "fast-worker-reviewer".to_string()),
+                        .unwrap_or_else(|| "worker-reviewer".to_string()),
                     title: parent_state
                         .as_ref()
                         .map(|s| s.title.clone())
@@ -4000,25 +4086,9 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                     files: Vec::new(),
                     summary: Some(format!("Retomado de {run_id} via tchelvis loop resume.")),
                     error: None,
-                    engine_pid: None,
+                    engine_pid: Some(child.id()),
                     resumed_from: Some(run_id.to_string()),
                 });
-            }
-
-            let err_lower = stderr.to_ascii_lowercase();
-            let is_legacy_cli = err_lower.contains("unrecognized subcommand")
-                || err_lower.contains("unknown subcommand")
-                || err_lower.contains("invalid subcommand")
-                || err_lower.contains("unexpected argument 'resume'");
-            if !is_legacy_cli {
-                let detail = if !stderr.trim().is_empty() {
-                    stderr.trim().to_string()
-                } else if !stdout.trim().is_empty() {
-                    stdout.trim().to_string()
-                } else {
-                    format!("tchelvis loop resume failed with status {}", out.status)
-                };
-                return Err(detail);
             }
         }
 
@@ -4029,7 +4099,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
         let existing = parse_loop_run_state(run_id, &run_dir, &raw_state)?;
 
         let workflow = if existing.workflow.trim().is_empty() {
-            "fast-worker-reviewer".to_string()
+            "worker-reviewer".to_string()
         } else {
             existing.workflow.clone()
         };
@@ -4084,6 +4154,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
             max_cycles: effective_max_cycles.or(existing.max_cycles),
             from_head: true,
             from_ref: None,
+            commit_on_pass: options.commit_on_pass,
         };
         let mut dispatched = self.dispatch_loop(
             workspace_root,
@@ -4301,6 +4372,7 @@ exit 1
             max_cycles: Some(3),
             from_head: true,
             from_ref: None,
+            commit_on_pass: true,
         };
         let state = adapter
             .dispatch_loop(

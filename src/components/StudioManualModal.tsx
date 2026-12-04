@@ -114,7 +114,7 @@ export const StudioManualModal: React.FC<StudioManualModalProps> = ({
             </span>
             <span>
               <strong>{t('manual.activeWorkflows')}:</strong>{' '}
-              {loopWorkflows.map((w) => w.name).join(', ') || 'fast-worker-reviewer'}
+              {loopWorkflows.map((w) => w.name).join(', ') || 'worker-reviewer'}
             </span>
           </div>
 

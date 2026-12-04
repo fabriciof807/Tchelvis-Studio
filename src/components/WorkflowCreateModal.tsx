@@ -5,7 +5,7 @@ import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { CloseIcon } from './Icons';
 
-const TCHELVIS_ROLES = ['planner', 'designer', 'worker', 'reviewer', 'tester', 'critic'] as const;
+const TCHELVIS_ROLES = ['planner', 'worker', 'reviewer'] as const;
 
 export interface WorkflowCreateModalProps {
   open: boolean;

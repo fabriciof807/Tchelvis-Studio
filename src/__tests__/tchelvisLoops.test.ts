@@ -41,16 +41,20 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
 
   it('provides browser/Vitest mock implementations for listLoopWorkflows, checkLoop, dispatchLoop and stopLoop', async () => {
     const workflows = await ipc.listLoopWorkflows();
-    expect(workflows.some((w) => w.name === 'fast-worker-reviewer')).toBe(true);
+    expect(workflows.some((w) => w.name === 'worker-reviewer')).toBe(true);
+    expect(workflows.some((w) => w.name === 'planner-worker-reviewer')).toBe(true);
+    expect(workflows.some((w) => w.name === 'worker')).toBe(true);
+    const wr = workflows.find((w) => w.name === 'worker-reviewer');
+    expect(wr?.stages?.find((s) => s.id === 'gate')?.role).toBe('command');
 
-    const check = await ipc.checkLoop('fast-worker-reviewer', [
+    const check = await ipc.checkLoop('worker-reviewer', [
       'implement=pi:opencode-go/deepseek-v4.1-flash',
     ]);
     expect(check.ok).toBe(true);
-    expect(check.workflow).toBe('fast-worker-reviewer');
+    expect(check.workflow).toBe('worker-reviewer');
 
     const dispatched = await ipc.dispatchLoop(
-      'fast-worker-reviewer',
+      'worker-reviewer',
       'Adicionar dash',
       'Implementar dash com cooldown',
       {
@@ -60,6 +64,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
         ],
         max_cycles: 2,
         from_head: true,
+        commit_on_pass: true,
       }
     );
     expect(dispatched.status).toBe('running');
@@ -74,14 +79,14 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(stopped?.status).toBe('cancelled');
   });
 
-  it('dispatches fast-worker-reviewer via /loop slash command in workspaceStore', async () => {
+  it('dispatches worker-reviewer via /loop slash command skipping command gate stage and supports --commit-on-pass', async () => {
     const mockRun: LoopRunState = {
       run_id: '20261125-030000-abcd',
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-reviewer',
       title: 'Corrigir colisão do escudo',
       status: 'running',
       raw_status: 'RUNNING',
-      branch: 'loop/fast-worker-reviewer-20261125-030000-abcd',
+      branch: 'loop/worker-reviewer-20261125-030000-abcd',
       worktree_path: null,
       current_stage: 'implement',
       current_cycle: 1,
@@ -92,13 +97,13 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       files: [],
     };
 
-    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop').mockResolvedValueOnce(mockRun);
-    const listSpy = vi.spyOn(ipc, 'listLoopRuns').mockResolvedValueOnce([mockRun]);
+    const dispatchSpy = vi.spyOn(ipc, 'dispatchLoop').mockResolvedValue(mockRun);
+    const listSpy = vi.spyOn(ipc, 'listLoopRuns').mockResolvedValue([mockRun]);
 
     await useWorkspaceStore.getState().sendChatMessage('/loop Corrigir colisão do escudo');
 
     expect(dispatchSpy).toHaveBeenCalledWith(
-      'fast-worker-reviewer',
+      'worker-reviewer',
       'Corrigir colisão do escudo',
       'Corrigir colisão do escudo',
       {
@@ -117,6 +122,25 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     });
     expect(useWorkspaceStore.getState().chatMessages.some((m) => m.text.includes(mockRun.run_id))).toBe(true);
 
+    await useWorkspaceStore
+      .getState()
+      .sendChatMessage('/loop --commit-on-pass Corrigir colisão do escudo');
+
+    expect(dispatchSpy).toHaveBeenLastCalledWith(
+      'worker-reviewer',
+      'Corrigir colisão do escudo',
+      'Corrigir colisão do escudo',
+      {
+        from_head: true,
+        max_cycles: 3,
+        commit_on_pass: true,
+        use_overrides: [
+          'implement=pi:opencode-go/deepseek-v4.1-flash',
+          'review=pi:opencode-go/hy4-flash-free',
+        ],
+      }
+    );
+
     dispatchSpy.mockRestore();
     listSpy.mockRestore();
   });
@@ -124,11 +148,11 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
   it('renders LoopsPanel launcher, active stop button, stage details, and branch-only integrate action', async () => {
     const runningRun: LoopRunState = {
       run_id: '20261125-031000-live',
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-reviewer',
       title: 'Loop em execução',
       status: 'running',
       raw_status: 'RUNNING',
-      branch: 'loop/fast-worker-reviewer-20261125-031000-live',
+      branch: 'loop/worker-reviewer-20261125-031000-live',
       worktree_path: null,
       current_stage: 'implement',
       current_cycle: 1,
@@ -152,13 +176,29 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     useWorkspaceStore.setState({ loopRuns: [runningRun] });
 
     const listWfSpy = vi.spyOn(ipc, 'listLoopWorkflows').mockResolvedValueOnce([
-      { name: 'fast-worker-reviewer', source: 'preset', description: 'Rápido' },
+      {
+        name: 'worker-reviewer',
+        source: 'preset',
+        description: 'Padrão',
+        stages: [
+          { id: 'implement', role: 'worker', edits: true, verdict_gate: false },
+          {
+            id: 'gate',
+            role: 'command',
+            edits: false,
+            verdict_gate: false,
+            default_model: 'cargo test',
+            model_source: 'command',
+          },
+          { id: 'review', role: 'reviewer', edits: false, verdict_gate: true },
+        ],
+      },
     ]);
     const checkSpy = vi.spyOn(ipc, 'checkLoop').mockResolvedValueOnce({
       ok: true,
       tchelvis_available: true,
       auto_approve_enabled: true,
-      workflow: 'fast-worker-reviewer',
+      workflow: 'worker-reviewer',
       output: 'Workflow válido',
     });
     const stopSpy = vi.spyOn(ipc, 'stopLoop').mockResolvedValueOnce();
@@ -175,7 +215,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     expect(screen.getByText('Loop em execução')).toBeTruthy();
     expect(screen.getByTestId('loop-live-banner')).toBeTruthy();
     expect(screen.getAllByText('Ciclo 1/2').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('loop/fast-worker-reviewer-20261125-031000-live')).toBeTruthy();
+    expect(screen.getByText('loop/worker-reviewer-20261125-031000-live')).toBeTruthy();
     expect(screen.getByText('README.md')).toBeTruthy();
     expect(screen.getByText('pi:opencode-go/deepseek-v4.1-flash')).toBeTruthy();
 
@@ -190,10 +230,12 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     const newLoopBtn = screen.getByRole('button', { name: '+ Novo Loop' });
     fireEvent.click(newLoopBtn);
     await screen.findByTestId('stage-model-row-implement');
+    const gateRow = screen.getByTestId('stage-model-row-gate');
+    expect(gateRow.className).toContain('stage-command-row');
     const verifyBtn = screen.getByRole('button', { name: 'Verificar' });
     fireEvent.click(verifyBtn);
     await waitFor(() => {
-      expect(checkSpy).toHaveBeenCalledWith('fast-worker-reviewer', [
+      expect(checkSpy).toHaveBeenCalledWith('worker-reviewer', [
         'implement=pi:opencode-go/deepseek-v4.1-flash',
         'review=pi:opencode-go/hy4-flash-free',
       ]);
@@ -264,18 +306,19 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     listRunsSpy.mockRestore();
   });
 
-  it('inspects workflow stages, supports live check & confirm models, and validates verdict-gate last stage', async () => {
-    const details = await ipc.inspectLoopWorkflow('planner-worker-tester-critic');
+  it('inspects workflow stages including command gate, supports live check & confirm models, and validates verdict-gate last stage', async () => {
+    const details = await ipc.inspectLoopWorkflow('planner-worker-reviewer');
     expect(details.workflow.stages?.map((s) => s.id)).toEqual([
       'plan',
       'implement',
-      'test',
-      'audit',
+      'gate',
+      'review',
     ]);
+    expect(details.workflow.stages?.[2]?.role).toBe('command');
     expect(details.workflow.stages?.[3]?.verdict_gate).toBe(true);
 
     await expect(
-      ipc.createLoopWorkflow('bad-ending-wf', ['planner', 'worker', 'tester'])
+      ipc.createLoopWorkflow('bad-ending-wf', ['planner', 'worker'])
     ).rejects.toThrow();
 
     const created = await ipc.createLoopWorkflow('custom-staged-wf', [
@@ -977,21 +1020,28 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       const customInput = screen.getByPlaceholderText('modelo opcional (padrão da CLI)');
       fireEvent.change(customInput, { target: { value: 'claude-haiku-4-5' } });
 
-      // Dispatch and verify overrides include discovered + custom models
+      // Verify command gate stage is rendered read-only and toggle --commit-on-pass
+      const gateRow = screen.getByTestId('stage-model-row-gate');
+      expect(gateRow.className).toContain('stage-command-row');
+      const commitOnPassCheckbox = screen.getByTestId('loop-commit-on-pass-checkbox');
+      fireEvent.click(commitOnPassCheckbox);
+
+      // Dispatch and verify overrides include discovered + custom models (without gate=) and commit_on_pass
       const promptInput = screen.getByPlaceholderText('Descreva a tarefa em Markdown...');
       fireEvent.change(promptInput, { target: { value: 'Testar descoberta de modelos' } });
       fireEvent.click(screen.getByRole('button', { name: 'Iniciar Loop' }));
 
       await waitFor(() => {
         expect(dispatchSpy).toHaveBeenCalledWith(
-          'fast-worker-reviewer',
+          'worker-reviewer',
           'Testar descoberta de modelos',
           'Testar descoberta de modelos',
           expect.objectContaining({
-            use_overrides: expect.arrayContaining([
+            commit_on_pass: true,
+            use_overrides: [
               'implement=opencode:anthropic/claude-opus-4-1',
               'review=claude:claude-haiku-4-5',
-            ]),
+            ],
           })
         );
       });

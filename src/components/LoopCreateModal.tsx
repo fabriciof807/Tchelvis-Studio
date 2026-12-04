@@ -30,7 +30,7 @@ interface ProviderDiscoveryEntry {
   error: string | null;
 }
 
-const DEFAULT_WORKFLOW = 'fast-worker-reviewer';
+const DEFAULT_WORKFLOW = 'worker-reviewer';
 const FALLBACK_WORKER_MODEL = 'pi:opencode-go/deepseek-v4.1-flash';
 const FALLBACK_GATE_MODEL = 'pi:opencode-go/hy4-flash-free';
 const CUSTOM_MODEL_OPTION = '__custom_model__';
@@ -174,6 +174,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [maxCycles, setMaxCycles] = useState<number>(3);
   const [fromHead, setFromHead] = useState<boolean>(!initialFromRef);
   const [fromRef, setFromRef] = useState<string>(initialFromRef ?? '');
+  const [commitOnPass, setCommitOnPass] = useState<boolean>(false);
 
   const [details, setDetails] = useState<LoopWorkflowDetails | null>(null);
   const [inspecting, setInspecting] = useState<boolean>(false);
@@ -286,6 +287,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     const cachedStages = workflows.find((w) => w.name === targetWf)?.stages ?? [];
     const seededSelections: Record<string, StageModelSelection> = {};
     for (const stage of cachedStages) {
+      if (stage.role === 'command') continue;
       seededSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
     }
     setStageSelections(seededSelections);
@@ -296,6 +298,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
       setDetails(inspected);
       const nextSelections: Record<string, StageModelSelection> = {};
       for (const stage of inspected.workflow.stages ?? []) {
+        if (stage.role === 'command') continue;
         nextSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
       }
       setStageSelections(nextSelections);
@@ -371,6 +374,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const buildUseOverrides = (): string[] => {
     const overrides: string[] = [];
     for (const stage of activeStages) {
+      if (stage.role === 'command') continue;
       const sel = stageSelections[stage.id];
       if (!sel) continue;
       const spec = resolveSelectionSpec(sel);
@@ -429,12 +433,14 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
         max_cycles: Math.max(1, Math.min(20, Number(maxCycles) || 3)),
         from_head: cleanFromRef ? false : fromHead,
         from_ref: cleanFromRef || null,
+        ...(commitOnPass ? { commit_on_pass: true } : {}),
       });
       await refreshLoopRuns().catch(() => {});
       setTitle('');
       setSpecMarkdown('');
       setFromRef('');
       setFromHead(true);
+      setCommitOnPass(false);
       setCheckResult(null);
       onCreated(run);
       onClose();
@@ -576,6 +582,30 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
             <div className="stage-model-list">
               {activeStages.map((stage) => {
+                if (stage.role === 'command') {
+                  return (
+                    <div
+                      key={stage.id}
+                      data-testid={`stage-model-row-${stage.id}`}
+                      className="stage-model-row stage-command-row"
+                    >
+                      <div className="stage-model-header">
+                        <div className="stage-model-title">
+                          <strong>{stage.id}</strong>
+                          <span className="stage-chip">{t('loops.stageCommandBadge')}</span>
+                        </div>
+                        <div className="stage-model-meta-right">
+                          <span className="stage-model-hint">
+                            {stage.default_model
+                              ? stage.default_model
+                              : t('loops.stageCommandAutoHint')}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
                 const sel = stageSelections[stage.id] ?? buildInitialSelection(stage, piSetupStatus);
                 const discoveryEntry = isDiscoverableProvider(sel.mode)
                   ? providerDiscovery[sel.mode]
@@ -863,6 +893,16 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                   }}
                 />
                 <span>{t('loops.fromHead')}</span>
+              </label>
+
+              <label className="loop-checkbox">
+                <input
+                  type="checkbox"
+                  data-testid="loop-commit-on-pass-checkbox"
+                  checked={commitOnPass}
+                  onChange={(e) => setCommitOnPass(e.target.checked)}
+                />
+                <span>{t('loops.commitOnPassLabel')}</span>
               </label>
 
               <label className="loop-checkbox">

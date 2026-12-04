@@ -40,6 +40,7 @@ import {
   type GitBranchDiffResult,
   type GitBranchListResult,
   type GitCommitResult,
+  type GitDeleteBranchResult,
   type GitMergeCheckResult,
   type GitMergeResult,
   type GitSwitchBranchResult,
@@ -229,6 +230,7 @@ interface WorkspaceState {
   checkBranchMerge: (branchName: string) => Promise<GitMergeCheckResult>;
   mergeBranchIntoMain: (branchName: string, stashDirty: boolean) => Promise<GitMergeResult>;
   commitGitChanges: (message: string, stageAll?: boolean) => Promise<GitCommitResult>;
+  deleteCleanGitBranch: (branchName: string) => Promise<GitDeleteBranchResult>;
 
   // MCP Bridges Actions
   refreshMcpServers: () => Promise<void>;
@@ -454,12 +456,19 @@ export function parseKanbanSlashCommand(
 
 export function parseLoopSlashCommand(
   trimmed: string
-): { workflow: string; title: string; prompt: string } | null {
+): { workflow: string; title: string; prompt: string; commitOnPass?: boolean } | null {
   if (!trimmed.startsWith('/loop ')) return null;
-  const rest = trimmed.slice(6).trim();
+  let rest = trimmed.slice(6).trim();
   if (!rest) return null;
 
-  let workflow = 'fast-worker-reviewer';
+  let commitOnPass = false;
+  if (/(?:^|\s)--commit-on-pass(?:\s|$)/.test(rest)) {
+    commitOnPass = true;
+    rest = rest.replace(/(?:^|\s)--commit-on-pass(?=\s|$)/g, ' ').trim();
+  }
+  if (!rest) return null;
+
+  let workflow = 'worker-reviewer';
   let prompt = rest;
 
   if (rest.startsWith('--workflow ')) {
@@ -480,7 +489,7 @@ export function parseLoopSlashCommand(
   if (!prompt) return null;
   const firstLine = prompt.split('\n')[0]?.trim() ?? prompt;
   const title = firstLine.length > 64 ? `${firstLine.slice(0, 61)}...` : firstLine;
-  return { workflow, title, prompt };
+  return commitOnPass ? { workflow, title, prompt, commitOnPass } : { workflow, title, prompt };
 }
 
 export function parseMcpSlashCommand(
@@ -507,7 +516,8 @@ export type ParsedGitSlashCommand =
   | { kind: 'create_branch'; branch: string; fromRef?: string }
   | { kind: 'switch_branch'; branch: string }
   | { kind: 'merge'; branch?: string; stashDirty: boolean }
-  | { kind: 'diff'; branch?: string };
+  | { kind: 'diff'; branch?: string }
+  | { kind: 'delete_branch'; branch: string };
 
 export function parseGitSlashCommand(trimmed: string): ParsedGitSlashCommand | null {
   if (/^\/commit(?:\s+|$)/i.test(trimmed)) {
@@ -559,6 +569,11 @@ export function parseGitSlashCommand(trimmed: string): ParsedGitSlashCommand | n
   if (sub === 'diff' || sub === 'review') {
     const branch = argStr.split(/\s+/).filter(Boolean)[0];
     return { kind: 'diff', branch };
+  }
+  if (sub === 'delete' || sub === 'delete-branch' || sub === 'rm' || sub === 'clean-branch') {
+    const branch = argStr.split(/\s+/).filter(Boolean)[0] ?? '';
+    if (!branch) return { kind: 'status' };
+    return { kind: 'delete_branch', branch };
   }
   return null;
 }
@@ -1567,6 +1582,18 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     return res;
   },
 
+  deleteCleanGitBranch: async (branchName: string) => {
+    const res = await ipc.gitDeleteBranch(branchName);
+    if (res.deleted) {
+      if (get().branchReviewTarget === branchName) {
+        set({ branchReviewTarget: null });
+      }
+      get().appendConsoleLog('success', 'workspace', res.message);
+      await get().refreshGitBranches().catch(() => {});
+    }
+    return res;
+  },
+
   setFocusedPanel: (panelId) => set({ focusedPanel: panelId }),
 
   registerOpenTab: (relPath) =>
@@ -2095,7 +2122,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       let useOverrides: string[] = [];
       if (stages.length > 0) {
         useOverrides = stages
-          .filter((stage) => !stage.default_model)
+          .filter((stage) => stage.role !== 'command' && !stage.default_model)
           .map((stage) => {
             const isGate =
               Boolean(stage.verdict_gate) ||
@@ -2108,7 +2135,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 : 'pi:opencode-go/deepseek-v4.1-flash');
             return `${stage.id}=${fallbackModel}`;
           });
-      } else if (loopCmd.workflow === 'fast-worker-reviewer') {
+      } else if (
+        loopCmd.workflow === 'worker-reviewer' ||
+        loopCmd.workflow === 'fast-worker-reviewer'
+      ) {
         useOverrides = [
           `implement=${activePiSpec ?? 'pi:opencode-go/deepseek-v4.1-flash'}`,
           `review=${activePiSpec ?? 'pi:opencode-go/hy4-flash-free'}`,
@@ -2123,6 +2153,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           from_head: true,
           max_cycles: 3,
           use_overrides: useOverrides,
+          ...(loopCmd.commitOnPass ? { commit_on_pass: true } : {}),
         },
       };
       const runningTool: PiToolCall = {
@@ -2268,7 +2299,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               `**Git Status** — branch atual: \`${cur}\` · pendentes: **${dirty}**`,
               localList ? `Branches locais: ${localList}` : '',
               '',
-              'Comandos: `/commit <mensagem>`, `/branch <nome> [base]`, `/git switch <nome>`, `/merge [branch] [--stash]`, `/git diff [branch]`.',
+              'Comandos: `/commit <mensagem>`, `/branch <nome> [base]`, `/git switch <nome>`, `/merge [branch] [--stash]`, `/git diff [branch]`, `/git delete <branch>`.',
             ]
               .filter(Boolean)
               .join('\n'),
@@ -2360,6 +2391,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               ? `Merge concluído: ${res.message}`
               : `Não foi possível concluir o merge: ${res.message}`,
             res.merged ? 'completed' : 'error',
+            res
+          );
+        } else if (gitCmd.kind === 'delete_branch') {
+          const res = await get().deleteCleanGitBranch(gitCmd.branch);
+          finishGitTurn(
+            `Branch limpa \`${res.branch}\` removida (${res.message}).`,
+            'completed',
             res
           );
         }
@@ -2474,7 +2512,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           const wf =
             typeof act.workflow === 'string' && act.workflow.trim()
               ? act.workflow.trim()
-              : 'fast-worker-reviewer';
+              : 'worker-reviewer';
           const spec =
             typeof act.spec_markdown === 'string' && act.spec_markdown.trim()
               ? act.spec_markdown.trim()
@@ -2495,6 +2533,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             : typeof act.from_head === 'boolean'
               ? act.from_head
               : true;
+          const commitOnPass =
+            typeof act.commit_on_pass === 'boolean' ? act.commit_on_pass : false;
           const callId = `hub-loop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           const argsPayload = {
             workflow: wf,
@@ -2503,6 +2543,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             max_cycles: maxCycles,
             from_head: fromHead,
             from_ref: fromRef,
+            ...(commitOnPass ? { commit_on_pass: true } : {}),
           };
           if (spec) {
             try {
@@ -2510,6 +2551,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 max_cycles: maxCycles,
                 from_head: fromHead,
                 from_ref: fromRef,
+                ...(commitOnPass ? { commit_on_pass: true } : {}),
               });
               await get().refreshLoopRuns().catch(() => {});
               get().requestOpenPanel('loops', 'Loops', { runId: run.run_id });
@@ -2765,6 +2807,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 id: callId,
                 name: 'git_merge_branch',
                 arguments_json: JSON.stringify({ branch, stash_dirty: stashDirty }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'git_delete_branch') {
+          const branch = typeof act.branch === 'string' ? act.branch.trim() : '';
+          if (branch) {
+            const callId = `hub-git-delete-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const res = await get().deleteCleanGitBranch(branch);
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_delete_branch',
+                arguments_json: JSON.stringify({ branch }, null, 2),
+                result_json: JSON.stringify(res, null, 2),
+                status: res.deleted ? 'completed' : 'error',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'git_delete_branch',
+                arguments_json: JSON.stringify({ branch }, null, 2),
                 result_json: err instanceof Error ? err.message : String(err),
                 status: 'error',
               });
