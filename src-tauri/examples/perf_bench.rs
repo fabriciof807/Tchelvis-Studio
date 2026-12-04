@@ -301,6 +301,8 @@ fn main() {
                 latest_loop: None,
                 current_branch: Some("master".to_string()),
                 available_workflows: vec!["fast-worker-reviewer".to_string()],
+                kanban_columns: vec![],
+                studio_manual_hint: None,
             },
             one_shot_attachments: vec![],
         };
@@ -339,6 +341,8 @@ fn main() {
                         latest_loop: None,
                         current_branch: None,
                         available_workflows: vec![],
+                        kanban_columns: vec![],
+                        studio_manual_hint: None,
                     },
                     one_shot_attachments: vec![],
                 },
