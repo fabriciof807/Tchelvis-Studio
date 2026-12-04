@@ -4,6 +4,7 @@ pub mod flow_bridge;
 pub mod fs_watcher;
 pub mod git_ops;
 pub mod kanban;
+pub mod local_llm;
 pub mod preview;
 pub mod pty;
 pub mod sidecar;
@@ -34,10 +35,11 @@ use types::{
     AmbientEnvelope, BrowserBounds, BrowserPanelState, BrowserSnapshotResult, CaptureResult,
     CaptureSaved, CreateKanbanCardRequest, DispatchLoopOptions, FileTreeNode,
     FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchListResult, GitSwitchBranchResult,
-    GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopRunState,
-    LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult,
-    PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus,
-    ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, TchelvisLoopSyncStatus,
+    GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LocalLlmChatRequest, LocalLlmChatResponse,
+    LocalLlmProviderStatus, LoopCheckResult, LoopInspectResult, LoopRunState, LoopWorkflowDetails,
+    LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult, MergeResult, PiAuthCheckResult,
+    PiConfigureProviderRequest, PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig,
+    ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions, TchelvisLoopSyncStatus,
     UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo,
     WriteMarkdownResult,
 };
@@ -621,6 +623,22 @@ pub fn cmd_kanban_delete_card(
     kanban::delete_kanban_card_cached(&root, &card_id, &state.echo_cache, &state.kanban_cache)
 }
 
+pub fn cmd_kanban_create_column(
+    state: &AppStateInner,
+    title: String,
+) -> Result<KanbanBoard, String> {
+    let root = state.active_root()?;
+    kanban::create_kanban_column_cached(&root, &title, &state.echo_cache, &state.kanban_cache)
+}
+
+pub fn cmd_kanban_delete_column(
+    state: &AppStateInner,
+    column_id: String,
+) -> Result<KanbanBoard, String> {
+    let root = state.active_root()?;
+    kanban::delete_kanban_column_cached(&root, &column_id, &state.echo_cache, &state.kanban_cache)
+}
+
 pub fn cmd_check_loop(
     state: &AppStateInner,
     workflow: String,
@@ -647,7 +665,29 @@ pub fn cmd_list_loop_runs(state: &AppStateInner) -> Result<Vec<LoopRunState>, St
 
 pub fn cmd_read_loop_report(state: &AppStateInner, run_id: String) -> Result<String, String> {
     let root = state.active_root()?;
-    read_loop_report(&root, &run_id)
+    match read_loop_report(&root, &run_id) {
+        Ok(html) => Ok(html),
+        Err(_) => {
+            let md = state.tchelvis.read_loop_report_markdown(&root, &run_id)?;
+            Ok(crate::fs_watcher::render_markdown_report_html(&md))
+        }
+    }
+}
+
+pub fn cmd_read_loop_logs(
+    state: &AppStateInner,
+    run_id: String,
+    stage: Option<String>,
+) -> Result<String, String> {
+    let root = state.active_root()?;
+    state
+        .tchelvis
+        .read_loop_logs(&root, &run_id, stage.as_deref())
+}
+
+pub fn cmd_read_loop_diff(state: &AppStateInner, run_id: String) -> Result<String, String> {
+    let root = state.active_root()?;
+    state.tchelvis.read_loop_diff(&root, &run_id)
 }
 
 pub fn cmd_dispatch_loop(
@@ -664,6 +704,47 @@ pub fn cmd_dispatch_loop(
         &title,
         &spec_markdown,
         &options.unwrap_or_default(),
+    )
+}
+
+pub fn cmd_read_loop_spec(state: &AppStateInner, run_id: String) -> Result<String, String> {
+    let root = state.active_root()?;
+    state.tchelvis.read_loop_spec(&root, &run_id)
+}
+
+pub fn cmd_inspect_loop(
+    state: &AppStateInner,
+    run_id: String,
+) -> Result<LoopInspectResult, String> {
+    let root = state.active_root()?;
+    state.tchelvis.inspect_loop(&root, &run_id)
+}
+
+pub fn cmd_read_loop_artifact(
+    state: &AppStateInner,
+    run_id: String,
+    artifact_name: String,
+) -> Result<String, String> {
+    let root = state.active_root()?;
+    state
+        .tchelvis
+        .read_loop_artifact(&root, &run_id, &artifact_name)
+}
+
+pub fn cmd_resume_loop(
+    state: &AppStateInner,
+    run_id: String,
+    extra_instruction: Option<String>,
+    options: Option<DispatchLoopOptions>,
+    resume_options: Option<ResumeLoopOptions>,
+) -> Result<LoopRunState, String> {
+    let root = state.active_root()?;
+    state.tchelvis.resume_loop(
+        &root,
+        &run_id,
+        extra_instruction.as_deref(),
+        &options.unwrap_or_default(),
+        resume_options.as_ref(),
     )
 }
 
@@ -1349,6 +1430,68 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn read_loop_spec(
+        state: State<'_, AppState>,
+        run_id: String,
+    ) -> Result<String, String> {
+        run_blocking(&state, move |s| cmd_read_loop_spec(s, run_id)).await
+    }
+
+    #[tauri::command]
+    pub async fn read_loop_logs(
+        state: State<'_, AppState>,
+        run_id: String,
+        stage: Option<String>,
+    ) -> Result<String, String> {
+        run_blocking(&state, move |s| cmd_read_loop_logs(s, run_id, stage)).await
+    }
+
+    #[tauri::command]
+    pub async fn read_loop_diff(
+        state: State<'_, AppState>,
+        run_id: String,
+    ) -> Result<String, String> {
+        run_blocking(&state, move |s| cmd_read_loop_diff(s, run_id)).await
+    }
+
+    #[tauri::command]
+    pub async fn inspect_loop(
+        state: State<'_, AppState>,
+        run_id: String,
+    ) -> Result<LoopInspectResult, String> {
+        run_blocking(&state, move |s| cmd_inspect_loop(s, run_id)).await
+    }
+
+    #[tauri::command]
+    pub async fn read_loop_artifact(
+        state: State<'_, AppState>,
+        run_id: String,
+        artifact_name: String,
+    ) -> Result<String, String> {
+        run_blocking(&state, move |s| {
+            cmd_read_loop_artifact(s, run_id, artifact_name)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn resume_loop(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        run_id: String,
+        extra_instruction: Option<String>,
+        options: Option<DispatchLoopOptions>,
+        resume_options: Option<ResumeLoopOptions>,
+    ) -> Result<LoopRunState, String> {
+        let res = run_blocking(&state, move |s| {
+            cmd_resume_loop(s, run_id, extra_instruction, options, resume_options)
+        })
+        .await?;
+        let _ = app.emit("loops://updated", ());
+        Ok(res)
+    }
+
+    #[tauri::command]
     pub async fn stop_loop(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
@@ -1737,6 +1880,42 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn kanban_create_column(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        title: String,
+    ) -> Result<KanbanBoard, String> {
+        let board = run_blocking(&state, move |s| cmd_kanban_create_column(s, title)).await?;
+        let _ = app.emit("kanban://updated", ());
+        Ok(board)
+    }
+
+    #[tauri::command]
+    pub async fn kanban_delete_column(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        column_id: String,
+    ) -> Result<KanbanBoard, String> {
+        let board = run_blocking(&state, move |s| cmd_kanban_delete_column(s, column_id)).await?;
+        let _ = app.emit("kanban://updated", ());
+        Ok(board)
+    }
+
+    #[tauri::command]
+    pub async fn local_llm_discover(
+        url_overrides: Option<HashMap<String, String>>,
+    ) -> Result<Vec<LocalLlmProviderStatus>, String> {
+        Ok(local_llm::discover_local_llm_providers(url_overrides).await)
+    }
+
+    #[tauri::command]
+    pub async fn local_llm_chat(
+        req: LocalLlmChatRequest,
+    ) -> Result<LocalLlmChatResponse, String> {
+        local_llm::send_local_llm_chat(req).await
+    }
+
+    #[tauri::command]
     pub async fn create_loop_workflow(
         app: tauri::AppHandle,
         state: State<'_, AppState>,
@@ -1820,7 +1999,13 @@ mod desktop_ipc {
                 check_loop,
                 list_loop_runs,
                 read_loop_report,
+                read_loop_spec,
+                read_loop_logs,
+                read_loop_diff,
+                inspect_loop,
+                read_loop_artifact,
                 dispatch_loop,
+                resume_loop,
                 stop_loop,
                 preview_start,
                 preview_stop,
@@ -1851,6 +2036,10 @@ mod desktop_ipc {
                 kanban_update_card,
                 kanban_move_card,
                 kanban_delete_card,
+                kanban_create_column,
+                kanban_delete_column,
+                local_llm_discover,
+                local_llm_chat,
                 create_loop_workflow,
                 git_list_branches,
                 git_switch_branch,
@@ -1899,6 +2088,7 @@ mod tests {
                     latest_loop: None,
                     current_branch: None,
                     available_workflows: vec![],
+                    ..Default::default()
                 },
                 one_shot_attachments: vec![],
             },
@@ -1939,6 +2129,7 @@ mod tests {
                 use_overrides: vec!["implement=pi:opencode-go/deepseek-v4.1-flash".into()],
                 max_cycles: Some(2),
                 from_head: true,
+                from_ref: None,
             }),
         )
         .unwrap();

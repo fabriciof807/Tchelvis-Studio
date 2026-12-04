@@ -177,17 +177,17 @@ pub struct LatestLoopRef {
 }
 
 /// Active UI context injected into each Pi Durable turn.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct ActiveContext {
-    #[serde(default)]
     pub focused_panel: Option<String>,
     pub open_tabs: Vec<String>,
     pub dirty_files: Vec<String>,
     pub latest_loop: Option<LatestLoopRef>,
-    #[serde(default)]
     pub current_branch: Option<String>,
-    #[serde(default)]
     pub available_workflows: Vec<String>,
+    pub kanban_columns: Vec<KanbanColumn>,
+    pub studio_manual_hint: Option<String>,
 }
 
 /// One-shot attachment consumed when sending a Pi Durable message.
@@ -264,6 +264,14 @@ pub struct LoopStage {
     pub verdict: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub log_file: Option<String>,
+    #[serde(default)]
+    pub stop_hint: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 /// State of a Tchelvis loop run read from `.loops/runs/*/state.json`.
@@ -299,6 +307,8 @@ pub struct LoopRunState {
     pub error: Option<String>,
     #[serde(default)]
     pub engine_pid: Option<u32>,
+    #[serde(default)]
+    pub resumed_from: Option<String>,
 }
 
 /// Stage metadata inside a Tchelvis workflow definition.
@@ -367,6 +377,137 @@ pub struct DispatchLoopOptions {
     pub use_overrides: Vec<String>,
     pub max_cycles: Option<u32>,
     pub from_head: bool,
+    pub from_ref: Option<String>,
+}
+
+/// Optional flags passed when resuming a loop via `tchelvis loop resume <run_id>`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ResumeLoopOptions {
+    pub extra_cycles: Option<u32>,
+    pub max_cycles: Option<u32>,
+    pub from_stage: Option<String>,
+    pub use_overrides: Vec<String>,
+    pub note: Option<String>,
+}
+
+/// Artifact entry returned by `tchelvis loop inspect --json` and `tchelvis loop logs --json`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LoopArtifactEntry {
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// Structured log entry returned by `tchelvis loop inspect --json` and `tchelvis loop logs --json`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LoopLogEntry {
+    pub name: String,
+    pub path: String,
+    pub stage_id: Option<String>,
+    pub cycle: Option<u32>,
+    pub bytes: u64,
+}
+
+/// Child process detail captured in `StopDiagnostic`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LoopStopProcess {
+    pub name: String,
+    pub age_ms: Option<u64>,
+    pub cpu_ms: Option<u64>,
+    pub after_last_output: Option<bool>,
+}
+
+/// Active tool signal captured in `StopDiagnostic`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LoopStopToolSignal {
+    pub source: Option<String>,
+    pub names: Vec<String>,
+}
+
+/// Structured stop diagnostic returned by `tchelvis loop inspect --json`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LoopStopDiagnostic {
+    pub last_event: Option<String>,
+    pub last_output_at_ms: Option<u64>,
+    pub silent_ms: Option<u64>,
+    pub cli_alive: Option<bool>,
+    pub running_tools: Option<Vec<String>>,
+    pub processes: Vec<LoopStopProcess>,
+    pub processes_total: Option<usize>,
+    pub limit: Option<String>,
+    pub limit_secs: Option<u64>,
+    pub tool_signal: Option<LoopStopToolSignal>,
+}
+
+/// Structured loop diagnostic payload returned by `tchelvis loop inspect <run_id> --json`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LoopInspectResult {
+    pub run_id: String,
+    pub workflow: String,
+    pub status: String,
+    pub current_cycle: Option<u32>,
+    pub max_cycles: Option<u32>,
+    pub sandbox: Option<String>,
+    pub branch: Option<String>,
+    pub base_commit: Option<String>,
+    pub resumed_from: Option<String>,
+    pub run_dir: Option<String>,
+    pub reason: Option<String>,
+    pub summary: String,
+    pub last_stage: Option<String>,
+    pub last_outcome: Option<String>,
+    pub stop: Option<LoopStopDiagnostic>,
+    pub stop_hint: Option<String>,
+    pub files: Vec<String>,
+    pub artifacts: Vec<LoopArtifactEntry>,
+    pub logs: Vec<LoopLogEntry>,
+    pub report_path: Option<String>,
+    pub executions_count: usize,
+    pub resumable: bool,
+    pub source: String,
+}
+
+/// Discovery status for a local LLM server (Ollama, LM Studio, llama.cpp).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalLlmProviderStatus {
+    pub provider: String,
+    pub label: String,
+    pub base_url: String,
+    pub online: bool,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Chat message passed to a local OpenAI-compatible or Ollama server.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalLlmChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Request payload for `local_llm_chat`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalLlmChatRequest {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub messages: Vec<LocalLlmChatMessage>,
+}
+
+/// Response returned by `local_llm_chat`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LocalLlmChatResponse {
+    pub reply_text: String,
+    pub model: String,
+    pub provider: String,
 }
 
 /// Status of the active game/web preview process.

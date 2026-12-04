@@ -1006,4 +1006,130 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       dispatchSpy.mockRestore();
     }
   });
+
+  it('includes a simulated ESCALATE run in browser mock mode and supports diagnostic inspection, restart, and ESCALATE simulation in LoopsPanel', async () => {
+    const initialRuns = await ipc.listLoopRuns();
+    const escalatedRun = initialRuns.find(
+      (r) => r.status === 'escalated' || r.raw_status === 'ESCALATE'
+    );
+    expect(escalatedRun).toBeTruthy();
+
+    const specText = await ipc.readLoopSpec(escalatedRun!.run_id);
+    expect(specText.length).toBeGreaterThan(10);
+
+    const reportHtml = await ipc.readLoopReport(escalatedRun!.run_id);
+    expect(reportHtml).toContain('ESCALATE');
+
+    useWorkspaceStore.setState({
+      loopRuns: initialRuns,
+      rightCollapsed: true,
+    });
+
+    const checkSpy = vi.spyOn(ipc, 'checkLoop').mockResolvedValue({
+      ok: true,
+      tchelvis_available: true,
+      auto_approve_enabled: true,
+      workflow: escalatedRun!.workflow,
+      output: 'Workflow fast-worker-reviewer validado.',
+    });
+    const sendChatSpy = vi
+      .spyOn(useWorkspaceStore.getState(), 'sendChatMessage')
+      .mockResolvedValue();
+
+    render(
+      React.createElement(LoopsPanel, {
+        params: { runId: escalatedRun!.run_id },
+        api: {} as never,
+        containerApi: {} as never,
+      })
+    );
+
+    // Diagnostic & recovery banner should appear for ESCALATE run
+    const recoveryBanner = screen.getByTestId('loop-recovery-banner');
+    expect(recoveryBanner.textContent).toContain('ESCALATE');
+
+    // Click changed file chip -> requests opening file in Studio editor
+    const fileChip = screen.getByRole('button', { name: 'game/src/heatSystem.ts' });
+    fireEvent.click(fileChip);
+    expect(useWorkspaceStore.getState().pendingPanelRequest?.panelType).toBe('code');
+    expect(useWorkspaceStore.getState().pendingPanelRequest?.params).toEqual({
+      path: 'game/src/heatSystem.ts',
+    });
+
+    // Click Verify Workflow inline
+    fireEvent.click(screen.getByTestId('verify-workflow-btn'));
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith(escalatedRun!.workflow, [], false);
+      expect(screen.getByTestId('inline-workflow-check').textContent).toContain(
+        'Workflow fast-worker-reviewer validado.'
+      );
+    });
+
+    // Click Verify Report -> renders sandboxed diagnostic iframe
+    fireEvent.click(screen.getByTestId('verify-report-btn'));
+    await waitFor(() => {
+      expect(screen.getByTitle(`report-${escalatedRun!.run_id}`)).toBeTruthy();
+    });
+
+    // Click View Logs -> renders inline tchelvis logs viewer
+    fireEvent.click(screen.getByTestId('view-loop-logs-btn'));
+    await waitFor(() => {
+      const box = screen.getByTestId('loop-inspector-box');
+      expect(box.textContent).toContain('VERDICT: RETRY');
+    });
+
+    // Click View Branch Diff -> renders git diff viewer
+    fireEvent.click(screen.getByTestId('view-loop-diff-btn'));
+    await waitFor(() => {
+      const box = screen.getByTestId('loop-inspector-box');
+      expect(box.textContent).toContain('diff --git');
+    });
+
+    // Click Analyze in Chat -> expands right drawer, attaches changed files, sends diagnostic prompt
+    fireEvent.click(screen.getByTestId('analyze-in-chat-btn'));
+    await waitFor(() => {
+      expect(useWorkspaceStore.getState().rightCollapsed).toBe(false);
+      expect(
+        useWorkspaceStore
+          .getState()
+          .oneShotAttachments.some((a) => a.image_path === 'game/src/heatSystem.ts')
+      ).toBe(true);
+      expect(sendChatSpy).toHaveBeenCalledWith(expect.stringContaining(escalatedRun!.run_id));
+    });
+
+    // Click Edit & Restart -> opens LoopCreateModal pre-filled with original spec + diagnostic
+    fireEvent.click(screen.getByTestId('edit-restart-loop-btn'));
+    const titleInput = (await screen.findByPlaceholderText(
+      'Ex: Implementar dash do jogador'
+    )) as HTMLInputElement;
+    expect(titleInput.value).toBe(escalatedRun!.title);
+    const specTextarea = screen.getByPlaceholderText(
+      'Descreva a tarefa em Markdown...'
+    ) as HTMLTextAreaElement;
+    expect(specTextarea.value).toContain(escalatedRun!.run_id);
+    const modalBackdrop = screen.getByTestId('loop-create-modal-backdrop');
+    const modalCloseBtn = modalBackdrop.querySelector('button[aria-label="Fechar"]') as HTMLButtonElement;
+    expect(modalCloseBtn).toBeTruthy();
+    fireEvent.click(modalCloseBtn);
+
+    // Enter extra guidance and click Restart Loop (1-click resume)
+    const guidanceInput = screen.getByPlaceholderText(/Instrução opcional/i);
+    fireEvent.change(guidanceInput, {
+      target: { value: 'Garantir decay constante mesmo durante stun' },
+    });
+    fireEvent.click(screen.getByTestId('restart-loop-btn'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('loop-live-banner')).toBeTruthy();
+    });
+
+    // Now simulate ESCALATE on the running loop directly from the UI
+    fireEvent.click(screen.getByTestId('simulate-escalate-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('loop-recovery-banner')).toBeTruthy();
+    });
+
+    checkSpy.mockRestore();
+    sendChatSpy.mockRestore();
+  });
 });

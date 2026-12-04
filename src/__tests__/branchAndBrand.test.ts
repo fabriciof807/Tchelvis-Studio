@@ -78,7 +78,11 @@ describe('Tchelvis Game Studio rebrand & BranchSelector', () => {
       })
     );
 
-    expect(screen.getByText('Tchelvis Game Studio')).toBeTruthy();
+    const brandLockup = container.querySelector('.brand-lockup');
+    expect(brandLockup).toBeTruthy();
+    expect(container.querySelector('.brand-logo-svg')).toBeTruthy();
+    expect(container.querySelector('.brand-mark')?.textContent?.trim()).toBe('Tchelvis Game Studio');
+    expect(container.querySelector('.brand-name-accent')?.textContent?.trim()).toBe('Game Studio');
 
     const leftBar = container.querySelector('.presets-bar-left');
     expect(leftBar).toBeTruthy();

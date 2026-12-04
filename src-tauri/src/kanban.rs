@@ -283,13 +283,22 @@ fn create_kanban_card_impl(
     let title = validate_title(&req.title)?;
     let mut board = load_with_optional_cache(workspace_root, board_cache)?;
 
+    let fallback_col = if board.columns.iter().any(|c| c.id == "todo") {
+        "todo".to_string()
+    } else {
+        board
+            .columns
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "todo".to_string())
+    };
     let column_id = req
         .column_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("todo")
-        .to_string();
+        .map(|s| s.to_string())
+        .unwrap_or(fallback_col);
     validate_column_exists(&board, &column_id)?;
 
     let priority = match req.priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -510,6 +519,114 @@ fn delete_kanban_card_impl(
     save_with_optional_cache(workspace_root, board, echo_cache, board_cache)
 }
 
+fn generate_column_id(title: &str, existing: &[KanbanColumn]) -> String {
+    let mut base = String::new();
+    let mut prev_sep = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !base.is_empty() {
+            base.push('_');
+            prev_sep = true;
+        }
+    }
+    let base = base.trim_matches('_').to_string();
+    let stem = if base.is_empty() {
+        "board".to_string()
+    } else {
+        base.chars().take(32).collect()
+    };
+    if !existing.iter().any(|c| c.id == stem) {
+        return stem;
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{stem}_{idx}");
+        if !existing.iter().any(|c| c.id == candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+/// Adds a new column to the Kanban board and persists it atomically.
+pub fn create_kanban_column(
+    workspace_root: &Path,
+    title: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+) -> Result<KanbanBoard, String> {
+    create_kanban_column_impl(workspace_root, title, echo_cache, None)
+}
+
+/// Cached variant of `create_kanban_column`.
+pub fn create_kanban_column_cached(
+    workspace_root: &Path,
+    title: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanBoard, String> {
+    create_kanban_column_impl(workspace_root, title, echo_cache, Some(board_cache))
+}
+
+fn create_kanban_column_impl(
+    workspace_root: &Path,
+    title: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanBoard, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err("kanban column title cannot be empty".to_string());
+    }
+    if clean_title.chars().count() > 48 {
+        return Err("kanban column title must be at most 48 characters".to_string());
+    }
+    let mut board = load_with_optional_cache(workspace_root, board_cache)?;
+    let id = generate_column_id(clean_title, &board.columns);
+    board.columns.push(KanbanColumn {
+        id,
+        title: clean_title.to_string(),
+    });
+    save_with_optional_cache(workspace_root, board, echo_cache, board_cache)
+}
+
+/// Deletes a column and all cards inside it (preserving at least 1 column on the board).
+pub fn delete_kanban_column(
+    workspace_root: &Path,
+    column_id: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+) -> Result<KanbanBoard, String> {
+    delete_kanban_column_impl(workspace_root, column_id, echo_cache, None)
+}
+
+/// Cached variant of `delete_kanban_column`.
+pub fn delete_kanban_column_cached(
+    workspace_root: &Path,
+    column_id: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: &Mutex<KanbanBoardCache>,
+) -> Result<KanbanBoard, String> {
+    delete_kanban_column_impl(workspace_root, column_id, echo_cache, Some(board_cache))
+}
+
+fn delete_kanban_column_impl(
+    workspace_root: &Path,
+    column_id: &str,
+    echo_cache: &Mutex<EchoSuppressionCache>,
+    board_cache: Option<&Mutex<KanbanBoardCache>>,
+) -> Result<KanbanBoard, String> {
+    let target = column_id.trim();
+    let mut board = load_with_optional_cache(workspace_root, board_cache)?;
+    validate_column_exists(&board, target)?;
+    if board.columns.len() <= 1 {
+        return Err("cannot delete the last remaining kanban column".to_string());
+    }
+    board.columns.retain(|c| c.id != target);
+    board.cards.retain(|c| c.column_id != target);
+    save_with_optional_cache(workspace_root, board, echo_cache, board_cache)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +753,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_col.contains("column_id"));
+    }
+
+    #[test]
+    fn create_and_delete_column_cascades_cards_and_protects_last_column() {
+        let dir = TempDir::new().unwrap();
+        let echo = Mutex::new(EchoSuppressionCache::default());
+
+        let board = create_kanban_column(dir.path(), "Playtest QA", &echo).unwrap();
+        assert_eq!(board.columns.len(), 6);
+        assert_eq!(board.columns.last().unwrap().id, "playtest_qa");
+        assert_eq!(board.columns.last().unwrap().title, "Playtest QA");
+
+        let _ = create_kanban_card(
+            dir.path(),
+            CreateKanbanCardRequest {
+                title: "Test boss arena".to_string(),
+                column_id: Some("playtest_qa".to_string()),
+                ..Default::default()
+            },
+            &echo,
+        )
+        .unwrap();
+
+        let after_del = delete_kanban_column(dir.path(), "playtest_qa", &echo).unwrap();
+        assert_eq!(after_del.columns.len(), 5);
+        assert!(after_del.cards.is_empty());
+
+        for col_id in ["backlog", "todo", "in_progress", "review"] {
+            delete_kanban_column(dir.path(), col_id, &echo).unwrap();
+        }
+        let err = delete_kanban_column(dir.path(), "done", &echo).unwrap_err();
+        assert!(err.contains("last remaining"));
     }
 }

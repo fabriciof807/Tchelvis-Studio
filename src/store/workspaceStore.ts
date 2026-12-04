@@ -7,6 +7,12 @@ import {
 } from '../i18n';
 import { applyTheme, getInitialTheme, type ThemeId } from '../themes';
 import {
+  buildStudioManualSystemPrompt,
+  renderChatHelpMarkdown,
+  type StudioManualContext,
+} from '../chat/studioManual';
+import {
+  DEFAULT_LOCAL_LLM_URLS,
   ipc,
   MCP_PRESET_TEMPLATES,
   parseMcpConfigJson,
@@ -21,6 +27,9 @@ import {
   type GitSwitchBranchResult,
   type KanbanBoard,
   type LensInfo,
+  type LocalLlmChatConfig,
+  type LocalLlmProviderId,
+  type LocalLlmProviderStatus,
   type LoopRunState,
   type LoopWorkflowInfo,
   type McpServerConfig,
@@ -118,6 +127,11 @@ interface WorkspaceState {
 
   piSetupStatus: PiSetupStatus | null;
   piSetupOpen: boolean;
+  studioManualOpen: boolean;
+  chatBackendMode: 'cloud' | 'local';
+  localLlmConfig: LocalLlmChatConfig;
+  localLlmProviders: LocalLlmProviderStatus[];
+  localLlmProbing: boolean;
   pendingTerminalCommand: string | null;
 
   // UI Language, Theme & Update Channel
@@ -244,6 +258,16 @@ interface WorkspaceState {
 
   refreshPiSetupStatus: () => Promise<PiSetupStatus | null>;
   setPiSetupOpen: (open: boolean) => void;
+  setStudioManualOpen: (open: boolean) => void;
+  setChatBackendMode: (mode: 'cloud' | 'local') => void;
+  setLocalLlmConfig: (
+    patch: Partial<LocalLlmChatConfig> & {
+      providerUrl?: { provider: LocalLlmProviderId; url: string };
+    }
+  ) => void;
+  probeLocalLlmProviders: (
+    urlOverrides?: Partial<Record<LocalLlmProviderId, string>>
+  ) => Promise<LocalLlmProviderStatus[]>;
   configurePiProvider: (req: PiConfigureProviderRequest) => Promise<PiSetupStatus>;
   logoutPiProvider: (provider: string) => Promise<PiSetupStatus>;
   skipPiSetup: () => Promise<PiSetupStatus>;
@@ -255,6 +279,62 @@ const UPDATE_CHANNEL_KEY = 'game-hub:update-channel';
 const VIM_MODE_KEY = 'game-hub:editor-vim-mode';
 const REL_LINE_NUMBERS_KEY = 'game-hub:editor-relative-line-numbers';
 const VIM_POINTER_INDICATOR_KEY = 'game-hub:editor-vim-pointer-indicator';
+const CHAT_BACKEND_MODE_KEY = 'hub-chat-backend-mode';
+const LOCAL_LLM_CONFIG_KEY = 'hub-local-llm-config';
+
+function getInitialChatBackendMode(): 'cloud' | 'local' {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(CHAT_BACKEND_MODE_KEY);
+      if (saved === 'local' || saved === 'cloud') return saved;
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return 'cloud';
+}
+
+function getInitialLocalLlmConfig(): LocalLlmChatConfig {
+  const fallback: LocalLlmChatConfig = {
+    provider: 'ollama',
+    baseUrls: { ...DEFAULT_LOCAL_LLM_URLS },
+    model: '',
+  };
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_LLM_CONFIG_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<LocalLlmChatConfig>;
+        const provider: LocalLlmProviderId =
+          parsed.provider === 'lmstudio' || parsed.provider === 'llamacpp'
+            ? parsed.provider
+            : 'ollama';
+        return {
+          provider,
+          baseUrls: {
+            ollama: parsed.baseUrls?.ollama || DEFAULT_LOCAL_LLM_URLS.ollama,
+            lmstudio: parsed.baseUrls?.lmstudio || DEFAULT_LOCAL_LLM_URLS.lmstudio,
+            llamacpp: parsed.baseUrls?.llamacpp || DEFAULT_LOCAL_LLM_URLS.llamacpp,
+          },
+          model: typeof parsed.model === 'string' ? parsed.model : '',
+        };
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return fallback;
+}
+
+function persistLocalLlmConfig(cfg: LocalLlmChatConfig): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(LOCAL_LLM_CONFIG_KEY, JSON.stringify(cfg));
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
 
 function getInitialBoolPref(key: string, fallback: boolean): boolean {
   if (typeof window !== 'undefined') {
@@ -307,17 +387,19 @@ function parseFlowSlashCommand(
 const KANBAN_COLUMN_IDS = new Set(['backlog', 'todo', 'in_progress', 'review', 'done']);
 
 export function parseKanbanSlashCommand(
-  trimmed: string
+  trimmed: string,
+  knownColumnIds?: ReadonlySet<string>
 ): { column_id: string; title: string; description: string } | null {
   if (!trimmed.startsWith('/kanban ')) return null;
   let rest = trimmed.slice(8).trim();
   if (!rest) return null;
 
-  let column_id = 'todo';
+  const validCols = knownColumnIds && knownColumnIds.size > 0 ? knownColumnIds : KANBAN_COLUMN_IDS;
+  let column_id = validCols.has('todo') ? 'todo' : Array.from(validCols)[0] ?? 'todo';
   const firstSpace = rest.indexOf(' ');
   if (firstSpace > 0) {
     const firstToken = rest.slice(0, firstSpace).trim();
-    if (KANBAN_COLUMN_IDS.has(firstToken)) {
+    if (validCols.has(firstToken)) {
       column_id = firstToken;
       rest = rest.slice(firstSpace + 1).trim();
     }
@@ -637,6 +719,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
   piSetupStatus: null,
   piSetupOpen: false,
+  studioManualOpen: false,
+  chatBackendMode: getInitialChatBackendMode(),
+  localLlmConfig: getInitialLocalLlmConfig(),
+  localLlmProviders: [],
+  localLlmProbing: false,
   pendingTerminalCommand: null,
 
   locale: getInitialLocale(),
@@ -786,6 +873,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       },
     ];
 
+    const localReady =
+      get().chatBackendMode === 'local' && get().localLlmConfig.model.trim().length > 0;
+
     set({
       fileTree: tree,
       lenses,
@@ -800,7 +890,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       consoleLogs: initialLogs,
       chatMessages: systemNotes,
       piSetupStatus: piSetup,
-      piSetupOpen: piSetup?.needs_setup === true,
+      piSetupOpen: !localReady && piSetup?.needs_setup === true,
     });
 
     void get().syncTchelvisLoops(true);
@@ -1362,6 +1452,17 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
       : null;
 
+    const manualCtx: StudioManualContext = {
+      workspaceName: state.workspace?.name ?? null,
+      engine: state.workspace?.project_config?.engine ?? 'web',
+      currentBranch: state.gitBranches?.current_branch ?? null,
+      availableWorkflows: state.loopWorkflows.map((w) => w.name),
+      kanbanColumns: state.kanbanBoard?.columns ?? [],
+      latestLoop: latestRun,
+      openTabs: [...state.openTabs],
+    };
+    const studioManualPrompt = buildStudioManualSystemPrompt(manualCtx);
+
     const envelope: AmbientEnvelope = {
       user_message: trimmed,
       active_context: {
@@ -1372,6 +1473,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         latest_loop: latestRun,
         current_branch: state.gitBranches?.current_branch ?? null,
         available_workflows: state.loopWorkflows.map((w) => w.name),
+        kanban_columns: state.kanbanBoard?.columns ?? [],
+        studio_manual_hint: studioManualPrompt,
       },
       one_shot_attachments: attachmentsToSend,
     };
@@ -1391,6 +1494,26 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       chatThinkingStartedAt: Date.now(),
       chatMessages: [...s.chatMessages, userMsg],
     }));
+
+    if (trimmed === '/help' || trimmed.startsWith('/help ')) {
+      const helpMarkdown = renderChatHelpMarkdown(get().locale, manualCtx);
+      set((s) => ({
+        isSendingChat: false,
+        chatThinkingStage: null,
+        chatThinkingStartedAt: null,
+        chatMessages: [
+          ...s.chatMessages,
+          {
+            id: `help-${Date.now()}`,
+            role: 'assistant',
+            text: helpMarkdown,
+            timestamp: new Date().toISOString(),
+            mode: 'manual',
+          },
+        ],
+      }));
+      return;
+    }
 
     const mcpCmd = parseMcpSlashCommand(trimmed);
     if (mcpCmd) {
@@ -1527,7 +1650,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       return;
     }
 
-    const kanbanCmd = parseKanbanSlashCommand(trimmed);
+    const activeKanbanColIds = new Set((get().kanbanBoard?.columns ?? []).map((c) => c.id));
+    const kanbanCmd = parseKanbanSlashCommand(trimmed, activeKanbanColIds);
     if (kanbanCmd) {
       const turnId = `kanban-turn-${Date.now()}`;
       const toolId = `kanban-tool-${Date.now()}`;
@@ -1726,31 +1850,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       return;
     }
 
-    if (get().piSetupStatus?.needs_setup) {
-      const hint = translate(get().locale, 'piSetup.chatBlockedHint');
-      set((s) => ({
-        isSendingChat: false,
-        chatThinkingStage: null,
-        chatThinkingStartedAt: null,
-        piSetupOpen: true,
-        chatMessages: [
-          ...s.chatMessages,
-          {
-            id: `sys-pi-setup-${Date.now()}`,
-            role: 'system',
-            text: hint,
-            timestamp: new Date().toISOString(),
-          },
-        ],
-      }));
-      return;
-    }
-
-    try {
-      const ack = await ipc.piSendMessage(envelope);
-      const hubActions = parseHubActionBlocks(ack.reply_text || '');
+    const executeHubActionsFromReply = async (replyText: string): Promise<PiToolCall[]> => {
+      const hubActions = parseHubActionBlocks(replyText || '');
       const extraToolCalls: PiToolCall[] = [];
-      let createdAnyKanban = false;
+      let changedKanban = false;
 
       for (const act of hubActions) {
         const actionType = typeof act.action === 'string' ? act.action : '';
@@ -1781,7 +1884,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             const callId = `hub-kanban-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
             try {
               const created = await ipc.kanbanCreateCard(reqPayload);
-              createdAnyKanban = true;
+              changedKanban = true;
               extraToolCalls.push({
                 id: callId,
                 name: 'create_kanban_card',
@@ -1794,6 +1897,54 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 id: callId,
                 name: 'create_kanban_card',
                 arguments_json: JSON.stringify(reqPayload, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'kanban_create_column') {
+          const colTitle = typeof act.title === 'string' ? act.title.trim() : '';
+          if (colTitle) {
+            const callId = `hub-kcol-add-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const board = await ipc.kanbanCreateColumn(colTitle);
+              changedKanban = true;
+              extraToolCalls.push({
+                id: callId,
+                name: 'kanban_create_column',
+                arguments_json: JSON.stringify({ title: colTitle }, null, 2),
+                result_json: JSON.stringify({ columns: board.columns }, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'kanban_create_column',
+                arguments_json: JSON.stringify({ title: colTitle }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'kanban_delete_column') {
+          const colId = typeof act.column_id === 'string' ? act.column_id.trim() : '';
+          if (colId) {
+            const callId = `hub-kcol-del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const board = await ipc.kanbanDeleteColumn(colId);
+              changedKanban = true;
+              extraToolCalls.push({
+                id: callId,
+                name: 'kanban_delete_column',
+                arguments_json: JSON.stringify({ column_id: colId }, null, 2),
+                result_json: JSON.stringify({ columns: board.columns }, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'kanban_delete_column',
+                arguments_json: JSON.stringify({ column_id: colId }, null, 2),
                 result_json: err instanceof Error ? err.message : String(err),
                 status: 'error',
               });
@@ -1815,14 +1966,30 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               ? act.title.trim()
               : spec.split('\n')[0]?.slice(0, 60) || wf;
           const maxCycles = typeof act.max_cycles === 'number' ? act.max_cycles : 3;
-          const fromHead = typeof act.from_head === 'boolean' ? act.from_head : true;
+          const fromRef =
+            typeof act.from_ref === 'string' && act.from_ref.trim()
+              ? act.from_ref.trim()
+              : null;
+          const fromHead = fromRef
+            ? false
+            : typeof act.from_head === 'boolean'
+              ? act.from_head
+              : true;
           const callId = `hub-loop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const argsPayload = { workflow: wf, title: loopTitle, spec_markdown: spec, max_cycles: maxCycles, from_head: fromHead };
+          const argsPayload = {
+            workflow: wf,
+            title: loopTitle,
+            spec_markdown: spec,
+            max_cycles: maxCycles,
+            from_head: fromHead,
+            from_ref: fromRef,
+          };
           if (spec) {
             try {
               const run = await ipc.dispatchLoop(wf, loopTitle, spec, {
                 max_cycles: maxCycles,
                 from_head: fromHead,
+                from_ref: fromRef,
               });
               await get().refreshLoopRuns().catch(() => {});
               get().requestOpenPanel('loops', 'Loops', { runId: run.run_id });
@@ -1843,13 +2010,233 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               });
             }
           }
+        } else if (actionType === 'inspect_loop') {
+          const runId =
+            typeof act.run_id === 'string' && act.run_id.trim()
+              ? act.run_id.trim()
+              : get().loopRuns[0]?.run_id ?? '';
+          if (runId) {
+            const callId = `hub-loop-inspect-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const inspected = await ipc.inspectLoop(runId);
+              get().requestOpenPanel('loops', 'Loops', { runId });
+              extraToolCalls.push({
+                id: callId,
+                name: 'inspect_loop',
+                arguments_json: JSON.stringify({ run_id: runId }, null, 2),
+                result_json: JSON.stringify(inspected, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'inspect_loop',
+                arguments_json: JSON.stringify({ run_id: runId }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'resume_loop') {
+          const runId =
+            typeof act.run_id === 'string' && act.run_id.trim()
+              ? act.run_id.trim()
+              : get().loopRuns[0]?.run_id ?? '';
+          if (runId) {
+            const note =
+              typeof act.note === 'string'
+                ? act.note.trim()
+                : typeof act.extra_instruction === 'string'
+                  ? act.extra_instruction.trim()
+                  : '';
+            const extraCycles =
+              typeof act.extra_cycles === 'number' ? act.extra_cycles : 2;
+            const maxCycles =
+              typeof act.max_cycles === 'number' ? act.max_cycles : null;
+            const fromStage =
+              typeof act.from_stage === 'string' && act.from_stage.trim()
+                ? act.from_stage.trim()
+                : null;
+            const useOverrides = Array.isArray(act.use_overrides)
+              ? act.use_overrides.filter((u): u is string => typeof u === 'string')
+              : [];
+            const callId = `hub-loop-resume-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const argsPayload = {
+              run_id: runId,
+              extra_cycles: extraCycles,
+              max_cycles: maxCycles,
+              from_stage: fromStage,
+              use_overrides: useOverrides,
+              note,
+            };
+            try {
+              const resumed = await ipc.resumeLoop(
+                runId,
+                note || undefined,
+                undefined,
+                {
+                  extra_cycles: maxCycles ? null : extraCycles,
+                  max_cycles: maxCycles,
+                  from_stage: fromStage,
+                  use_overrides: useOverrides,
+                  note: note || null,
+                }
+              );
+              await get().refreshLoopRuns().catch(() => {});
+              get().requestOpenPanel('loops', 'Loops', { runId: resumed.run_id });
+              extraToolCalls.push({
+                id: callId,
+                name: 'resume_loop',
+                arguments_json: JSON.stringify(argsPayload, null, 2),
+                result_json: JSON.stringify(resumed, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'resume_loop',
+                arguments_json: JSON.stringify(argsPayload, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'open_panel') {
+          const allowedPanels = new Set<PanelOpenRequest['panelType']>([
+            'kanban',
+            'loops',
+            'gamedata',
+            'preview',
+            'assets',
+            'mcp',
+            'browser',
+            'terminal',
+            'markdown',
+            'code',
+          ]);
+          const panelRaw = typeof act.panel === 'string' ? act.panel.trim() : '';
+          if (allowedPanels.has(panelRaw as PanelOpenRequest['panelType'])) {
+            const panelType = panelRaw as PanelOpenRequest['panelType'];
+            const title =
+              typeof act.title === 'string' && act.title.trim()
+                ? act.title.trim()
+                : panelType.charAt(0).toUpperCase() + panelType.slice(1);
+            get().requestOpenPanel(panelType, title, {});
+            extraToolCalls.push({
+              id: `hub-panel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: 'open_panel',
+              arguments_json: JSON.stringify({ panel: panelType, title }, null, 2),
+              result_json: JSON.stringify({ opened: panelType }),
+              status: 'completed',
+            });
+          }
         }
       }
 
-      if (createdAnyKanban) {
+      if (changedKanban) {
         await get().refreshKanbanBoard().catch(() => {});
         get().requestOpenPanel('kanban', 'Kanban', {});
       }
+
+      return extraToolCalls;
+    };
+
+    // Route directly to configured Local LLM when Local mode is active
+    const backendMode = get().chatBackendMode;
+    const localCfg = get().localLlmConfig;
+    if (backendMode === 'local') {
+      if (!localCfg.model.trim()) {
+        set((s) => ({
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          piSetupOpen: true,
+          chatMessages: [
+            ...s.chatMessages,
+            {
+              id: `sys-local-setup-${Date.now()}`,
+              role: 'system',
+              text: translate(s.locale, 'localLlm.selectModelHint'),
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }));
+        return;
+      }
+
+      try {
+        const recentHistory = get()
+          .chatMessages.filter((m) => m.role === 'user' || m.role === 'assistant')
+          .slice(-12)
+          .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.text }));
+        const baseUrl =
+          localCfg.baseUrls[localCfg.provider] || DEFAULT_LOCAL_LLM_URLS[localCfg.provider];
+        const res = await ipc.localLlmChat({
+          provider: localCfg.provider,
+          base_url: baseUrl,
+          model: localCfg.model,
+          system_prompt: studioManualPrompt,
+          messages: recentHistory,
+        });
+        const extraToolCalls = await executeHubActionsFromReply(res.reply_text);
+        const assistantMsg: ChatMessage = {
+          id: `local-${Date.now()}`,
+          role: 'assistant',
+          text: res.reply_text,
+          timestamp: new Date().toISOString(),
+          mode: `local:${res.provider}`,
+          tool_calls: extraToolCalls,
+        };
+        set((s) => ({
+          chatMessages: [...s.chatMessages, assistantMsg],
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          activeTurnId: null,
+        }));
+      } catch (err) {
+        const errorMsg: ChatMessage = {
+          id: `err-${Date.now()}`,
+          role: 'system',
+          text: translate(get().locale, 'chat.sendError', {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          timestamp: new Date().toISOString(),
+        };
+        set((s) => ({
+          chatMessages: [...s.chatMessages, errorMsg],
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          activeTurnId: null,
+        }));
+      }
+      return;
+    }
+
+    if (get().piSetupStatus?.needs_setup) {
+      const hint = translate(get().locale, 'piSetup.chatBlockedHint');
+      set((s) => ({
+        isSendingChat: false,
+        chatThinkingStage: null,
+        chatThinkingStartedAt: null,
+        piSetupOpen: true,
+        chatMessages: [
+          ...s.chatMessages,
+          {
+            id: `sys-pi-setup-${Date.now()}`,
+            role: 'system',
+            text: hint,
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      }));
+      return;
+    }
+
+    try {
+      const ack = await ipc.piSendMessage(envelope);
+      const extraToolCalls = await executeHubActionsFromReply(ack.reply_text || '');
 
       const combinedToolCalls = [...(ack.tool_calls ?? []), ...extraToolCalls];
       const assistantMsg: ChatMessage = {
@@ -2098,6 +2485,66 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   },
 
   setPiSetupOpen: (open) => set({ piSetupOpen: open }),
+
+  setStudioManualOpen: (open) => set({ studioManualOpen: open }),
+
+  setChatBackendMode: (mode) => {
+    try {
+      window.localStorage.setItem(CHAT_BACKEND_MODE_KEY, mode);
+    } catch {
+      // ignore storage errors
+    }
+    set({ chatBackendMode: mode });
+  },
+
+  setLocalLlmConfig: (patch) => {
+    set((s) => {
+      const nextBaseUrls = { ...s.localLlmConfig.baseUrls, ...(patch.baseUrls ?? {}) };
+      if (patch.providerUrl) {
+        nextBaseUrls[patch.providerUrl.provider] = patch.providerUrl.url;
+      }
+      const next: LocalLlmChatConfig = {
+        provider: patch.provider ?? s.localLlmConfig.provider,
+        baseUrls: nextBaseUrls,
+        model: patch.model !== undefined ? patch.model : s.localLlmConfig.model,
+      };
+      persistLocalLlmConfig(next);
+      return { localLlmConfig: next };
+    });
+  },
+
+  probeLocalLlmProviders: async (urlOverrides) => {
+    set({ localLlmProbing: true });
+    try {
+      const overrides = {
+        ...get().localLlmConfig.baseUrls,
+        ...(urlOverrides ?? {}),
+      };
+      const statuses = await ipc.localLlmDiscover(overrides);
+      set((s) => {
+        const activeStatus = statuses.find((st) => st.provider === s.localLlmConfig.provider);
+        let nextConfig = s.localLlmConfig;
+        if (
+          !s.localLlmConfig.model.trim() &&
+          activeStatus &&
+          activeStatus.online &&
+          activeStatus.models.length > 0
+        ) {
+          nextConfig = { ...s.localLlmConfig, model: activeStatus.models[0] };
+          persistLocalLlmConfig(nextConfig);
+        }
+        return {
+          localLlmProviders: statuses,
+          localLlmProbing: false,
+          localLlmConfig: nextConfig,
+        };
+      });
+      return statuses;
+    } catch {
+      set({ localLlmProbing: false });
+      return [];
+    }
+  },
 
   configurePiProvider: async (req) => {
     const status = await ipc.piConfigureProvider(req);

@@ -99,12 +99,24 @@ export interface LoopStage {
   role?: string | null;
   model?: string | null;
   cycle?: number | null;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'error' | 'cancelled' | string;
+  status:
+    | 'pending'
+    | 'running'
+    | 'completed'
+    | 'escalated'
+    | 'failed'
+    | 'error'
+    | 'cancelled'
+    | string;
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
   verdict?: string | null;
   summary?: string | null;
+  error?: string | null;
+  log_file?: string | null;
+  stop_hint?: string | null;
+  command?: string | null;
 }
 
 export interface LoopRunState {
@@ -116,6 +128,7 @@ export interface LoopRunState {
     | 'queued-offline'
     | 'running'
     | 'completed'
+    | 'escalated'
     | 'failed'
     | 'error'
     | 'cancelled'
@@ -134,6 +147,7 @@ export interface LoopRunState {
   summary?: string | null;
   error?: string | null;
   engine_pid?: number | null;
+  resumed_from?: string | null;
 }
 
 export interface LoopWorkflowStageInfo {
@@ -190,6 +204,120 @@ export interface DispatchLoopOptions {
   use_overrides?: string[];
   max_cycles?: number | null;
   from_head?: boolean;
+  from_ref?: string | null;
+}
+
+export interface ResumeLoopOptions {
+  extra_cycles?: number | null;
+  max_cycles?: number | null;
+  from_stage?: string | null;
+  use_overrides?: string[];
+  note?: string | null;
+}
+
+export interface LoopArtifactEntry {
+  name: string;
+  path?: string | null;
+  bytes: number;
+}
+
+export interface LoopLogEntry {
+  name: string;
+  path?: string | null;
+  stage_id?: string | null;
+  cycle?: number | null;
+  bytes: number;
+}
+
+export interface LoopStopProcess {
+  pid?: number | null;
+  pgid?: number | null;
+  exit_code?: number | null;
+  signal?: number | null;
+}
+
+export interface LoopStopToolSignal {
+  category?: string | null;
+  signal?: string | null;
+  evidence?: string | null;
+}
+
+export interface LoopStopDiagnostic {
+  reason?: string | null;
+  stage?: string | null;
+  cycle?: number | null;
+  process?: LoopStopProcess | null;
+  tool_signal?: LoopStopToolSignal | null;
+  log_tail?: string[];
+  hint?: string | null;
+}
+
+export interface LoopInspectResult {
+  run_id: string;
+  workflow?: string | null;
+  status: string;
+  current_cycle?: number | null;
+  max_cycles?: number | null;
+  sandbox?: string | null;
+  branch?: string | null;
+  base_commit?: string | null;
+  resumed_from?: string | null;
+  run_dir?: string | null;
+  reason?: string | null;
+  summary?: string | null;
+  last_stage?: string | null;
+  last_outcome?: string | null;
+  stop?: LoopStopDiagnostic | null;
+  stop_hint?: string | null;
+  files: string[];
+  artifacts: LoopArtifactEntry[];
+  logs: LoopLogEntry[];
+  report_path?: string | null;
+  executions_count: number;
+  resumable: boolean;
+  source: 'cli' | 'local_fallback' | string;
+}
+
+export type LocalLlmProviderId = 'ollama' | 'lmstudio' | 'llamacpp';
+
+export const DEFAULT_LOCAL_LLM_URLS: Record<LocalLlmProviderId, string> = {
+  ollama: 'http://127.0.0.1:11434',
+  lmstudio: 'http://127.0.0.1:1234',
+  llamacpp: 'http://127.0.0.1:8080',
+};
+
+export interface LocalLlmProviderStatus {
+  provider: LocalLlmProviderId | string;
+  label: string;
+  base_url: string;
+  online: boolean;
+  models: string[];
+  error?: string | null;
+}
+
+export interface LocalLlmChatMessage {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+}
+
+export interface LocalLlmChatRequest {
+  provider: LocalLlmProviderId | string;
+  base_url: string;
+  model: string;
+  system_prompt: string;
+  messages: LocalLlmChatMessage[];
+}
+
+export interface LocalLlmChatResponse {
+  reply_text: string;
+  model: string;
+  provider: string;
+}
+
+export interface LocalLlmChatConfig {
+  provider: LocalLlmProviderId;
+  baseUrls: Record<LocalLlmProviderId, string>;
+  model: string;
 }
 
 export type StageProviderId = 'pi' | 'claude' | 'agy' | 'opencode';
@@ -260,6 +388,8 @@ export interface ActiveContext {
   } | null;
   current_branch?: string | null;
   available_workflows?: string[];
+  kanban_columns?: KanbanColumn[];
+  studio_manual_hint?: string | null;
 }
 
 export interface AmbientEnvelope {
@@ -1020,7 +1150,97 @@ const mockWorkflows: LoopWorkflowInfo[] = [
   },
 ];
 
+const mockLoopSpecs = new Map<string, string>([
+  [
+    'run-20261203-esc01',
+    `# Refatorar colisão em quinas e invulnerabilidade do dash\n\n## Objetivo\nGarantir que o dash com i-frames não atravesse paredes em quinas diagonais.\n\n## Critérios de Aceite\n- Usar swept AABB antes de ativar i-frames\n- Manter todos os testes de física verdes`,
+  ],
+  [
+    'run-20261123-01',
+    `# Implementar barra de calor no HUD\n\nAdicionar barra de calor com transição térmica e cobertura de testes.`,
+  ],
+]);
+
 const mockLoopRuns: LoopRunState[] = [
+  {
+    run_id: 'run-20261203-esc01',
+    workflow: 'fast-worker-reviewer',
+    title: 'Refatorar colisão em quinas e invulnerabilidade do dash',
+    status: 'escalated',
+    raw_status: 'ESCALATE',
+    branch: 'loop/fast-worker-reviewer-run-20261203-esc01',
+    worktree_path: null,
+    current_stage: 'review',
+    current_cycle: 3,
+    max_cycles: 3,
+    created_at: '2026-12-03T15:10:00Z',
+    updated_at: '2026-12-03T15:24:00Z',
+    stages: [
+      {
+        name: 'implement',
+        role: 'worker',
+        model: 'pi:opencode-go/deepseek-v4.1-flash',
+        cycle: 1,
+        status: 'completed',
+        duration_ms: 14200,
+        summary: 'Adicionado estado de i-frames no dash e ajuste inicial de hitbox',
+      },
+      {
+        name: 'review',
+        role: 'reviewer',
+        model: 'pi:opencode-go/hy4-flash-free',
+        cycle: 1,
+        status: 'failed',
+        duration_ms: 9100,
+        verdict: 'CHANGES_REQUESTED',
+        summary: 'Teste diagonal_corner_dash falhou: player atravessa quina a 45°',
+      },
+      {
+        name: 'implement',
+        role: 'worker',
+        model: 'pi:opencode-go/deepseek-v4.1-flash',
+        cycle: 2,
+        status: 'completed',
+        duration_ms: 16800,
+        summary: 'Substituída checagem pontual por sub-steps de 2px',
+      },
+      {
+        name: 'review',
+        role: 'reviewer',
+        model: 'pi:opencode-go/hy4-flash-free',
+        cycle: 2,
+        status: 'failed',
+        duration_ms: 10300,
+        verdict: 'CHANGES_REQUESTED',
+        summary: 'Ainda há túnel em quinas quando dt > 33ms com dash em velocidade máxima',
+      },
+      {
+        name: 'implement',
+        role: 'worker',
+        model: 'pi:opencode-go/deepseek-v4.1-flash',
+        cycle: 3,
+        status: 'completed',
+        duration_ms: 19400,
+        summary: 'Tentativa de clamp de dt e recuo pós-colisão',
+      },
+      {
+        name: 'review',
+        role: 'reviewer',
+        model: 'pi:opencode-go/hy4-flash-free',
+        cycle: 3,
+        status: 'escalated',
+        duration_ms: 11500,
+        verdict: 'ESCALATE',
+        summary:
+          'Limite de ciclos (3/3) atingido sem resolver swept AABB em quinas; requer orientação manual ou troca de estratégia.',
+      },
+    ],
+    files: ['game/src/heatSystem.ts', 'data/entities.json'],
+    summary:
+      'Ciclos esgotados (3/3) com veredito ESCALATE — colisão em quinas diagonais ainda falha durante i-frames do dash.',
+    error:
+      'ESCALATE no ciclo 3/3 (review): teste diagonal_corner_dash falhou com dt > 33ms. Revise o relatório ou adicione orientação para reiniciar.',
+  },
   {
     run_id: 'run-20261123-01',
     workflow: 'fast-worker-reviewer',
@@ -1823,7 +2043,105 @@ export const ipc = {
     if (isTauriEnv()) {
       return invoke<string>('read_loop_report', { runId });
     }
+    const run = mockLoopRuns.find((r) => r.run_id === runId);
+    if (run && run.status !== 'completed') {
+      const stagesHtml = run.stages
+        .map(
+          (st) =>
+            `<li><strong>c${st.cycle ?? 1} · ${st.name}</strong> [${st.verdict ?? st.status}] — ${st.summary ?? 'sem resumo'}</li>`
+        )
+        .join('');
+      return `<!doctype html><html><body style="background:#14161c;color:#e2e8f0;font-family:sans-serif;padding:16px;line-height:1.5">
+        <h2 style="margin-top:0;color:#fbbf24">Relatório de Diagnóstico (${run.raw_status ?? run.status.toUpperCase()}): ${run.title}</h2>
+        <p><strong>Run ID:</strong> <code>${runId}</code> · <strong>Workflow:</strong> <code>${run.workflow}</code> · <strong>Ciclo:</strong> ${run.current_cycle ?? 1}/${run.max_cycles ?? 3}</p>
+        ${run.error ? `<div style="padding:10px 12px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.4);color:#fde68a;margin:12px 0"><strong>Motivo:</strong> ${run.error}</div>` : ''}
+        <h3>Histórico de Estágios</h3>
+        <ul>${stagesHtml}</ul>
+        <h3>Arquivos Modificados</h3>
+        <p>${(run.files ?? []).length > 0 ? (run.files ?? []).map((f) => `<code>${f}</code>`).join(', ') : 'Nenhum arquivo alterado.'}</p>
+        <h3>Próximos Passos Sugeridos</h3>
+        <ul>
+          <li>Inspecione os arquivos modificados diretamente no editor clicando nos chips acima.</li>
+          <li>Adicione uma instrução extra e clique em <strong>Reiniciar Loop</strong>, ou abra no <strong>Chat</strong> para investigar o motivo do ESCALATE.</li>
+        </ul>
+      </body></html>`;
+    }
     return `<!doctype html><html><body style="background:#14161c;color:#e2e8f0;font-family:sans-serif;padding:16px"><h2>Relatório do Loop: ${runId}</h2><p>Todos os estágios concluídos com sucesso (mock).</p></body></html>`;
+  },
+
+  async readLoopSpec(runId: string): Promise<string> {
+    if (isTauriEnv()) {
+      return invoke<string>('read_loop_spec', { runId });
+    }
+    const stored = mockLoopSpecs.get(runId);
+    if (stored) return stored;
+    const run = mockLoopRuns.find((r) => r.run_id === runId);
+    if (run) {
+      return `# ${run.title}\n\n${run.summary ?? ''}`.trim();
+    }
+    return '';
+  },
+
+  async readLoopLogs(runId: string, stage?: string | null): Promise<string> {
+    if (isTauriEnv()) {
+      return invoke<string>('read_loop_logs', { runId, stage: stage ?? null });
+    }
+    const run = mockLoopRuns.find((r) => r.run_id === runId);
+    if (!run) {
+      return `Nenhum log encontrado para '${runId}'.`;
+    }
+    const matchingStages = stage
+      ? run.stages.filter((st) => st.name === stage)
+      : run.stages;
+    if (matchingStages.length === 0) {
+      return `Nenhum log encontrado para estágio '${stage}' em ${runId}.`;
+    }
+    return matchingStages
+      .map((st, idx) => {
+        const cycle = st.cycle ?? 1;
+        const header = `=== c${cycle}-${String(idx + 1).padStart(2, '0')}-${st.name}.log ===`;
+        const lines = [
+          `[tchelvis] run=${run.run_id} workflow=${run.workflow} cycle=${cycle}/${run.max_cycles ?? 3} stage=${st.name} role=${st.role ?? 'stage'}`,
+          `[model] ${st.model ?? 'workflow-default'} · status=${st.status}${st.verdict ? ` · VERDICT: ${st.verdict}` : ''}`,
+          st.summary ? `[summary] ${st.summary}` : '',
+          st.error ? `[error] ${st.error}` : '',
+          st.stop_hint ? `[stop_diagnostic] ${st.stop_hint}` : '',
+          st.name === 'review' && (st.verdict === 'ESCALATE' || st.verdict === 'RETRY' || st.verdict === 'CHANGES_REQUESTED')
+            ? `FAIL tests/dashCollision.spec.ts > diagonal_corner_dash (dt=40ms)\n  Expected player.x <= 320, received 324.6 (corner tunneling)\nVERDICT: RETRY`
+            : '',
+        ].filter(Boolean);
+        return `${header}\n${lines.join('\n')}`;
+      })
+      .join('\n\n');
+  },
+
+  async readLoopDiff(runId: string): Promise<string> {
+    if (isTauriEnv()) {
+      return invoke<string>('read_loop_diff', { runId });
+    }
+    const run = mockLoopRuns.find((r) => r.run_id === runId);
+    const branch = run?.branch ?? `loop/${runId}`;
+    const files = run?.files ?? [];
+    if (files.length === 0) {
+      return `Sem diferenças commitadas na branch '${branch}'.`;
+    }
+    return [
+      `# git diff base..${branch}`,
+      `${files.join(' | ')}`,
+      ` 2 files changed, 28 insertions(+), 9 deletions(-)`,
+      '',
+      `diff --git a/${files[0]} b/${files[0]}`,
+      `--- a/${files[0]}`,
+      `+++ b/${files[0]}`,
+      `@@ -42,8 +42,16 @@ export function applyDashStep(state: PlayerState, dtMs: number) {`,
+      `-  const stepX = state.vx * (dtMs / 1000);`,
+      `-  const stepY = state.vy * (dtMs / 1000);`,
+      `+  const clampedDt = Math.min(dtMs, 33);`,
+      `+  const subSteps = Math.max(1, Math.ceil(Math.hypot(state.vx, state.vy) * (clampedDt / 1000) / 2));`,
+      `+  // TODO: resolver swept AABB em quinas de 45° quando dt > 33ms`,
+      `+  const stepX = (state.vx * (clampedDt / 1000)) / subSteps;`,
+      `+  const stepY = (state.vy * (clampedDt / 1000)) / subSteps;`,
+    ].join('\n');
   },
 
   async dispatchLoop(
@@ -1843,6 +2161,7 @@ export const ipc = {
     const now = new Date().toISOString();
     const runId = `run-${Date.now()}`;
     const firstOverride = options?.use_overrides?.[0]?.split('=')[1] ?? 'pi:opencode-go/deepseek-v4.1-flash';
+    mockLoopSpecs.set(runId, specMarkdown);
     const run: LoopRunState = {
       run_id: runId,
       workflow,
@@ -1863,13 +2182,250 @@ export const ipc = {
           model: firstOverride,
           cycle: 1,
           status: 'running',
+          summary: options?.from_ref ? `Iniciado a partir de ${options.from_ref}` : null,
         },
       ],
       files: [],
-      summary: specMarkdown.slice(0, 120),
+      summary: options?.from_ref
+        ? `[from-ref: ${options.from_ref}] ${specMarkdown.slice(0, 110)}`
+        : specMarkdown.slice(0, 120),
+      resumed_from: null,
     };
     mockLoopRuns.unshift(run);
     return run;
+  },
+
+  async inspectLoop(runId: string): Promise<LoopInspectResult> {
+    if (isTauriEnv()) {
+      return invoke<LoopInspectResult>('inspect_loop', { runId });
+    }
+    const target = mockLoopRuns.find((r) => r.run_id === runId);
+    if (!target) {
+      throw new Error(`Loop '${runId}' not found.`);
+    }
+    const lastStage = target.stages[target.stages.length - 1];
+    const upperStatus = (target.raw_status || target.status || '').toUpperCase();
+    const isActive = ['RUNNING', 'QUEUED', 'QUEUED-OFFLINE'].includes(upperStatus);
+    const isPassed = upperStatus === 'PASS' || target.status === 'completed';
+    const resumable = !isActive && !isPassed;
+    const isEsc = upperStatus === 'ESCALATE' || target.status === 'escalated';
+
+    const artifacts: LoopArtifactEntry[] = [
+      { name: 'input.md', path: `.loops/runs/${runId}/input.md`, bytes: (mockLoopSpecs.get(runId) ?? '').length || 320 },
+      { name: 'review.md', path: `.loops/runs/${runId}/review.md`, bytes: 512 },
+    ];
+    if (target.resumed_from) {
+      artifacts.push({ name: 'resume.md', path: `.loops/runs/${runId}/resume.md`, bytes: 240 });
+    }
+
+    const logs: LoopLogEntry[] = target.stages.map((st, idx) => ({
+      name: `${String(idx + 1).padStart(2, '0')}-${st.name}-c${st.cycle ?? 1}.log`,
+      path: `.loops/runs/${runId}/logs/${String(idx + 1).padStart(2, '0')}-${st.name}-c${st.cycle ?? 1}.log`,
+      stage_id: st.name,
+      cycle: st.cycle ?? 1,
+      bytes: 1024 + idx * 256,
+    }));
+
+    return {
+      run_id: target.run_id,
+      workflow: target.workflow,
+      status: target.raw_status ?? target.status.toUpperCase(),
+      current_cycle: target.current_cycle ?? 1,
+      max_cycles: target.max_cycles ?? 3,
+      sandbox: 'worktree',
+      branch: target.branch ?? null,
+      base_commit: 'a1b2c3d',
+      resumed_from: target.resumed_from ?? null,
+      run_dir: `.loops/runs/${target.run_id}`,
+      reason: target.error ?? null,
+      summary: target.summary ?? null,
+      last_stage: lastStage?.name ?? target.current_stage ?? null,
+      last_outcome: lastStage?.verdict ?? lastStage?.status ?? null,
+      stop: isEsc
+        ? {
+            reason: 'max_cycles_escalated',
+            stage: lastStage?.name ?? 'review',
+            cycle: target.current_cycle ?? 3,
+            hint: 'Revise o veredito em review.md e use Resume com --extra-cycles + orientação direcionada.',
+            log_tail: [
+              `[cycle ${target.current_cycle ?? 3}/${target.max_cycles ?? 3}] stage=${lastStage?.name ?? 'review'} verdict=${lastStage?.verdict ?? 'ESCALATE'}`,
+              target.error ?? 'Critérios de aceite pendentes na revisão automática.',
+            ],
+          }
+        : null,
+      stop_hint: isEsc
+        ? 'Ciclos esgotados com ESCALATE. Retome a partir desta run com ciclos extras e orientação técnica.'
+        : target.error ?? null,
+      files: target.files ?? [],
+      artifacts,
+      logs,
+      report_path: `.loops/runs/${target.run_id}/report.md`,
+      executions_count: target.stages.length,
+      resumable,
+      source: 'cli',
+    };
+  },
+
+  async readLoopArtifact(runId: string, artifactName: string): Promise<string> {
+    if (isTauriEnv()) {
+      return invoke<string>('read_loop_artifact', { runId, artifactName });
+    }
+    const target = mockLoopRuns.find((r) => r.run_id === runId);
+    if (!target) {
+      throw new Error(`Loop '${runId}' not found.`);
+    }
+    const clean = artifactName.trim();
+    if (clean === 'input.md') {
+      return mockLoopSpecs.get(runId) ?? `# ${target.title}\n\n${target.summary ?? ''}`;
+    }
+    if (clean === 'review.md') {
+      const reviewStages = target.stages.filter((s) => s.role === 'reviewer' || s.name === 'review');
+      return [
+        `# Review Report — ${target.run_id}`,
+        '',
+        ...reviewStages.map(
+          (st) =>
+            `## Cycle ${st.cycle ?? 1} · ${st.verdict ?? st.status}\n${st.summary ?? 'Sem resumo adicional.'}`
+        ),
+        '',
+        '### Próximos passos sugeridos',
+        '- Aplicar swept AABB contínuo antes de ativar os i-frames.',
+        '- Cobrir `dt = 50ms` em quinas de 45° no teste `diagonal_corner_dash`.',
+      ].join('\n');
+    }
+    if (clean === 'resume.md') {
+      return `# Resume Note — ${target.run_id}\n\nRetomado a partir de \`${target.resumed_from ?? 'anterior'}\`.\n\n${target.summary ?? ''}`;
+    }
+    return [
+      `[${target.run_id}] ${clean}`,
+      `workflow: ${target.workflow} · branch: ${target.branch ?? 'n/a'}`,
+      `status: ${target.raw_status ?? target.status}`,
+      '',
+      ...(target.stages.map(
+        (s) => `[cycle ${s.cycle ?? 1}] ${s.name} (${s.model ?? 'default'}) -> ${s.verdict ?? s.status}: ${s.summary ?? ''}`
+      )),
+    ].join('\n');
+  },
+
+  async resumeLoop(
+    runId: string,
+    extraInstruction?: string,
+    options?: DispatchLoopOptions,
+    resumeOptions?: ResumeLoopOptions
+  ): Promise<LoopRunState> {
+    if (isTauriEnv()) {
+      return invoke<LoopRunState>('resume_loop', {
+        runId,
+        extraInstruction: extraInstruction?.trim() ? extraInstruction.trim() : null,
+        options: options ?? null,
+        resumeOptions: resumeOptions ?? null,
+      });
+    }
+    const now = new Date().toISOString();
+    const target = mockLoopRuns.find((r) => r.run_id === runId);
+    if (!target) {
+      throw new Error(`Loop '${runId}' not found.`);
+    }
+    const upperStatus = (target.raw_status || target.status || '').toUpperCase();
+    if (upperStatus === 'PASS' || target.status === 'completed') {
+      throw new Error('Cannot resume a completed (PASS) run — use --from-ref instead.');
+    }
+    const extraCycles = resumeOptions?.extra_cycles ?? 2;
+    const prevCycle = target.current_cycle ?? 1;
+    const prevMax = target.max_cycles ?? 3;
+    const nextMaxCycles =
+      resumeOptions?.max_cycles ??
+      options?.max_cycles ??
+      Math.max(prevMax + extraCycles, prevCycle + 1);
+    const startStage = resumeOptions?.from_stage?.trim() || 'implement';
+    const note = resumeOptions?.note?.trim() || extraInstruction?.trim() || '';
+    const newRunId = `run-${Date.now()}`;
+    const firstOverride =
+      resumeOptions?.use_overrides?.[0]?.split('=')[1] ??
+      options?.use_overrides?.[0]?.split('=')[1] ??
+      target.stages[0]?.model ??
+      'pi:opencode-go/deepseek-v4.1-flash';
+
+    const baseSpec = mockLoopSpecs.get(runId) ?? `# ${target.title}`;
+    mockLoopSpecs.set(
+      newRunId,
+      note ? `${baseSpec}\n\n## Resume Note (${runId})\n${note}` : baseSpec
+    );
+
+    const resumedRun: LoopRunState = {
+      run_id: newRunId,
+      workflow: target.workflow,
+      title: target.title,
+      status: 'running',
+      raw_status: 'RUNNING',
+      branch: `loop/${target.workflow}-${newRunId}`,
+      worktree_path: null,
+      current_stage: startStage,
+      current_cycle: prevCycle + 1,
+      max_cycles: nextMaxCycles,
+      created_at: now,
+      updated_at: now,
+      resumed_from: runId,
+      error: null,
+      files: [...(target.files ?? [])],
+      summary: note
+        ? `Retomado de ${runId} (estágio ${startStage}, max ${nextMaxCycles} ciclos) · nota: ${note}`
+        : `Retomado de ${runId} a partir do estágio ${startStage} (${prevCycle + 1}/${nextMaxCycles}).`,
+      stages: [
+        {
+          name: startStage,
+          role: startStage === 'review' ? 'reviewer' : 'worker',
+          model: firstOverride,
+          cycle: prevCycle + 1,
+          status: 'running',
+          summary: note || `Retomado nativamente de ${runId}`,
+        },
+      ],
+    };
+    mockLoopRuns.unshift(resumedRun);
+    return resumedRun;
+  },
+
+  async simulateLoopEscalate(runId: string, reason?: string): Promise<LoopRunState> {
+    const now = new Date().toISOString();
+    const target = mockLoopRuns.find((r) => r.run_id === runId);
+    if (!target) {
+      throw new Error(`Loop '${runId}' not found.`);
+    }
+    const cycle = target.current_cycle ?? 1;
+    const maxCycles = target.max_cycles ?? 3;
+    const msg =
+      reason?.trim() ||
+      `ESCALATE no ciclo ${cycle}/${maxCycles} (review): critérios de aceite pendentes após revisão automática.`;
+    const updatedStages = target.stages.map((st) =>
+      st.status === 'running' ? { ...st, status: 'completed', duration_ms: st.duration_ms ?? 12400 } : st
+    );
+    updatedStages.push({
+      name: 'review',
+      role: 'reviewer',
+      model: 'pi:opencode-go/hy4-flash-free',
+      cycle,
+      status: 'escalated',
+      duration_ms: 8900,
+      verdict: 'ESCALATE',
+      summary: msg,
+    });
+    const updated: LoopRunState = {
+      ...target,
+      status: 'escalated',
+      raw_status: 'ESCALATE',
+      current_stage: 'review',
+      updated_at: now,
+      summary: msg,
+      error: msg,
+      files: (target.files ?? []).length > 0 ? (target.files ?? []) : ['game/src/heatSystem.ts'],
+      stages: updatedStages,
+    };
+    const idx = mockLoopRuns.findIndex((r) => r.run_id === runId);
+    if (idx >= 0) {
+      mockLoopRuns[idx] = updated;
+    }
+    return updated;
   },
 
   async stopLoop(runId: string): Promise<void> {
@@ -2044,7 +2600,11 @@ export const ipc = {
     if (!title) {
       throw new Error('Kanban card title must not be empty');
     }
-    const columnId = req.column_id?.trim() || 'todo';
+    const defaultCol =
+      mockKanbanBoard.columns.find((c) => c.id === 'todo')?.id ??
+      mockKanbanBoard.columns[0]?.id ??
+      'todo';
+    const columnId = req.column_id?.trim() || defaultCol;
     if (!mockKanbanBoard.columns.some((c) => c.id === columnId)) {
       throw new Error(`Unknown Kanban column '${columnId}'`);
     }
@@ -2164,6 +2724,173 @@ export const ipc = {
     }
     emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
     return structuredClone(mockKanbanBoard);
+  },
+
+  async kanbanCreateColumn(title: string): Promise<KanbanBoard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanBoard>('kanban_create_column', { title });
+    }
+    const clean = title.trim();
+    if (!clean) {
+      throw new Error('Kanban column title must not be empty');
+    }
+    const baseSlug =
+      clean
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'column';
+    let id = baseSlug;
+    let suffix = 2;
+    while (mockKanbanBoard.columns.some((c) => c.id === id)) {
+      id = `${baseSlug}_${suffix}`;
+      suffix += 1;
+    }
+    mockKanbanBoard.columns.push({ id, title: clean });
+    emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
+    return structuredClone(mockKanbanBoard);
+  },
+
+  async kanbanDeleteColumn(columnId: string): Promise<KanbanBoard> {
+    if (isTauriEnv()) {
+      return invoke<KanbanBoard>('kanban_delete_column', { columnId });
+    }
+    const clean = columnId.trim();
+    if (!mockKanbanBoard.columns.some((c) => c.id === clean)) {
+      throw new Error(`Kanban column '${clean}' not found`);
+    }
+    if (mockKanbanBoard.columns.length <= 1) {
+      throw new Error('Cannot delete the last remaining Kanban column');
+    }
+    mockKanbanBoard.columns = mockKanbanBoard.columns.filter((c) => c.id !== clean);
+    mockKanbanBoard.cards = mockKanbanBoard.cards.filter((c) => c.column_id !== clean);
+    emitMockEvent('kanban://updated', structuredClone(mockKanbanBoard));
+    return structuredClone(mockKanbanBoard);
+  },
+
+  async localLlmDiscover(
+    urlOverrides?: Partial<Record<LocalLlmProviderId, string>>
+  ): Promise<LocalLlmProviderStatus[]> {
+    if (isTauriEnv()) {
+      return invoke<LocalLlmProviderStatus[]>('local_llm_discover', {
+        urlOverrides: urlOverrides ?? null,
+      });
+    }
+    const defs: Array<{ id: LocalLlmProviderId; label: string; endpoints: string[] }> = [
+      { id: 'ollama', label: 'Ollama', endpoints: ['/api/tags', '/v1/models'] },
+      { id: 'lmstudio', label: 'LM Studio', endpoints: ['/v1/models'] },
+      { id: 'llamacpp', label: 'llama.cpp', endpoints: ['/v1/models', '/props'] },
+    ];
+
+    const probeOne = async (def: {
+      id: LocalLlmProviderId;
+      label: string;
+      endpoints: string[];
+    }): Promise<LocalLlmProviderStatus> => {
+      const baseUrl = (urlOverrides?.[def.id]?.trim() || DEFAULT_LOCAL_LLM_URLS[def.id]).replace(
+        /\/+$/,
+        ''
+      );
+      if (typeof fetch !== 'function' || (typeof window !== 'undefined' && /jsdom/i.test(navigator.userAgent))) {
+        return {
+          provider: def.id,
+          label: def.label,
+          base_url: baseUrl,
+          online: false,
+          models: [],
+          error: 'offline',
+        };
+      }
+      const models: string[] = [];
+      let online = false;
+      let lastErr: string | null = null;
+      for (const ep of def.endpoints) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1200);
+        try {
+          const resp = await fetch(`${baseUrl}${ep}`, { signal: controller.signal });
+          clearTimeout(timer);
+          if (resp.ok) {
+            online = true;
+            const json = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+            if (json) {
+              if (Array.isArray(json.data)) {
+                for (const item of json.data as Array<{ id?: string }>) {
+                  if (item?.id && !models.includes(item.id)) models.push(item.id);
+                }
+              }
+              if (Array.isArray(json.models)) {
+                for (const item of json.models as Array<{ name?: string; model?: string }>) {
+                  const name = item?.name || item?.model;
+                  if (name && !models.includes(name)) models.push(name);
+                }
+              }
+              if (typeof json.model_alias === 'string' && !models.includes(json.model_alias)) {
+                models.push(json.model_alias);
+              }
+            }
+            if (models.length > 0) break;
+          } else {
+            lastErr = `HTTP ${resp.status}`;
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+      return {
+        provider: def.id,
+        label: def.label,
+        base_url: baseUrl,
+        online,
+        models,
+        error: online ? null : lastErr,
+      };
+    };
+
+    return Promise.all(defs.map(probeOne));
+  },
+
+  async localLlmChat(req: LocalLlmChatRequest): Promise<LocalLlmChatResponse> {
+    if (isTauriEnv()) {
+      return invoke<LocalLlmChatResponse>('local_llm_chat', { req });
+    }
+    const baseUrl = req.base_url.trim().replace(/\/+$/, '');
+    const messages = [
+      ...(req.system_prompt.trim()
+        ? [{ role: 'system' as const, content: req.system_prompt }]
+        : []),
+      ...req.messages,
+    ];
+    try {
+      const resp = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: req.model,
+          messages,
+          stream: false,
+          temperature: 0.4,
+        }),
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '');
+        throw new Error(`HTTP ${resp.status}: ${body.slice(0, 200)}`);
+      }
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        message?: { content?: string };
+      };
+      const reply = data.choices?.[0]?.message?.content ?? data.message?.content ?? '';
+      return {
+        reply_text: reply || '(resposta vazia do servidor local)',
+        model: req.model,
+        provider: req.provider,
+      };
+    } catch (err) {
+      throw new Error(
+        `Falha ao consultar modelo local (${req.provider} em ${baseUrl}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   },
 
   async pickWorkspaceDirectory(): Promise<string | null> {

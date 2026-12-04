@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ipc,
@@ -45,6 +45,7 @@ export interface LoopCreateModalProps {
   initialWorkflow?: string;
   initialTitle?: string;
   initialSpec?: string;
+  initialFromRef?: string;
   onClose: () => void;
   onOpenCreateWorkflow?: () => void;
   onCreated: (run: LoopRunState) => void;
@@ -153,6 +154,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   initialWorkflow,
   initialTitle,
   initialSpec,
+  initialFromRef,
   onClose,
   onOpenCreateWorkflow,
   onCreated,
@@ -170,7 +172,8 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [title, setTitle] = useState<string>(initialTitle ?? '');
   const [specMarkdown, setSpecMarkdown] = useState<string>(initialSpec ?? '');
   const [maxCycles, setMaxCycles] = useState<number>(3);
-  const [fromHead, setFromHead] = useState<boolean>(true);
+  const [fromHead, setFromHead] = useState<boolean>(!initialFromRef);
+  const [fromRef, setFromRef] = useState<string>(initialFromRef ?? '');
 
   const [details, setDetails] = useState<LoopWorkflowDetails | null>(null);
   const [inspecting, setInspecting] = useState<boolean>(false);
@@ -256,12 +259,15 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
     };
   }, [open, incrementModalCount, decrementModalCount]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     if (initialWorkflow) setWorkflow(initialWorkflow);
     setTitle(initialTitle ?? '');
     setSpecMarkdown(initialSpec ?? '');
-  }, [open, initialWorkflow, initialTitle, initialSpec]);
+    const cleanRef = (initialFromRef ?? '').trim();
+    setFromRef(cleanRef);
+    setFromHead(!cleanRef);
+  }, [open, initialWorkflow, initialTitle, initialSpec, initialFromRef]);
 
   useEffect(() => {
     if (!open || workflows.length === 0) return;
@@ -416,15 +422,19 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
     setDispatching(true);
     setErrorMsg(null);
+    const cleanFromRef = fromRef.trim();
     try {
       const run = await ipc.dispatchLoop(workflow, cleanTitle, cleanSpec, {
         use_overrides: buildUseOverrides(),
         max_cycles: Math.max(1, Math.min(20, Number(maxCycles) || 3)),
-        from_head: fromHead,
+        from_head: cleanFromRef ? false : fromHead,
+        from_ref: cleanFromRef || null,
       });
       await refreshLoopRuns().catch(() => {});
       setTitle('');
       setSpecMarkdown('');
+      setFromRef('');
+      setFromHead(true);
       setCheckResult(null);
       onCreated(run);
       onClose();
@@ -821,13 +831,36 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
             </div>
           </div>
 
+          <label className="loop-field">
+            <span>{t('loops.fromRefLabel')}</span>
+            <input
+              type="text"
+              className="loop-input-sm"
+              data-testid="loop-from-ref-input"
+              placeholder={t('loops.fromRefPlaceholder')}
+              value={fromRef}
+              onChange={(e) => {
+                const val = e.target.value;
+                setFromRef(val);
+                if (val.trim()) {
+                  setFromHead(false);
+                }
+              }}
+            />
+          </label>
+
           <div className="loop-launcher-footer">
             <div className="loop-launcher-toggles">
               <label className="loop-checkbox">
                 <input
                   type="checkbox"
-                  checked={fromHead}
-                  onChange={(e) => setFromHead(e.target.checked)}
+                  checked={fromHead && !fromRef.trim()}
+                  onChange={(e) => {
+                    setFromHead(e.target.checked);
+                    if (e.target.checked) {
+                      setFromRef('');
+                    }
+                  }}
                 />
                 <span>{t('loops.fromHead')}</span>
               </label>

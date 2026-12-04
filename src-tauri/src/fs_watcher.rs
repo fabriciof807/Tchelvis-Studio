@@ -112,6 +112,54 @@ pub fn format_epoch_ms_rfc3339(ms: u64) -> String {
 }
 
 #[derive(Deserialize)]
+struct RawStopDiagnostic {
+    #[serde(default)]
+    last_event: Option<String>,
+    #[serde(default)]
+    silent_ms: Option<u64>,
+    #[serde(default)]
+    running_tools: Option<Vec<String>>,
+    #[serde(default)]
+    limit: Option<String>,
+    #[serde(default)]
+    limit_secs: Option<u64>,
+}
+
+impl RawStopDiagnostic {
+    fn format_hint(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(limit) = self.limit.as_deref().filter(|s| !s.is_empty()) {
+            let secs = self
+                .limit_secs
+                .map(|s| format!(" ({s}s)"))
+                .unwrap_or_default();
+            parts.push(format!("{}{secs}", limit.to_ascii_uppercase()));
+        } else if let Some(ms) = self.silent_ms.filter(|&v| v > 0) {
+            parts.push(format!("silent {}s", ms / 1000));
+        }
+        if let Some(tools) = self.running_tools.as_ref().filter(|t| !t.is_empty()) {
+            parts.push(format!("tools: {}", tools.join(", ")));
+        }
+        if let Some(ev) = self.last_event.as_deref().filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("last_event: {}", ev.trim()));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawActiveStage {
+    stage_id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    role: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RawTchelvisExecution {
     #[serde(default)]
     cycle: Option<u32>,
@@ -122,6 +170,8 @@ struct RawTchelvisExecution {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
     #[serde(default)]
     started_at_ms: Option<u64>,
     #[serde(default)]
@@ -134,6 +184,12 @@ struct RawTchelvisExecution {
     outcome: Option<String>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    log_file: Option<String>,
+    #[serde(default)]
+    stop: Option<RawStopDiagnostic>,
 }
 
 #[derive(Deserialize)]
@@ -191,15 +247,20 @@ struct CombinedLoopState {
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
+    active_stage: Option<RawActiveStage>,
+    #[serde(default)]
     exit_summary: Vec<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    resumed_from: Option<String>,
 }
 
 fn normalize_run_status(raw_status: &str) -> String {
     match raw_status.trim().to_ascii_uppercase().as_str() {
         "PASS" | "COMPLETED" | "DONE" => "completed".to_string(),
         "RUNNING" => "running".to_string(),
+        "ESCALATE" | "ESCALATED" => "escalated".to_string(),
         "FAIL" | "FAILED" => "failed".to_string(),
         "ERROR" => "error".to_string(),
         "CANCELLED" | "CANCELED" | "STOPPED" => "cancelled".to_string(),
@@ -210,7 +271,12 @@ fn normalize_run_status(raw_status: &str) -> String {
 fn normalize_stage_status(outcome: Option<&str>, finished_at_ms: Option<u64>) -> String {
     match outcome.map(|s| s.trim().to_ascii_uppercase()).as_deref() {
         Some("OK" | "PASS" | "COMPLETED" | "DONE") => "completed".to_string(),
-        Some("FAIL" | "FAILED" | "REJECT" | "CHANGES_REQUESTED") => "failed".to_string(),
+        Some("ESCALATE" | "ESCALATED" | "STALLED" | "TIMEOUT" | "MAX_DURATION") => {
+            "escalated".to_string()
+        }
+        Some("FAIL" | "FAILED" | "REJECT" | "CHANGES_REQUESTED" | "RETRY") => {
+            "failed".to_string()
+        }
         Some("ERROR") => "error".to_string(),
         Some("CANCELLED" | "CANCELED" | "STOPPED") => "cancelled".to_string(),
         Some("RUNNING") => "running".to_string(),
@@ -315,6 +381,13 @@ pub fn parse_loop_run_state(
                     (Some(p), None) if !p.is_empty() => Some(p.to_string()),
                     _ => None,
                 };
+                let stop_hint = ex.stop.as_ref().and_then(RawStopDiagnostic::format_hint);
+                let error = ex.error.filter(|s| !s.trim().is_empty());
+                let summary = ex
+                    .summary
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| error.clone())
+                    .or_else(|| stop_hint.clone());
                 LoopStage {
                     name: ex.stage_id,
                     role: ex.role,
@@ -325,17 +398,27 @@ pub fn parse_loop_run_state(
                     finished_at: ex.finished_at_ms.map(format_epoch_ms_rfc3339),
                     duration_ms: ex.duration_ms,
                     verdict: ex.verdict,
-                    summary: ex.summary,
+                    summary,
+                    error,
+                    log_file: ex.log_file,
+                    stop_hint,
+                    command: ex.command,
                 }
             })
             .collect();
 
-        let current_stage = stages
-            .iter()
-            .rev()
-            .find(|s| s.status == "running")
-            .or_else(|| stages.last())
-            .map(|s| s.name.clone());
+        let current_stage = parsed
+            .active_stage
+            .as_ref()
+            .map(|a| a.stage_id.clone())
+            .or_else(|| {
+                stages
+                    .iter()
+                    .rev()
+                    .find(|s| s.status == "running")
+                    .or_else(|| stages.last())
+                    .map(|s| s.name.clone())
+            });
 
         let created_at = parsed
             .started_at_ms
@@ -350,6 +433,10 @@ pub fn parse_loop_run_state(
             .unwrap_or_else(|| created_at.clone());
 
         let worktree_path = detect_disk_worktree_path(&effective_run_id, run_dir);
+        let fallback_stage_err = stages
+            .iter()
+            .rev()
+            .find_map(|st| st.error.clone().or_else(|| st.stop_hint.clone()));
 
         return Ok(LoopRunState {
             run_id: effective_run_id,
@@ -366,9 +453,13 @@ pub fn parse_loop_run_state(
             updated_at,
             stages,
             files: parsed.files,
-            summary: parsed.summary,
-            error: parsed.reason.filter(|r| !r.is_empty()),
+            summary: parsed.summary.filter(|s| !s.trim().is_empty()),
+            error: parsed
+                .reason
+                .filter(|r| !r.trim().is_empty())
+                .or(fallback_stage_err),
             engine_pid: parsed.engine_pid,
+            resumed_from: parsed.resumed_from.filter(|s| !s.trim().is_empty()),
         });
     }
 
@@ -428,6 +519,7 @@ pub fn parse_loop_run_state(
         summary,
         error: legacy.error,
         engine_pid: legacy.engine_pid,
+        resumed_from: legacy.resumed_from.filter(|s| !s.trim().is_empty()),
     })
 }
 
@@ -965,6 +1057,7 @@ mod tests {
             summary: None,
             error: None,
             engine_pid: None,
+            resumed_from: None,
         };
         fs::write(&state_path, serde_json::to_string(&valid).unwrap()).unwrap();
 
@@ -1005,6 +1098,7 @@ mod tests {
             summary: Some("All tests passed".into()),
             error: None,
             engine_pid: None,
+            resumed_from: None,
         };
         fs::write(
             run_dir.join("state.json"),

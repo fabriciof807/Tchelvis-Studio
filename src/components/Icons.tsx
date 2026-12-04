@@ -489,4 +489,52 @@ export const CheckIcon: React.FC<IconProps> = ({ size = 14, className }) => (
   </svg>
 );
 
+export const BookOpenIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+    <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
+  </svg>
+);
+
+export const HelpCircleIcon: React.FC<IconProps> = ({ size = 14, className }) => (
+  <svg {...baseProps(size, className)}>
+    <circle cx="12" cy="12" r="10" />
+    <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+    <path d="M12 17h.01" />
+  </svg>
+);
+
+export const StudioLogoIcon: React.FC<IconProps> = ({ size = 20, className }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    className={className}
+    aria-hidden="true"
+  >
+    <path
+      d="M12 2.2 20.4 7v10L12 21.8 3.6 17V7L12 2.2Z"
+      stroke="var(--hub-accent, #6e8bff)"
+      strokeWidth="1.75"
+      strokeLinejoin="round"
+      fill="var(--hub-accent-glow, rgba(110, 139, 255, 0.16))"
+    />
+    <path
+      d="M7.5 8.8h9M12 8.8v7.4"
+      stroke="var(--hub-accent, #6e8bff)"
+      strokeWidth="2.1"
+      strokeLinecap="round"
+    />
+    <path
+      d="M16.2 14.5 12 16.9l-4.2-2.4"
+      stroke="currentColor"
+      strokeOpacity="0.72"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
 

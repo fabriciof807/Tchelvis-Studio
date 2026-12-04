@@ -1,9 +1,17 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ipc, type KanbanCard, type KanbanColumn, type KanbanPriority } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { ArrowLeftIcon, ArrowRightIcon, PlusIcon, RefreshIcon } from '../components/Icons';
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  CloseIcon,
+  PlusIcon,
+  RefreshIcon,
+  TrashIcon,
+} from '../components/Icons';
 
 const PRIORITIES: KanbanPriority[] = ['low', 'medium', 'high', 'urgent'];
 const EMPTY_CARDS: KanbanCard[] = [];
@@ -212,8 +220,10 @@ interface KanbanColumnViewProps {
   editPriority: string;
   editLabels: string;
   busy: boolean;
+  canDeleteColumn: boolean;
   t: TranslateFn;
   onQuickAdd: (columnId: string, title: string) => Promise<boolean>;
+  onRequestDeleteColumn: (col: KanbanColumn) => void;
   onDragOverCol: (columnId: string) => void;
   onDragLeaveCol: (columnId: string) => void;
   onDropCol: (columnId: string, transferredId: string) => void;
@@ -244,8 +254,10 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   editPriority,
   editLabels,
   busy,
+  canDeleteColumn,
   t,
   onQuickAdd,
+  onRequestDeleteColumn,
   onDragOverCol,
   onDragLeaveCol,
   onDropCol,
@@ -276,6 +288,7 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   return (
     <div
       className={`kanban-column ${isDropTarget ? 'drop-target' : ''}`}
+      data-testid={`kanban-column-${col.id}`}
       onDragOver={(e) => {
         e.preventDefault();
         onDragOverCol(col.id);
@@ -289,7 +302,24 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
     >
       <div className="kanban-column-header">
         <span className="kanban-column-title">{col.title}</span>
-        <span className="kanban-count-badge">{colCards.length}</span>
+        <div className="kanban-column-header-actions">
+          <span className="kanban-count-badge tabular-num">{colCards.length}</span>
+          <button
+            type="button"
+            className="btn-icon-xs kanban-col-delete-btn"
+            data-testid={`delete-column-btn-${col.id}`}
+            disabled={busy || !canDeleteColumn}
+            title={
+              canDeleteColumn
+                ? t('kanban.deleteColumnTooltip', { title: col.title })
+                : t('kanban.cannotDeleteLastColumn')
+            }
+            aria-label={t('kanban.deleteColumnTooltip', { title: col.title })}
+            onClick={() => onRequestDeleteColumn(col)}
+          >
+            <TrashIcon size={12} />
+          </button>
+        </div>
       </div>
 
       <div className="kanban-quick-add">
@@ -374,6 +404,26 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   const [editLabels, setEditLabels] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [addingColumn, setAddingColumn] = useState(false);
+  const [newColumnTitle, setNewColumnTitle] = useState('');
+  const [columnToDelete, setColumnToDelete] = useState<KanbanColumn | null>(null);
+  const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
+  const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
+
+  useEffect(() => {
+    if (!columnToDelete) return;
+    incrementModalCount();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setColumnToDelete(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      decrementModalCount();
+    };
+  }, [columnToDelete, incrementModalCount, decrementModalCount]);
 
   useEffect(() => {
     if (!kanbanBoard) {
@@ -506,6 +556,50 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     }
   }, [busy, refreshKanbanBoard]);
 
+  const handleCreateColumn = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const clean = newColumnTitle.trim();
+      if (!clean || busy) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const updated = await ipc.kanbanCreateColumn(clean);
+        if (updated && Array.isArray(updated.columns)) {
+          useWorkspaceStore.setState({ kanbanBoard: updated });
+        } else {
+          await refreshKanbanBoard();
+        }
+        setNewColumnTitle('');
+        setAddingColumn(false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [newColumnTitle, busy, refreshKanbanBoard]
+  );
+
+  const handleConfirmDeleteColumn = useCallback(async () => {
+    if (!columnToDelete || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await ipc.kanbanDeleteColumn(columnToDelete.id);
+      if (updated && Array.isArray(updated.columns)) {
+        useWorkspaceStore.setState({ kanbanBoard: updated });
+      } else {
+        await refreshKanbanBoard();
+      }
+      setColumnToDelete(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [columnToDelete, busy, refreshKanbanBoard]);
+
   const handleSendToLoop = useCallback((card: KanbanCard) => {
     const spec = card.description.trim()
       ? `# ${card.title}\n\n${card.description}`
@@ -627,6 +721,15 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
         <div className="panel-toolbar-right">
           <button
             type="button"
+            className="btn-primary-sm inline-icon-btn"
+            data-testid="kanban-add-column-toolbar-btn"
+            onClick={() => setAddingColumn(true)}
+          >
+            <PlusIcon size={13} />
+            <span>{t('kanban.addColumn')}</span>
+          </button>
+          <button
+            type="button"
             className="btn-ghost-sm inline-icon-btn"
             onClick={() => void refreshKanbanBoard()}
           >
@@ -660,8 +763,10 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
               editPriority={hasEditingCard ? editPriority : 'medium'}
               editLabels={hasEditingCard ? editLabels : ''}
               busy={busy}
+              canDeleteColumn={columns.length > 1}
               t={t}
               onQuickAdd={handleQuickAdd}
+              onRequestDeleteColumn={setColumnToDelete}
               onDragOverCol={handleDragOverCol}
               onDragLeaveCol={handleDragLeaveCol}
               onDropCol={handleDropCol}
@@ -680,7 +785,138 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
             />
           );
         })}
+
+        <div className="kanban-add-column-slot">
+          {addingColumn ? (
+            <form
+              className="kanban-new-column-form"
+              data-testid="kanban-new-column-form"
+              onSubmit={(e) => void handleCreateColumn(e)}
+            >
+              <div className="kanban-new-column-header">
+                <span>{t('kanban.newColumnTitle')}</span>
+                <button
+                  type="button"
+                  className="btn-icon-xs"
+                  onClick={() => {
+                    setAddingColumn(false);
+                    setNewColumnTitle('');
+                  }}
+                  aria-label={t('kanban.cancel')}
+                >
+                  <CloseIcon size={12} />
+                </button>
+              </div>
+              <input
+                type="text"
+                className="loop-input-sm"
+                data-testid="kanban-new-column-input"
+                autoFocus
+                value={newColumnTitle}
+                onChange={(e) => setNewColumnTitle(e.target.value)}
+                placeholder={t('kanban.newColumnPlaceholder')}
+              />
+              <div className="kanban-new-column-actions">
+                <button
+                  type="submit"
+                  className="btn-primary-sm"
+                  data-testid="kanban-new-column-submit"
+                  disabled={busy || !newColumnTitle.trim()}
+                >
+                  {t('kanban.createColumnBtn')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => {
+                    setAddingColumn(false);
+                    setNewColumnTitle('');
+                  }}
+                >
+                  {t('kanban.cancel')}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <button
+              type="button"
+              className="kanban-add-column-btn"
+              onClick={() => setAddingColumn(true)}
+            >
+              <PlusIcon size={14} />
+              <span>{t('kanban.addColumn')}</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {columnToDelete &&
+        (() => {
+          const cardsInColCount = cards.filter((c) => c.column_id === columnToDelete.id).length;
+          const modalNode = (
+            <div
+              className="lightbox-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={t('kanban.deleteColumnConfirmTitle')}
+              data-testid="kanban-delete-column-modal"
+              onClick={() => setColumnToDelete(null)}
+            >
+              <div
+                className="settings-modal kanban-confirm-modal"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="lightbox-header">
+                  <div className="lightbox-title-group">
+                    <span className="lightbox-title">
+                      {t('kanban.deleteColumnConfirmTitle')}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-icon-xs"
+                    onClick={() => setColumnToDelete(null)}
+                    aria-label={t('kanban.cancel')}
+                  >
+                    <CloseIcon size={14} />
+                  </button>
+                </div>
+                <div className="settings-body">
+                  <p className="kanban-confirm-body">
+                    {cardsInColCount > 0
+                      ? t('kanban.deleteColumnConfirmWithCards', {
+                          title: columnToDelete.title,
+                          count: cardsInColCount,
+                        })
+                      : t('kanban.deleteColumnConfirmEmpty', {
+                          title: columnToDelete.title,
+                        })}
+                  </p>
+                  <div className="kanban-confirm-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      disabled={busy}
+                      onClick={() => setColumnToDelete(null)}
+                    >
+                      {t('kanban.cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger-sm"
+                      data-testid="confirm-delete-column-btn"
+                      disabled={busy}
+                      onClick={() => void handleConfirmDeleteColumn()}
+                    >
+                      {t('kanban.deleteColumnConfirmBtn')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+          return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
+        })()}
     </div>
   );
 };

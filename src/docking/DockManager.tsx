@@ -1196,7 +1196,7 @@ export const DockManager: React.FC = () => {
                     >
                       <div className="drawer-item-title">{run.title}</div>
                       <span className={`loop-status-pill status-${run.status}`}>
-                        {run.status}
+                        {run.raw_status ?? run.status}
                       </span>
                     </button>
                   ))

@@ -1,9 +1,10 @@
 use crate::fs_watcher::{format_epoch_ms_rfc3339, parse_loop_run_state};
 use crate::types::{
-    AmbientEnvelope, DispatchLoopOptions, LensInfo, LoopCheckResult, LoopRunState, LoopStage,
-    LoopWorkflowDetails, LoopWorkflowInfo, LoopWorkflowStageInfo, PiAuthCheckResult,
-    PiConfigureProviderRequest, PiProviderCatalogEntry, PiSetupStatus, PiToolCall, PiTurnAck,
-    ProviderModelsDiscovery, TchelvisLoopSyncStatus,
+    AmbientEnvelope, DispatchLoopOptions, LensInfo, LoopArtifactEntry, LoopCheckResult,
+    LoopInspectResult, LoopLogEntry, LoopRunState, LoopStage, LoopWorkflowDetails,
+    LoopWorkflowInfo, LoopWorkflowStageInfo, PiAuthCheckResult, PiConfigureProviderRequest,
+    PiProviderCatalogEntry, PiSetupStatus, PiToolCall, PiTurnAck, ProviderModelsDiscovery,
+    ResumeLoopOptions, TchelvisLoopSyncStatus,
 };
 use crate::workspace::{canonicalize_in_workspace, config_dir, current_socket_path, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,64 @@ pub fn find_binary_in_path(bin_name: &str) -> Option<PathBuf> {
         let full = dir.join(bin_name);
         if full.is_file() {
             return Some(full);
+        }
+    }
+    None
+}
+
+fn parse_log_filename_meta(name: &str) -> (Option<u32>, Option<String>) {
+    let stem = name.strip_suffix(".log").unwrap_or(name);
+    let mut parts = stem.splitn(3, '-');
+    let Some(first) = parts.next() else {
+        return (None, None);
+    };
+    let Some(cycle_str) = first.strip_prefix('c') else {
+        return (None, None);
+    };
+    let Ok(cycle) = cycle_str.parse::<u32>() else {
+        return (None, None);
+    };
+    let Some(_seq) = parts.next() else {
+        return (Some(cycle), None);
+    };
+    let stage = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    (Some(cycle), stage)
+}
+
+fn extract_run_id_from_output(stdout: &str, stderr: &str) -> Option<String> {
+    if let Some(id) = extract_run_id_from_log(stdout).or_else(|| extract_run_id_from_log(stderr)) {
+        return Some(id);
+    }
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains(' ') {
+            continue;
+        }
+        if validate_loop_run_id(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn find_new_run_dir(runs_dir: &Path, existing_runs: &HashSet<String>) -> Option<PathBuf> {
+    let entries = fs::read_dir(runs_dir).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    candidates.sort();
+    for run_dir in candidates.into_iter().rev() {
+        let Some(name) = run_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !existing_runs.contains(name) {
+            return Some(run_dir);
         }
     }
     None
@@ -1483,8 +1542,27 @@ impl ProcessPiAdapter {
         } else {
             envelope.active_context.available_workflows.join(", ")
         };
+        let kanban_columns_label = if envelope.active_context.kanban_columns.is_empty() {
+            "backlog (Backlog), todo (To Do), in_progress (In Progress), review (Review), done (Done)".to_string()
+        } else {
+            envelope
+                .active_context
+                .kanban_columns
+                .iter()
+                .map(|c| format!("{} ({})", c.id, c.title))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let manual_extra = envelope
+            .active_context
+            .studio_manual_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n{s}"))
+            .unwrap_or_default();
         let capabilities_hint = format!(
-            "current_branch: {branch_label}\navailable_workflows: {workflows_label}\nkanban_columns: backlog, todo, in_progress, review, done\nTo create Kanban cards at the user's request, emit a fenced block:\n```hub-action\n{{\"action\":\"kanban_create_cards\",\"cards\":[{{\"title\":\"...\",\"description\":\"...\",\"column_id\":\"todo\",\"priority\":\"medium\",\"labels\":[]}}]}}\n```\nTo run/execute a Tchelvis loop at the user's request, emit:\n```hub-action\n{{\"action\":\"dispatch_loop\",\"workflow\":\"<name>\",\"title\":\"...\",\"spec_markdown\":\"...\",\"max_cycles\":3,\"from_head\":true}}\n```"
+            "current_branch: {branch_label}\navailable_workflows: {workflows_label}\nkanban_columns: {kanban_columns_label}\nTo create Kanban cards at the user's request, emit a fenced block:\n```hub-action\n{{\"action\":\"kanban_create_cards\",\"cards\":[{{\"title\":\"...\",\"description\":\"...\",\"column_id\":\"todo\",\"priority\":\"medium\",\"labels\":[]}}]}}\n```\nTo add or delete Kanban columns (boards), emit:\n```hub-action\n{{\"action\":\"kanban_create_column\",\"title\":\"Playtest\"}}\n```\n```hub-action\n{{\"action\":\"kanban_delete_column\",\"column_id\":\"backlog\"}}\n```\nTo run/execute a Tchelvis loop (optionally from a branch/commit via from_ref), emit:\n```hub-action\n{{\"action\":\"dispatch_loop\",\"workflow\":\"<name>\",\"title\":\"...\",\"spec_markdown\":\"...\",\"max_cycles\":3,\"from_head\":true}}\n```\nTo inspect or resume a stopped/escalated Tchelvis loop, emit:\n```hub-action\n{{\"action\":\"inspect_loop\",\"run_id\":\"<run_id>\"}}\n```\n```hub-action\n{{\"action\":\"resume_loop\",\"run_id\":\"<run_id>\",\"extra_cycles\":2,\"note\":\"...\"}}\n```\nTo open a Studio panel (loops, kanban, gamedata, assets, preview, mcp, code, markdown), emit:\n```hub-action\n{{\"action\":\"open_panel\",\"panel\":\"kanban\"}}\n```{manual_extra}"
         );
 
         format!(
@@ -2818,6 +2896,34 @@ pub trait TchelvisAdapter: Send + Sync {
         spec_markdown: &str,
         options: &DispatchLoopOptions,
     ) -> Result<LoopRunState, String>;
+    fn read_loop_spec(&self, workspace_root: &Path, run_id: &str) -> Result<String, String>;
+    fn inspect_loop(&self, workspace_root: &Path, run_id: &str) -> Result<LoopInspectResult, String>;
+    fn read_loop_artifact(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+        artifact_name: &str,
+    ) -> Result<String, String>;
+    fn read_loop_logs(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+        stage: Option<&str>,
+    ) -> Result<String, String>;
+    fn read_loop_diff(&self, workspace_root: &Path, run_id: &str) -> Result<String, String>;
+    fn read_loop_report_markdown(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+    ) -> Result<String, String>;
+    fn resume_loop(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+        extra_instruction: Option<&str>,
+        options: &DispatchLoopOptions,
+        resume_options: Option<&ResumeLoopOptions>,
+    ) -> Result<LoopRunState, String>;
     fn stop_loop(&self, workspace_root: &Path, run_id: &str) -> Result<(), String>;
 }
 
@@ -3216,7 +3322,18 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 "--input-file".to_string(),
                 input_abs.to_string_lossy().to_string(),
             ];
-            if options.from_head {
+            if let Some(ref_val) = options
+                .from_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if ref_val.starts_with('-') || ref_val.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(format!("invalid from_ref '{ref_val}'"));
+                }
+                args.push("--from-ref".to_string());
+                args.push(ref_val.to_string());
+            } else if options.from_head {
                 args.push("--from-head".to_string());
             }
             if let Some(mc) = options.max_cycles {
@@ -3309,6 +3426,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 summary: Some("Iniciando execução do tchelvis loop...".to_string()),
                 error: None,
                 engine_pid: Some(child.id()),
+                resumed_from: None,
             })
         } else {
             // Offline fallback: record initial state.json so LoopsPanel can display the dispatched run.
@@ -3327,7 +3445,7 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 title: display_title,
                 status: "queued-offline".to_string(),
                 raw_status: Some("QUEUED_OFFLINE".to_string()),
-                branch: None,
+                branch: options.from_ref.clone(),
                 worktree_path: None,
                 current_stage: Some("spec-written".to_string()),
                 current_cycle: Some(0),
@@ -3346,12 +3464,628 @@ impl TchelvisAdapter for DefaultTchelvisAdapter {
                 ),
                 error: None,
                 engine_pid: None,
+                resumed_from: None,
             };
             let json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
             fs::write(run_dir.join("state.json"), json)
                 .map_err(|e| format!("failed to write offline state.json: {e}"))?;
             Ok(state)
         }
+    }
+
+    fn read_loop_spec(&self, workspace_root: &Path, run_id: &str) -> Result<String, String> {
+        validate_loop_run_id(run_id)?;
+        let run_dir = workspace_root.join(".loops/runs").join(run_id);
+        if let Ok(input_md) = fs::read_to_string(run_dir.join("input.md")) {
+            if !input_md.trim().is_empty() {
+                return Ok(input_md);
+            }
+        }
+        if let Ok(raw_frozen) = fs::read_to_string(run_dir.join("frozen.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_frozen) {
+                if let Some(prompt) = val.get("input_prompt").and_then(|v| v.as_str()) {
+                    if !prompt.trim().is_empty() {
+                        return Ok(prompt.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(raw_state) = fs::read_to_string(run_dir.join("state.json")) {
+            if let Ok(state) = parse_loop_run_state(run_id, &run_dir, &raw_state) {
+                if let Some(summary) = state.summary.filter(|s| !s.trim().is_empty()) {
+                    return Ok(format!("# {}\n\n{}", state.title, summary));
+                }
+                return Ok(format!("# {}", state.title));
+            }
+        }
+        Err(format!("Could not find original spec for loop '{run_id}'."))
+    }
+
+    fn inspect_loop(&self, workspace_root: &Path, run_id: &str) -> Result<LoopInspectResult, String> {
+        validate_loop_run_id(run_id)?;
+        if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
+            let out = Command::new(bin_path)
+                .current_dir(workspace_root)
+                .args(["loop", "inspect", run_id, "--json"])
+                .output();
+            if let Ok(output) = out {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if let Ok(mut parsed) = serde_json::from_str::<LoopInspectResult>(&stdout) {
+                        parsed.source = "cli".to_string();
+                        if parsed.run_id.is_empty() {
+                            parsed.run_id = run_id.to_string();
+                        }
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+
+        // Local fallback: inspect .loops/runs/<run_id>/ directly when tchelvis is offline or older
+        let run_dir = workspace_root.join(".loops/runs").join(run_id);
+        let raw_state = fs::read_to_string(run_dir.join("state.json"))
+            .map_err(|e| format!("failed to read state.json for '{run_id}': {e}"))?;
+        let state = parse_loop_run_state(run_id, &run_dir, &raw_state)?;
+
+        let mut artifacts: Vec<LoopArtifactEntry> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&run_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().into_string().ok() else { continue };
+                if matches!(
+                    name.as_str(),
+                    "state.json" | "frozen.json" | "report.md" | "report.html" | ".hub-notified"
+                ) {
+                    continue;
+                }
+                if name.ends_with(".md") || name.ends_with(".txt") || name.ends_with(".diff") {
+                    artifacts.push(LoopArtifactEntry {
+                        name,
+                        path: path.to_string_lossy().to_string(),
+                        bytes: meta.len(),
+                    });
+                }
+            }
+        }
+        artifacts.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut logs: Vec<LoopLogEntry> = Vec::new();
+        let logs_dir = run_dir.join("logs");
+        if let Ok(entries) = fs::read_dir(&logs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().into_string().ok() else { continue };
+                if !name.ends_with(".log") {
+                    continue;
+                }
+                let (cycle, stage_id) = parse_log_filename_meta(&name);
+                logs.push(LoopLogEntry {
+                    name,
+                    path: path.to_string_lossy().to_string(),
+                    stage_id,
+                    cycle,
+                    bytes: meta.len(),
+                });
+            }
+        }
+        logs.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let last_stage = state.stages.last().map(|s| s.name.clone()).or(state.current_stage.clone());
+        let last_outcome = state
+            .stages
+            .last()
+            .and_then(|s| s.verdict.clone().or_else(|| Some(s.status.clone())));
+        let stop_hint = state
+            .stages
+            .iter()
+            .rev()
+            .find_map(|s| s.stop_hint.clone());
+        let report_path = ["report.md", "report.html"]
+            .iter()
+            .map(|f| run_dir.join(f))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string());
+        let norm_status = state.status.trim().to_ascii_lowercase();
+        let resumable = norm_status != "running" && norm_status != "completed";
+
+        Ok(LoopInspectResult {
+            run_id: state.run_id,
+            workflow: state.workflow,
+            status: state.raw_status.unwrap_or(state.status),
+            current_cycle: state.current_cycle,
+            max_cycles: state.max_cycles,
+            sandbox: None,
+            branch: state.branch,
+            base_commit: None,
+            resumed_from: state.resumed_from,
+            run_dir: Some(run_dir.to_string_lossy().to_string()),
+            reason: state.error,
+            summary: state.summary.unwrap_or_default(),
+            last_stage,
+            last_outcome,
+            stop: None,
+            stop_hint,
+            files: state.files,
+            artifacts,
+            logs,
+            report_path,
+            executions_count: state.stages.len(),
+            resumable,
+            source: "local_fallback".to_string(),
+        })
+    }
+
+    fn read_loop_artifact(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+        artifact_name: &str,
+    ) -> Result<String, String> {
+        validate_loop_run_id(run_id)?;
+        const MAX_BYTES: usize = 256 * 1024;
+        let trimmed = artifact_name.trim().trim_start_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+            return Err(format!("invalid artifact name '{artifact_name}'"));
+        }
+        let run_dir = workspace_root.join(".loops/runs").join(run_id);
+        let rel = Path::new(trimmed);
+        for comp in rel.components() {
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                return Err(format!("invalid artifact path '{artifact_name}'"));
+            }
+        }
+        let candidate = if run_dir.join(rel).exists() {
+            run_dir.join(rel)
+        } else if !trimmed.contains('/') && run_dir.join("logs").join(trimmed).exists() {
+            run_dir.join("logs").join(trimmed)
+        } else {
+            return Err(format!("artifact '{artifact_name}' not found in run '{run_id}'"));
+        };
+        let meta = fs::symlink_metadata(&candidate)
+            .map_err(|e| format!("failed to stat artifact '{artifact_name}': {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("artifact '{artifact_name}' is not a regular file"));
+        }
+        let raw = fs::read_to_string(&candidate)
+            .map_err(|e| format!("failed to read artifact '{artifact_name}': {e}"))?;
+        if raw.len() > MAX_BYTES {
+            let mut cut = MAX_BYTES;
+            while cut > 0 && !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return Ok(format!("{}\n[truncado em 256 KiB]\n", &raw[..cut]));
+        }
+        Ok(raw)
+    }
+
+    fn read_loop_logs(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+        stage: Option<&str>,
+    ) -> Result<String, String> {
+        validate_loop_run_id(run_id)?;
+        const MAX_LOG_BYTES: usize = 256 * 1024;
+        if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
+            let mut cmd = Command::new(bin_path);
+            cmd.current_dir(workspace_root).args(["loop", "logs", run_id]);
+            if let Some(st) = stage.map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.args(["--stage", st]);
+            }
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                    if !stdout.trim().is_empty() {
+                        return Ok(stdout.chars().take(MAX_LOG_BYTES).collect());
+                    }
+                }
+            }
+        }
+        let logs_dir = workspace_root.join(".loops/runs").join(run_id).join("logs");
+        if !logs_dir.is_dir() {
+            return Ok(format!(
+                "Nenhum log gravado em .loops/runs/{run_id}/logs/."
+            ));
+        }
+        let mut names: Vec<String> = fs::read_dir(&logs_dir)
+            .map_err(|e| format!("failed to list logs dir: {e}"))?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".log"))
+            .collect();
+        names.sort();
+        if let Some(st) = stage.map(str::trim).filter(|s| !s.is_empty()) {
+            names.retain(|n| n.contains(st));
+        }
+        if names.is_empty() {
+            return Ok(format!(
+                "Nenhum log encontrado para run '{run_id}'{}.",
+                stage.map(|s| format!(" (estágio '{s}')")).unwrap_or_default()
+            ));
+        }
+        let mut combined = String::new();
+        for name in names {
+            if let Ok(content) = fs::read_to_string(logs_dir.join(&name)) {
+                combined.push_str(&format!("=== {name} ===\n"));
+                combined.push_str(&content);
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                if combined.len() >= MAX_LOG_BYTES {
+                    let mut cut = MAX_LOG_BYTES.min(combined.len());
+                    while cut > 0 && !combined.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    combined.truncate(cut);
+                    combined.push_str("\n[log truncado em 256 KiB]\n");
+                    break;
+                }
+            }
+        }
+        Ok(combined)
+    }
+
+    fn read_loop_diff(&self, workspace_root: &Path, run_id: &str) -> Result<String, String> {
+        validate_loop_run_id(run_id)?;
+        const MAX_DIFF_CHARS: usize = 256 * 1024;
+        let run_dir = workspace_root.join(".loops/runs").join(run_id);
+        let mut branch: Option<String> = None;
+        let mut base_commit: Option<String> = None;
+        if let Ok(raw_state) = fs::read_to_string(run_dir.join("state.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_state) {
+                branch = val
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string());
+                base_commit = val
+                    .get("base_commit")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string());
+            }
+        }
+        if branch.is_none() || base_commit.is_none() {
+            if let Ok(raw_frozen) = fs::read_to_string(run_dir.join("frozen.json")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_frozen) {
+                    if branch.is_none() {
+                        branch = val
+                            .get("branch")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string());
+                    }
+                    if base_commit.is_none() {
+                        base_commit = val
+                            .get("base_commit")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+        let Some(branch_ref) = branch else {
+            return Ok(format!(
+                "Nenhuma branch Git registrada para o loop '{run_id}'."
+            ));
+        };
+        let mut cmd = Command::new("git");
+        cmd.current_dir(workspace_root);
+        if let Some(base) = base_commit {
+            cmd.args(["diff", "--stat", "--patch", &format!("{base}..{branch_ref}")]);
+        } else {
+            cmd.args(["show", "--stat", "--patch", &branch_ref]);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run git diff for loop '{run_id}': {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("git diff failed for '{branch_ref}': {}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        if stdout.trim().is_empty() {
+            return Ok(format!(
+                "Sem diferenças commitadas na branch '{branch_ref}'."
+            ));
+        }
+        if stdout.len() > MAX_DIFF_CHARS {
+            let mut truncated: String = stdout.chars().take(MAX_DIFF_CHARS).collect();
+            truncated.push_str("\n[diff truncado em 256 KiB]\n");
+            return Ok(truncated);
+        }
+        Ok(stdout)
+    }
+
+    fn read_loop_report_markdown(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+    ) -> Result<String, String> {
+        validate_loop_run_id(run_id)?;
+        let Some(bin_path) = find_binary_in_path(&self.bin_name) else {
+            return Err(format!("no report found for run {run_id}"));
+        };
+        let out = Command::new(bin_path)
+            .current_dir(workspace_root)
+            .args(["loop", "report", run_id])
+            .output()
+            .map_err(|e| format!("failed to run tchelvis loop report: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "tchelvis loop report failed: {}",
+                stderr.trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn resume_loop(
+        &self,
+        workspace_root: &Path,
+        run_id: &str,
+        extra_instruction: Option<&str>,
+        options: &DispatchLoopOptions,
+        resume_options: Option<&ResumeLoopOptions>,
+    ) -> Result<LoopRunState, String> {
+        validate_loop_run_id(run_id)?;
+        let resume_opts = resume_options.cloned().unwrap_or_default();
+
+        let effective_note = resume_opts
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| extra_instruction.map(str::trim).filter(|s| !s.is_empty()))
+            .map(|s| s.to_string());
+
+        let effective_overrides: Vec<String> = if !resume_opts.use_overrides.is_empty() {
+            resume_opts.use_overrides.clone()
+        } else {
+            options.use_overrides.clone()
+        };
+        for entry in &effective_overrides {
+            validate_use_override(entry)?;
+        }
+        if let Some(ec) = resume_opts.extra_cycles {
+            if !(1..=20).contains(&ec) {
+                return Err(format!("invalid extra_cycles {ec}: must be between 1 and 20"));
+            }
+        }
+        let effective_max_cycles = resume_opts.max_cycles.or(options.max_cycles);
+        if let Some(mc) = effective_max_cycles {
+            if !(1..=20).contains(&mc) {
+                return Err(format!("invalid max_cycles {mc}: must be between 1 and 20"));
+            }
+        }
+        let from_stage = resume_opts
+            .from_stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if let Some(ref st) = from_stage {
+            if !st
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!("invalid from_stage '{st}'"));
+            }
+        }
+
+        // Native path: invoke `tchelvis loop resume <run_id> --detach` when CLI is installed
+        if let Some(bin_path) = find_binary_in_path(&self.bin_name) {
+            let runs_dir = workspace_root.join(".loops/runs");
+            let existing_runs = snapshot_run_dirs(&runs_dir);
+
+            let mut args: Vec<String> = vec![
+                "loop".to_string(),
+                "resume".to_string(),
+                run_id.to_string(),
+                "--detach".to_string(),
+            ];
+            if let Some(ec) = resume_opts.extra_cycles {
+                args.push("--extra-cycles".to_string());
+                args.push(ec.to_string());
+            } else if let Some(mc) = effective_max_cycles {
+                args.push("--max-cycles".to_string());
+                args.push(mc.to_string());
+            }
+            if let Some(ref st) = from_stage {
+                args.push("--from-stage".to_string());
+                args.push(st.clone());
+            }
+            for entry in &effective_overrides {
+                args.push("--use".to_string());
+                args.push(entry.clone());
+            }
+            if let Some(ref note) = effective_note {
+                args.push("--note".to_string());
+                args.push(note.clone());
+            }
+
+            let out = Command::new(&bin_path)
+                .current_dir(workspace_root)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("failed to run tchelvis loop resume: {e}"))?;
+
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+
+            if out.status.success() {
+                // Poll briefly for newly created run_dir / state.json
+                let parsed_id = extract_run_id_from_output(&stdout, &stderr);
+                for _ in 0..40 {
+                    if let Some(ref new_id) = parsed_id {
+                        let new_dir = runs_dir.join(new_id);
+                        if let Ok(raw) = fs::read_to_string(new_dir.join("state.json")) {
+                            if let Ok(mut st) = parse_loop_run_state(new_id, &new_dir, &raw) {
+                                if st.resumed_from.is_none() {
+                                    st.resumed_from = Some(run_id.to_string());
+                                }
+                                return Ok(st);
+                            }
+                        }
+                    }
+                    if let Some(new_dir) = find_new_run_dir(&runs_dir, &existing_runs) {
+                        if let Some(new_id) = new_dir.file_name().and_then(|s| s.to_str()) {
+                            if let Ok(raw) = fs::read_to_string(new_dir.join("state.json")) {
+                                if let Ok(mut st) = parse_loop_run_state(new_id, &new_dir, &raw) {
+                                    if st.resumed_from.is_none() {
+                                        st.resumed_from = Some(run_id.to_string());
+                                    }
+                                    return Ok(st);
+                                }
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+
+                // If detached successfully before state.json appeared, return synthetic running state
+                let parent_dir = runs_dir.join(run_id);
+                let parent_state = fs::read_to_string(parent_dir.join("state.json"))
+                    .ok()
+                    .and_then(|raw| parse_loop_run_state(run_id, &parent_dir, &raw).ok());
+                let now_iso = format_epoch_ms_rfc3339(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                );
+                let fallback_id = parsed_id.unwrap_or_else(|| format!("{run_id}-resumed"));
+                return Ok(LoopRunState {
+                    run_id: fallback_id,
+                    workflow: parent_state
+                        .as_ref()
+                        .map(|s| s.workflow.clone())
+                        .unwrap_or_else(|| "fast-worker-reviewer".to_string()),
+                    title: parent_state
+                        .as_ref()
+                        .map(|s| s.title.clone())
+                        .unwrap_or_else(|| format!("Resume {run_id}")),
+                    status: "running".to_string(),
+                    raw_status: Some("RUNNING".to_string()),
+                    branch: parent_state.as_ref().and_then(|s| s.branch.clone()),
+                    worktree_path: None,
+                    current_stage: from_stage.or_else(|| {
+                        parent_state.as_ref().and_then(|s| s.current_stage.clone())
+                    }),
+                    current_cycle: parent_state.as_ref().and_then(|s| s.current_cycle),
+                    max_cycles: effective_max_cycles
+                        .or_else(|| parent_state.as_ref().and_then(|s| s.max_cycles)),
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                    stages: Vec::new(),
+                    files: Vec::new(),
+                    summary: Some(format!("Retomado de {run_id} via tchelvis loop resume.")),
+                    error: None,
+                    engine_pid: None,
+                    resumed_from: Some(run_id.to_string()),
+                });
+            }
+
+            let err_lower = stderr.to_ascii_lowercase();
+            let is_legacy_cli = err_lower.contains("unrecognized subcommand")
+                || err_lower.contains("unknown subcommand")
+                || err_lower.contains("invalid subcommand")
+                || err_lower.contains("unexpected argument 'resume'");
+            if !is_legacy_cli {
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim().to_string()
+                } else if !stdout.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    format!("tchelvis loop resume failed with status {}", out.status)
+                };
+                return Err(detail);
+            }
+        }
+
+        // Legacy CLI / offline fallback: reconstruct spec and dispatch a fresh run
+        let run_dir = workspace_root.join(".loops/runs").join(run_id);
+        let raw_state = fs::read_to_string(run_dir.join("state.json"))
+            .map_err(|e| format!("failed to read state.json for '{run_id}': {e}"))?;
+        let existing = parse_loop_run_state(run_id, &run_dir, &raw_state)?;
+
+        let workflow = if existing.workflow.trim().is_empty() {
+            "fast-worker-reviewer".to_string()
+        } else {
+            existing.workflow.clone()
+        };
+        let base_spec = self
+            .read_loop_spec(workspace_root, run_id)
+            .unwrap_or_else(|_| format!("# {}", existing.title));
+
+        let mut combined_spec = base_spec;
+        let status_label = existing
+            .raw_status
+            .as_deref()
+            .unwrap_or(&existing.status);
+        let mut prev_notes: Vec<String> = Vec::new();
+        if let Some(branch) = existing.branch.as_deref().filter(|s| !s.trim().is_empty()) {
+            prev_notes.push(format!("- Previous branch: `{branch}`"));
+        }
+        if let Some(err) = existing.error.as_deref().filter(|s| !s.trim().is_empty()) {
+            prev_notes.push(format!("- Reason / Error: {err}"));
+        }
+        if let Some(last_stage) = existing.stages.last() {
+            if let Some(hint) = last_stage.stop_hint.as_deref().filter(|s| !s.trim().is_empty()) {
+                prev_notes.push(format!(
+                    "- Stop diagnostic ({}): {hint}",
+                    last_stage.name
+                ));
+            }
+        }
+        for artifact in ["review.md", "critic.md", "audit.md"] {
+            if let Ok(content) = fs::read_to_string(run_dir.join(artifact)) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    let snippet: String = trimmed.chars().take(2000).collect();
+                    prev_notes.push(format!("### Last `{artifact}` feedback\n{snippet}"));
+                    break;
+                }
+            }
+        }
+        if !prev_notes.is_empty() {
+            combined_spec.push_str(&format!(
+                "\n\n## Previous Run Outcome ({run_id}: {status_label})\n{}",
+                prev_notes.join("\n")
+            ));
+        }
+        if let Some(extra) = effective_note.as_deref() {
+            combined_spec.push_str(&format!(
+                "\n\n## Additional Guidance for Restart\n{extra}"
+            ));
+        }
+
+        let effective_opts = DispatchLoopOptions {
+            use_overrides: effective_overrides,
+            max_cycles: effective_max_cycles.or(existing.max_cycles),
+            from_head: true,
+            from_ref: None,
+        };
+        let mut dispatched = self.dispatch_loop(
+            workspace_root,
+            &workflow,
+            &existing.title,
+            &combined_spec,
+            &effective_opts,
+        )?;
+        dispatched.resumed_from = Some(run_id.to_string());
+        Ok(dispatched)
     }
 
     fn stop_loop(&self, workspace_root: &Path, run_id: &str) -> Result<(), String> {
@@ -3450,6 +4184,7 @@ mod tests {
                 latest_loop: None,
                 current_branch: None,
                 available_workflows: vec![],
+                ..Default::default()
             },
             one_shot_attachments: vec![],
         };
@@ -3557,6 +4292,7 @@ exit 1
             use_overrides: vec!["implement=pi:opencode-go/deepseek-v4.1-flash".to_string()],
             max_cycles: Some(3),
             from_head: true,
+            from_ref: None,
         };
         let state = adapter
             .dispatch_loop(
@@ -3757,6 +4493,7 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
                 latest_loop: None,
                 current_branch: None,
                 available_workflows: vec![],
+                ..Default::default()
             },
             one_shot_attachments: vec![],
         };
@@ -3990,6 +4727,7 @@ exit 1
                     "fast-worker-reviewer".to_string(),
                     "combat-loop".to_string(),
                 ],
+                ..Default::default()
             },
             one_shot_attachments: vec![],
         };
@@ -4391,5 +5129,43 @@ exit 1
             discover_provider_models_in("claude", None, &pi_dir, &home_dir).unwrap();
         assert!(!claude.models.is_empty());
         assert!(claude.models.contains(&"sonnet".to_string()));
+    }
+
+    #[test]
+    fn resume_loop_reads_original_spec_and_restarts_escalated_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join(".loops/runs/run-esc-1");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("input.md"), "# Fix dash collision\n\nHandle wall corners.").unwrap();
+        fs::write(
+            run_dir.join("state.json"),
+            r#"{
+              "schema_version": 1,
+              "run_id": "run-esc-1",
+              "workflow": "fast-worker-reviewer",
+              "status": "ESCALATE",
+              "current_cycle": 3,
+              "max_cycles": 3,
+              "error": "ESCALATE on cycle 3"
+            }"#,
+        )
+        .unwrap();
+
+        let adapter = DefaultTchelvisAdapter::new("nonexistent-tchelvis-bin");
+        let spec = adapter.read_loop_spec(dir.path(), "run-esc-1").unwrap();
+        assert!(spec.contains("Fix dash collision"));
+
+        let resumed = adapter
+            .resume_loop(
+                dir.path(),
+                "run-esc-1",
+                Some("Use swept AABB before applying i-frames"),
+                &DispatchLoopOptions::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(resumed.workflow, "fast-worker-reviewer");
+        assert_eq!(resumed.title, "Fix dash collision");
+        assert_eq!(resumed.resumed_from.as_deref(), Some("run-esc-1"));
     }
 }

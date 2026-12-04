@@ -8,6 +8,7 @@ import {
   MinimizeIcon,
   SearchIcon,
   SettingsIcon,
+  StudioLogoIcon,
 } from '../components/Icons';
 import { BranchSelector } from '../components/BranchSelector';
 
@@ -61,7 +62,13 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
   return (
     <header className="presets-bar">
       <div className="presets-bar-left">
-        <span className="brand-mark">Tchelvis Game Studio</span>
+        <span className="brand-lockup" data-testid="studio-brand-lockup">
+          <StudioLogoIcon size={20} className="brand-logo-svg" />
+          <span className="brand-mark">
+            <span className="brand-name-primary">Tchelvis</span>{' '}
+            <span className="brand-name-accent">Game Studio</span>
+          </span>
+        </span>
         {workspace && (
           <>
             <span className="workspace-pill" title={workspace.root_path}>

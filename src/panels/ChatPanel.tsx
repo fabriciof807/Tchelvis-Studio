@@ -3,6 +3,7 @@ import { ipc, type FileTreeNode, type PiToolCall } from '../types/ipc';
 import { useWorkspaceStore, type ChatMessage } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
+  BookOpenIcon,
   BoxIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -15,6 +16,7 @@ import {
   SlidersIcon,
 } from '../components/Icons';
 import { PiSetupWizard } from '../components/PiSetupWizard';
+import { StudioManualModal } from '../components/StudioManualModal';
 import { ChatMarkdown } from '../components/ChatMarkdown';
 import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
 
@@ -202,6 +204,12 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t, onOpenPr
         {msg.mode === 'offline_fallback' && (
           <span className="mode-pill">{t('chat.offlineMode')}</span>
         )}
+        {msg.mode === 'manual' && (
+          <span className="mode-pill">{t('manual.badge')}</span>
+        )}
+        {msg.mode?.startsWith('local:') && (
+          <span className="mode-pill">{msg.mode}</span>
+        )}
       </div>
       {msg.attachments && msg.attachments.length > 0 && (
         <div className="msg-attachments">
@@ -310,6 +318,9 @@ export const ChatPanel: React.FC = memo(() => {
   const capturesQuotaExceeded = useWorkspaceStore((s) => s.capturesQuotaExceeded);
   const piSetupStatus = useWorkspaceStore((s) => s.piSetupStatus);
   const piSetupOpen = useWorkspaceStore((s) => s.piSetupOpen);
+  const studioManualOpen = useWorkspaceStore((s) => s.studioManualOpen);
+  const chatBackendMode = useWorkspaceStore((s) => s.chatBackendMode);
+  const localLlmConfig = useWorkspaceStore((s) => s.localLlmConfig);
   const mcpServers = useWorkspaceStore((s) => s.mcpServers);
   const fileTree = useWorkspaceStore((s) => s.fileTree);
 
@@ -318,6 +329,7 @@ export const ChatPanel: React.FC = memo(() => {
   const removeOneShotAttachment = useWorkspaceStore((s) => s.removeOneShotAttachment);
   const setCaptureQuotaStatus = useWorkspaceStore((s) => s.setCaptureQuotaStatus);
   const setPiSetupOpen = useWorkspaceStore((s) => s.setPiSetupOpen);
+  const setStudioManualOpen = useWorkspaceStore((s) => s.setStudioManualOpen);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
 
@@ -559,14 +571,36 @@ export const ChatPanel: React.FC = memo(() => {
   };
 
   const subagentEntries = Object.entries(subagentStatuses);
-  const providerReady = piSetupStatus?.provider_ready === true;
-  const pillLabel = providerReady
-    ? `${piSetupStatus?.active_provider ?? 'pi'}${
-        piSetupStatus?.active_model ? ` · ${piSetupStatus.active_model}` : ''
-      }`
-    : piSetupStatus?.first_run_completed
-      ? t('piSetup.pillOffline')
-      : t('piSetup.pillConnect');
+  const isLocalMode = chatBackendMode === 'local';
+  const localModelReady = isLocalMode && localLlmConfig.model.trim().length > 0;
+  const providerReady = isLocalMode ? localModelReady : piSetupStatus?.provider_ready === true;
+  const pillLabel = isLocalMode
+    ? localModelReady
+      ? `local:${localLlmConfig.provider} · ${localLlmConfig.model}`
+      : t('localLlm.pillConfigure')
+    : providerReady
+      ? `${piSetupStatus?.active_provider ?? 'pi'}${
+          piSetupStatus?.active_model ? ` · ${piSetupStatus.active_model}` : ''
+        }`
+      : piSetupStatus?.first_run_completed
+        ? t('piSetup.pillOffline')
+        : t('piSetup.pillConnect');
+
+  const activeModelLabel = isLocalMode
+    ? localModelReady
+      ? localLlmConfig.model
+      : null
+    : providerReady
+      ? piSetupStatus?.active_model ?? null
+      : null;
+
+  const handleInsertManualPrompt = useCallback((prompt: string) => {
+    setDraft(prompt);
+    setCursorPos(prompt.length);
+    window.setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 0);
+  }, []);
 
   return (
     <div className="chat-panel">
@@ -574,15 +608,28 @@ export const ChatPanel: React.FC = memo(() => {
         <div className="chat-title-row">
           <span className="chat-title">{t('chat.title')}</span>
           <span className="chat-subtitle">{t('chat.subtitle')}</span>
-          <button
-            type="button"
-            className={`pi-provider-pill ${providerReady ? 'ready' : 'warning'}`}
-            onClick={() => setPiSetupOpen(!piSetupOpen)}
-            title={t('piSetup.settingsConfigureBtn')}
-          >
-            <span className={`pi-status-dot ${providerReady ? 'ready' : 'warning'}`} />
-            <span className="pi-pill-text">{pillLabel}</span>
-          </button>
+          <div className="chat-header-controls">
+            <button
+              type="button"
+              className="btn-ghost-xs inline-icon-btn chat-manual-btn"
+              data-testid="chat-manual-btn"
+              onClick={() => setStudioManualOpen(true)}
+              title={t('manual.openTooltip')}
+            >
+              <BookOpenIcon size={12} />
+              <span>{t('manual.btnLabel')}</span>
+            </button>
+            <button
+              type="button"
+              className={`pi-provider-pill ${providerReady ? 'ready' : 'warning'}`}
+              data-testid="chat-provider-pill"
+              onClick={() => setPiSetupOpen(!piSetupOpen)}
+              title={t('piSetup.settingsConfigureBtn')}
+            >
+              <span className={`pi-status-dot ${providerReady ? 'ready' : 'warning'}`} />
+              <span className="pi-pill-text">{pillLabel}</span>
+            </button>
+          </div>
         </div>
         {dirtyFiles.length > 0 && (
           <div className="dirty-indicator" title={dirtyFiles.join('\n')}>
@@ -590,6 +637,12 @@ export const ChatPanel: React.FC = memo(() => {
           </div>
         )}
       </div>
+
+      <StudioManualModal
+        open={studioManualOpen}
+        onClose={() => setStudioManualOpen(false)}
+        onInsertPrompt={handleInsertManualPrompt}
+      />
 
       {piSetupOpen && <PiSetupWizard />}
 
@@ -615,8 +668,9 @@ export const ChatPanel: React.FC = memo(() => {
         {chatMessages.length === 0 && !isSendingChat && (
           <div className="chat-empty">
             <div>{t('chat.empty')}</div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 12 }}>
+            <div className="chat-starter-list">
               {[
+                '/help',
                 t('chat.promptBalance'),
                 '/mcp blender.get_scene_info',
                 t('chat.promptKanban'),
@@ -624,8 +678,7 @@ export const ChatPanel: React.FC = memo(() => {
                 <button
                   key={prompt}
                   type="button"
-                  className="btn-ghost-sm"
-                  style={{ textAlign: 'left', padding: '7px 10px', lineHeight: 1.4 }}
+                  className="btn-ghost-sm chat-starter-btn"
                   onClick={() => setDraft(prompt)}
                 >
                   {prompt}
@@ -646,7 +699,7 @@ export const ChatPanel: React.FC = memo(() => {
           <ChatThinkingIndicator
             stage={chatThinkingStage}
             startedAt={chatThinkingStartedAt}
-            modelLabel={providerReady ? piSetupStatus?.active_model : null}
+            modelLabel={activeModelLabel}
             fallbackLabel={t('chat.thinking')}
           />
         )}
