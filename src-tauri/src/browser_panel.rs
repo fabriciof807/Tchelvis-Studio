@@ -646,6 +646,19 @@ pub mod desktop_driver {
         pub manager: Arc<BrowserPanelManager>,
     }
 
+    fn bounds_to_rect(bounds: BrowserBounds) -> Rect {
+        Rect {
+            position: Position::Logical(LogicalPosition::new(
+                bounds.x.max(0.0),
+                bounds.y.max(0.0),
+            )),
+            size: Size::Logical(LogicalSize::new(
+                bounds.width.max(1.0),
+                bounds.height.max(1.0),
+            )),
+        }
+    }
+
     impl BrowserChildDriver for TauriChildWebviewDriver {
         fn ensure_and_navigate(
             &self,
@@ -658,25 +671,21 @@ pub mod desktop_driver {
                 .map_err(|e| format!("invalid browser URL '{url}': {e}"))?;
 
             if let Some(webview) = self.app.get_webview(BROWSER_WEBVIEW_LABEL) {
+                if visible {
+                    webview
+                        .show()
+                        .map_err(|e| format!("failed to show browser webview: {e}"))?;
+                }
+
                 webview
-                    .set_bounds(Rect {
-                        position: Position::Logical(LogicalPosition::new(bounds.x, bounds.y)),
-                        size: Size::Logical(LogicalSize::new(
-                            bounds.width.max(1.0),
-                            bounds.height.max(1.0),
-                        )),
-                    })
+                    .set_bounds(bounds_to_rect(bounds))
                     .map_err(|e| format!("failed to update browser webview bounds: {e}"))?;
 
                 webview
                     .navigate(parsed_url)
                     .map_err(|e| format!("failed to navigate browser webview: {e}"))?;
 
-                if visible {
-                    webview
-                        .show()
-                        .map_err(|e| format!("failed to show browser webview: {e}"))?;
-                } else {
+                if !visible {
                     webview
                         .hide()
                         .map_err(|e| format!("failed to hide browser webview: {e}"))?;
@@ -725,10 +734,13 @@ pub mod desktop_driver {
             let webview: Webview = main_window
                 .add_child(
                     builder,
-                    LogicalPosition::new(bounds.x, bounds.y),
+                    LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)),
                     LogicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)),
                 )
                 .map_err(|e| format!("failed to create browser child webview: {e}"))?;
+
+            // Force explicit bounds sync immediately after creation for GTK/Wayland layout consistency.
+            let _ = webview.set_bounds(bounds_to_rect(bounds));
 
             if !visible {
                 webview
@@ -744,13 +756,7 @@ pub mod desktop_driver {
                 return Ok(());
             };
             webview
-                .set_bounds(Rect {
-                    position: Position::Logical(LogicalPosition::new(bounds.x, bounds.y)),
-                    size: Size::Logical(LogicalSize::new(
-                        bounds.width.max(1.0),
-                        bounds.height.max(1.0),
-                    )),
-                })
+                .set_bounds(bounds_to_rect(bounds))
                 .map_err(|e| format!("failed to update browser webview bounds: {e}"))
         }
 
@@ -761,7 +767,13 @@ pub mod desktop_driver {
             if visible {
                 webview
                     .show()
-                    .map_err(|e| format!("failed to show browser webview: {e}"))
+                    .map_err(|e| format!("failed to show browser webview: {e}"))?;
+                if let Ok(state) = self.manager.get_state() {
+                    if state.bounds.width >= 2.0 && state.bounds.height >= 2.0 {
+                        let _ = webview.set_bounds(bounds_to_rect(state.bounds));
+                    }
+                }
+                Ok(())
             } else {
                 webview
                     .hide()

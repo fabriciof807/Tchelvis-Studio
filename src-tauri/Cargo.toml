@@ -19,7 +19,7 @@ custom-protocol = ["desktop", "tauri/custom-protocol"]
 tauri-build = { version = "2", optional = true }
 
 [dependencies]
-tauri = { version = "2", optional = true, features = ["protocol-asset", "unstable"] }
+tauri = { version = "2.13", optional = true, features = ["protocol-asset", "unstable"] }
 tauri-plugin-fs = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 notify = "6"

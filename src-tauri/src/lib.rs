@@ -2067,6 +2067,28 @@ mod desktop_ipc {
             .plugin(tauri_plugin_fs::init())
             .plugin(tauri_plugin_dialog::init())
             .manage(AppState::new(global_config))
+            .setup(|app| {
+                const INITIAL_WIDTH: f64 = 1440.0;
+                const INITIAL_HEIGHT: f64 = 900.0;
+
+                let main_window = tauri::window::WindowBuilder::new(app, "main")
+                    .title("Tchelvis Game Studio")
+                    .inner_size(INITIAL_WIDTH, INITIAL_HEIGHT)
+                    .min_inner_size(960.0, 600.0)
+                    .build()?;
+
+                main_window.add_child(
+                    tauri::webview::WebviewBuilder::new(
+                        "main",
+                        tauri::WebviewUrl::App("index.html".into()),
+                    )
+                    .auto_resize(),
+                    tauri::LogicalPosition::new(0.0, 0.0),
+                    tauri::LogicalSize::new(INITIAL_WIDTH, INITIAL_HEIGHT),
+                )?;
+
+                Ok(())
+            })
             .invoke_handler(tauri::generate_handler![
                 open_workspace,
                 detect_project_stack,

@@ -164,6 +164,8 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
         if (existing.initialized && existing.url === initialUrl) {
           applyBrowserState(existing);
           setUrlError(null);
+          measureAndSyncBounds(true);
+          lastSentVisibleRef.current = null;
           return;
         }
       } catch {
@@ -209,7 +211,7 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
     };
   }, [initialUrl, applyBrowserState, measureAndSyncBounds]);
 
-  // 3. ResizeObserver + window.resize + drawer collapses (coalesced via single rAF)
+  // 3. ResizeObserver + Dockview dimensions + window.resize + drawer collapses (coalesced via single rAF)
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -223,24 +225,37 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
     };
 
     scheduleMeasure();
+    // Re-measure after sidebar/drawer CSS transitions settle
+    const settleTimer = window.setTimeout(() => {
+      measureAndSyncBounds();
+    }, 120);
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(scheduleMeasure);
       observer.observe(el);
+      if (document.documentElement) {
+        observer.observe(document.documentElement);
+      }
     }
+
+    const dimDisposable = props.api?.onDidDimensionsChange?.(() => {
+      scheduleMeasure();
+    });
 
     window.addEventListener('resize', scheduleMeasure);
 
     return () => {
+      window.clearTimeout(settleTimer);
       if (pendingRafRef.current !== null) {
         window.cancelAnimationFrame(pendingRafRef.current);
         pendingRafRef.current = null;
       }
       observer?.disconnect();
+      dimDisposable?.dispose();
       window.removeEventListener('resize', scheduleMeasure);
     };
-  }, [leftCollapsed, rightCollapsed, bottomCollapsed, measureAndSyncBounds]);
+  }, [props.api, isTabActive, leftCollapsed, rightCollapsed, bottomCollapsed, measureAndSyncBounds]);
 
   // 4. Airspace / Z-Order visibility management (deduplicated)
   const shouldBeVisible = computeBrowserChildVisibility({
@@ -256,8 +271,11 @@ export const BrowserPanel: React.FC<IDockviewPanelProps<BrowserPanelParams>> = (
     if (!initialMountReadyRef.current) return;
     if (lastSentVisibleRef.current === shouldBeVisible) return;
     lastSentVisibleRef.current = shouldBeVisible;
+    if (shouldBeVisible) {
+      measureAndSyncBounds(true);
+    }
     void ipc.browserSetVisible(shouldBeVisible);
-  }, [shouldBeVisible]);
+  }, [shouldBeVisible, measureAndSyncBounds]);
 
   const handleNavigate = useCallback(
     async (rawUrl: string) => {
