@@ -86,6 +86,7 @@ export interface ProjectConfig {
   default_branch: string;
   run_command?: string | null;
   build_command?: string | null;
+  detected_from?: string | null;
 }
 
 export interface OrphanWorktree {
@@ -3386,6 +3387,17 @@ export const ipc = {
       duration_ms: Math.max(38, Date.now() - started),
       logs,
     };
+  },
+
+  async detectProjectStack(persist = false): Promise<ProjectConfig | null> {
+    if (isTauriEnv()) {
+      try {
+        return await invoke<ProjectConfig | null>('detect_project_stack', { persist });
+      } catch {
+        return null;
+      }
+    }
+    return null;
   },
 };
 

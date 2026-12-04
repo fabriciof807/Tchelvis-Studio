@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { getEngineProfile, ipc } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
+import { hasForjaDemoFiles, resolveDetectedEntryFile } from '../utils/detectProjectStack';
 import {
   ActivityIcon,
   CameraIcon,
@@ -14,6 +15,7 @@ import {
   PlayIcon,
   RefreshIcon,
   SlidersIcon,
+  SquareIcon,
   TerminalIcon,
 } from '../components/Icons';
 
@@ -88,27 +90,42 @@ const DEFAULT_ENTITIES: EntityDef[] = [
 export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   const { t } = useI18n();
   const workspace = useWorkspaceStore((s) => s.workspace);
+  const fileTree = useWorkspaceStore((s) => s.fileTree);
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
   const setPreviewLightboxOpen = useWorkspaceStore((s) => s.setPreviewLightboxOpen);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
+  const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const nativeRunning = useWorkspaceStore((s) => s.nativeRunning);
   const lastNativeRun = useWorkspaceStore((s) => s.lastNativeRun);
   const updateProjectRunCommand = useWorkspaceStore((s) => s.updateProjectRunCommand);
+  const redetectProjectStack = useWorkspaceStore((s) => s.redetectProjectStack);
   const runProjectCommand = useWorkspaceStore((s) => s.runProjectCommand);
   const openCommandInTerminal = useWorkspaceStore((s) => s.openCommandInTerminal);
   const openBottomTab = useWorkspaceStore((s) => s.openBottomTab);
 
   const engineId = workspace?.project_config?.engine ?? 'web';
   const engineProfile = getEngineProfile(engineId);
-  const isNativeEngine = engineId !== 'web';
+  const hasForjaDemo = useMemo(() => hasForjaDemoFiles(fileTree), [fileTree]);
+  const shouldDefaultToCanvas =
+    engineId === 'web' && (hasForjaDemo || fileTree.length === 0);
+  const entryFilePath = useMemo(
+    () =>
+      resolveDetectedEntryFile(
+        fileTree,
+        workspace?.project_config,
+        engineProfile.entryFile
+      ),
+    [fileTree, workspace?.project_config, engineProfile.entryFile]
+  );
 
   const [viewMode, setViewMode] = useState<'canvas' | 'runner'>(
-    isNativeEngine ? 'runner' : 'canvas'
+    shouldDefaultToCanvas ? 'canvas' : 'runner'
   );
+  const [detectingStack, setDetectingStack] = useState(false);
   const [runCmdDraft, setRunCmdDraft] = useState(
     workspace?.project_config?.run_command || engineProfile.defaultRunCommand
   );
@@ -117,13 +134,14 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   );
 
   useEffect(() => {
-    setViewMode(engineId !== 'web' ? 'runner' : 'canvas');
+    setViewMode(shouldDefaultToCanvas ? 'canvas' : 'runner');
     setRunCmdDraft(workspace?.project_config?.run_command || engineProfile.defaultRunCommand);
     setBuildCmdDraft(
       workspace?.project_config?.build_command || engineProfile.defaultBuildCommand || ''
     );
   }, [
     engineId,
+    shouldDefaultToCanvas,
     workspace?.root_path,
     workspace?.project_config?.run_command,
     workspace?.project_config?.build_command,
@@ -653,6 +671,15 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
     await runProjectCommand(cmd);
   };
 
+  const handleRedetectStack = async () => {
+    setDetectingStack(true);
+    try {
+      await redetectProjectStack(true);
+    } finally {
+      setDetectingStack(false);
+    }
+  };
+
   return (
     <div className="panel-shell">
       <div className="panel-toolbar">
@@ -678,6 +705,18 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
           )}
         </div>
         <div className="panel-toolbar-right">
+          <button
+            type="button"
+            className="btn-ghost-sm inline-icon-btn"
+            data-testid="detect-stack-btn"
+            disabled={detectingStack}
+            onClick={() => void handleRedetectStack()}
+            title={t('playtest.detectStackTooltip')}
+          >
+            <RefreshIcon size={12} />
+            <span>{t('playtest.detectStack')}</span>
+          </button>
+
           <div className="explorer-mode-tabs" role="group" aria-label={t('playtest.modeAria')}>
             <button
               type="button"
@@ -759,14 +798,14 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
                 onClick={() =>
                   requestOpenPanel(
                     'code',
-                    engineProfile.entryFile.split('/').pop() ?? engineProfile.entryFile,
-                    { relPath: engineProfile.entryFile }
+                    entryFilePath.split('/').pop() ?? entryFilePath,
+                    { relPath: entryFilePath }
                   )
                 }
-                title={t('playtest.openEntryTooltip', { file: engineProfile.entryFile })}
+                title={t('playtest.openEntryTooltip', { file: entryFilePath })}
               >
                 <CodeIcon size={12} />
-                <span>{engineProfile.entryFile}</span>
+                <span>{entryFilePath}</span>
               </button>
               <button
                 type="button"
@@ -831,26 +870,70 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
                 <div className="muted-text" style={{ fontSize: 12 }}>
                   {t(`engine.${engineProfile.id}.desc` as const)}
                 </div>
+                {workspace?.project_config?.detected_from && (
+                  <div
+                    className="runner-detected-badge"
+                    data-testid="detected-stack-badge"
+                  >
+                    {t('playtest.detectedFrom', {
+                      source: workspace.project_config.detected_from,
+                    })}
+                  </div>
+                )}
               </div>
-              <span
-                className={`runner-status-text ${
-                  nativeRunning
-                    ? 'running'
-                    : lastNativeRun
-                      ? lastNativeRun.ok
-                        ? 'ok'
-                        : 'err'
-                      : 'idle'
-                }`}
-              >
-                {nativeRunning
-                  ? t('playtest.running')
-                  : lastNativeRun
-                    ? lastNativeRun.ok
-                      ? t('playtest.doneStatus', { ms: lastNativeRun.duration_ms })
-                      : t('playtest.errorStatus', { code: lastNativeRun.exit_code })
-                    : t('playtest.readyToRun')}
-              </span>
+              <div className="native-runner-head-actions">
+                {(engineId === 'godot' || engineId === 'web') && (
+                  previewStatus?.running ? (
+                    <button
+                      type="button"
+                      className="btn-ghost-sm inline-icon-btn"
+                      data-testid="stop-preview-btn"
+                      onClick={() => void stopPreview()}
+                    >
+                      <SquareIcon size={11} />
+                      <span>{t('playtest.stopPreview')}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary-sm inline-icon-btn"
+                      data-testid="launch-engine-preview-btn"
+                      onClick={() => void startPreview('main')}
+                    >
+                      <GamepadIcon size={12} />
+                      <span>
+                        {engineId === 'godot'
+                          ? t('playtest.launchGodot')
+                          : t('playtest.launchWebPreview')}
+                      </span>
+                    </button>
+                  )
+                )}
+                <span
+                  className={`runner-status-text ${
+                    previewStatus?.running || nativeRunning
+                      ? 'running'
+                      : lastNativeRun
+                        ? lastNativeRun.ok
+                          ? 'ok'
+                          : 'err'
+                        : 'idle'
+                  }`}
+                >
+                  {previewStatus?.running
+                    ? t('playtest.previewRunningPid', {
+                        engine: previewStatus.engine,
+                        pid: previewStatus.pid ?? '-',
+                      })
+                    : nativeRunning
+                      ? t('playtest.running')
+                      : lastNativeRun
+                        ? lastNativeRun.ok
+                          ? t('playtest.doneStatus', { ms: lastNativeRun.duration_ms })
+                          : t('playtest.errorStatus', { code: lastNativeRun.exit_code })
+                        : t('playtest.readyToRun')}
+                </span>
+              </div>
             </div>
 
             <div className="native-runner-form">

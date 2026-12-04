@@ -753,6 +753,13 @@ export const translations = {
     'playtest.logFrameCaptured': 'Frame capturado e anexado ao Chat IA: {path}',
     'playtest.logCaptureFailed': 'Falha ao capturar frame',
     'playtest.captureNote': 'Frame capturado do Playtest',
+    'playtest.detectStack': 'Detectar stack',
+    'playtest.detectStackTooltip': 'Inspecionar arquivos do projeto para detectar a engine e salvar em .hub/project.json',
+    'playtest.detectedFrom': 'Detectado via {source}',
+    'playtest.launchGodot': 'Abrir no Godot',
+    'playtest.stopPreview': 'Parar preview',
+    'playtest.launchWebPreview': 'Abrir Preview Web',
+    'playtest.previewRunningPid': 'Preview {engine} ativo (PID {pid})',
 
     // MCP Bridges Panel
     'mcp.tabTitle': 'MCP Bridges',
@@ -1497,6 +1504,13 @@ export const translations = {
     'playtest.logFrameCaptured': 'Frame captured and attached to AI Chat: {path}',
     'playtest.logCaptureFailed': 'Failed to capture frame',
     'playtest.captureNote': 'Captured frame from Playtest',
+    'playtest.detectStack': 'Detect stack',
+    'playtest.detectStackTooltip': 'Inspect project files to auto-detect the engine and save to .hub/project.json',
+    'playtest.detectedFrom': 'Detected via {source}',
+    'playtest.launchGodot': 'Launch in Godot',
+    'playtest.stopPreview': 'Stop preview',
+    'playtest.launchWebPreview': 'Open Web Preview',
+    'playtest.previewRunningPid': '{engine} preview active (PID {pid})',
 
     // MCP Bridges Panel
     'mcp.tabTitle': 'MCP Bridges',
@@ -2236,6 +2250,13 @@ export const translations = {
     'playtest.logFrameCaptured': '已捕获画面并附加至 AI 对话：{path}',
     'playtest.logCaptureFailed': '捕获画面失败',
     'playtest.captureNote': '来自试玩的捕获画面',
+    'playtest.detectStack': '检测技术栈',
+    'playtest.detectStackTooltip': '扫描项目文件自动识别引擎并保存至 .hub/project.json',
+    'playtest.detectedFrom': '自动识别：{source}',
+    'playtest.launchGodot': '在 Godot 中运行',
+    'playtest.stopPreview': '停止预览',
+    'playtest.launchWebPreview': '打开 Web 预览',
+    'playtest.previewRunningPid': '{engine} 预览运行中 (PID {pid})',
 
     // MCP Bridges Panel
     'mcp.tabTitle': 'MCP 桥接',

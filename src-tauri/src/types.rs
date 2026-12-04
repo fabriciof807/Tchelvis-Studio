@@ -102,13 +102,19 @@ impl Default for GlobalConfig {
     }
 }
 
-/// Metadata stored in `.hub/project.json`.
+/// Metadata stored in `.hub/project.json` or auto-detected from workspace files.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub schema_version: u32,
     pub engine: String,
     pub game_dir: String,
     pub default_branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_from: Option<String>,
 }
 
 impl Default for ProjectConfig {
@@ -118,8 +124,28 @@ impl Default for ProjectConfig {
             engine: "godot".to_string(),
             game_dir: "game".to_string(),
             default_branch: "main".to_string(),
+            run_command: None,
+            build_command: None,
+            detected_from: None,
         }
     }
+}
+
+/// Single output log line returned by `run_project_command`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NativeRunLogLine {
+    pub level: String,
+    pub line: String,
+}
+
+/// Result returned by `run_project_command`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NativeRunResult {
+    pub ok: bool,
+    pub command: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub logs: Vec<NativeRunLogLine>,
 }
 
 /// Information returned when opening a workspace.

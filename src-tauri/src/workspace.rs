@@ -221,6 +221,464 @@ pub fn read_project_config(workspace_root: &Path) -> Result<Option<ProjectConfig
     Ok(Some(cfg))
 }
 
+/// Persists `.hub/project.json` into the workspace.
+pub fn write_project_config(workspace_root: &Path, cfg: &ProjectConfig) -> Result<(), String> {
+    let hub_dir = workspace_root.join(".hub");
+    fs::create_dir_all(&hub_dir).map_err(|e| format!("failed to create .hub dir: {e}"))?;
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("failed to serialize project.json: {e}"))?;
+    fs::write(hub_dir.join("project.json"), json)
+        .map_err(|e| format!("failed to write .hub/project.json: {e}"))
+}
+
+const STACK_SCAN_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "Library",
+    "Temp",
+    "Logs",
+    "obj",
+    "__pycache__",
+];
+
+fn collect_stack_candidate_dirs(workspace_root: &Path) -> Vec<(PathBuf, String)> {
+    let mut dirs = vec![(workspace_root.to_path_buf(), ".".to_string())];
+    let mut depth1 = Vec::new();
+
+    let push_children = |parent: &Path, parent_rel: &str, out: &mut Vec<(PathBuf, String)>| {
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || STACK_SCAN_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let rel = if parent_rel == "." {
+                name
+            } else {
+                format!("{parent_rel}/{name}")
+            };
+            children.push((path, rel));
+        }
+        children.sort_by(|a, b| a.1.cmp(&b.1));
+        out.extend(children);
+    };
+
+    push_children(workspace_root, ".", &mut depth1);
+    dirs.extend(depth1.iter().cloned());
+
+    let mut depth2 = Vec::new();
+    for (dir_path, rel) in &depth1 {
+        push_children(dir_path, rel, &mut depth2);
+    }
+    dirs.extend(depth2);
+    dirs
+}
+
+fn rel_marker_path(game_dir: &str, filename: &str) -> String {
+    if game_dir == "." || game_dir.is_empty() {
+        filename.to_string()
+    } else {
+        format!("{game_dir}/{filename}")
+    }
+}
+
+fn read_text_snippet(path: &Path, max_bytes: usize) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let slice = if raw.len() > max_bytes {
+        &raw[..max_bytes]
+    } else {
+        &raw[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn preferred_godot_cmd_name() -> String {
+    if let Some(bin) = crate::preview::resolve_godot_binary() {
+        if let Some(name) = bin.file_name().and_then(|n| n.to_str()) {
+            if !name.trim().is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    "godot4".to_string()
+}
+
+fn detect_web_commands(dir: &Path, game_dir: &str) -> (String, String) {
+    let (dev_cmd, build_cmd) = if dir.join("pnpm-lock.yaml").is_file() {
+        ("pnpm dev", "pnpm build")
+    } else if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
+        ("bun run dev", "bun run build")
+    } else if dir.join("yarn.lock").is_file() {
+        ("yarn dev", "yarn build")
+    } else {
+        ("npm run dev", "npm run build")
+    };
+
+    if game_dir == "." || game_dir.is_empty() {
+        (dev_cmd.to_string(), build_cmd.to_string())
+    } else {
+        (
+            format!("cd {game_dir} && {dev_cmd}"),
+            format!("cd {game_dir} && {build_cmd}"),
+        )
+    }
+}
+
+fn has_package_json_web_project(dir: &Path) -> bool {
+    let pkg = dir.join("package.json");
+    if !pkg.is_file() {
+        return false;
+    }
+    let Some(raw) = read_text_snippet(&pkg, 64 * 1024) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("scripts")
+        .and_then(|s| s.get("dev").or_else(|| s.get("start")))
+        .and_then(|d| d.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || dir.join("index.html").is_file()
+}
+
+fn is_bevy_cargo_toml(path: &Path) -> bool {
+    let Some(raw) = read_text_snippet(path, 64 * 1024) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#')
+            && (trimmed.starts_with("bevy ")
+                || trimmed.starts_with("bevy=")
+                || trimmed.starts_with("[dependencies.bevy")
+                || trimmed.contains("\"bevy\""))
+    })
+}
+
+fn mentions_raylib(dir: &Path) -> Option<&'static str> {
+    for candidate in [
+        "CMakeLists.txt",
+        "Makefile",
+        "src/main.c",
+        "src/main.cpp",
+        "main.c",
+        "main.cpp",
+    ] {
+        let p = dir.join(candidate);
+        if p.is_file() {
+            if let Some(raw) = read_text_snippet(&p, 32 * 1024) {
+                if raw.to_ascii_lowercase().contains("raylib") {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Automatically inspects an existing workspace directory (root + shallow subdirs up to depth 2)
+/// to detect the game engine / technology stack when `.hub/project.json` is absent.
+pub fn detect_project_stack(workspace_root: &Path) -> Option<ProjectConfig> {
+    let candidates = collect_stack_candidate_dirs(workspace_root);
+
+    // 1. Godot (project.godot)
+    for (dir, rel) in &candidates {
+        let marker = dir.join("project.godot");
+        if marker.is_file() {
+            let godot_bin = preferred_godot_cmd_name();
+            let version_tag = read_text_snippet(&marker, 4096)
+                .map(|raw| {
+                    if raw.contains("config_version=5") {
+                        "Godot 4"
+                    } else if raw.contains("config_version=4") {
+                        "Godot 3"
+                    } else {
+                        "Godot"
+                    }
+                })
+                .unwrap_or("Godot");
+            let marker_rel = rel_marker_path(rel, "project.godot");
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "godot".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(format!("{godot_bin} --path {rel}")),
+                build_command: Some(format!(
+                    "{godot_bin} --headless --path {rel} --export-debug \"Linux\""
+                )),
+                detected_from: Some(format!("{marker_rel} ({version_tag})")),
+            });
+        }
+    }
+
+    // 2. Bevy (Cargo.toml with bevy dependency)
+    for (dir, rel) in &candidates {
+        let cargo_toml = dir.join("Cargo.toml");
+        if cargo_toml.is_file() && is_bevy_cargo_toml(&cargo_toml) {
+            let run_cmd = if rel == "." {
+                "cargo run".to_string()
+            } else {
+                format!("cd {rel} && cargo run")
+            };
+            let build_cmd = if rel == "." {
+                "cargo build --release".to_string()
+            } else {
+                format!("cd {rel} && cargo build --release")
+            };
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "bevy".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(run_cmd),
+                build_command: Some(build_cmd),
+                detected_from: Some(format!("{} (Bevy)", rel_marker_path(rel, "Cargo.toml"))),
+            });
+        }
+    }
+
+    // 3. LÖVE 2D (main.lua + conf.lua or love.* API calls)
+    for (dir, rel) in &candidates {
+        let main_lua = dir.join("main.lua");
+        if main_lua.is_file() {
+            let has_conf = dir.join("conf.lua").is_file();
+            let mentions_love = read_text_snippet(&main_lua, 16 * 1024)
+                .map(|raw| raw.contains("love."))
+                .unwrap_or(false);
+            if has_conf || mentions_love {
+                return Some(ProjectConfig {
+                    schema_version: 1,
+                    engine: "love".to_string(),
+                    game_dir: rel.clone(),
+                    default_branch: "main".to_string(),
+                    run_command: Some(format!("love {rel}")),
+                    build_command: Some("zip -9 -r build/game.love . -x \".git/*\"".to_string()),
+                    detected_from: Some(format!("{} (LÖVE 2D)", rel_marker_path(rel, "main.lua"))),
+                });
+            }
+        }
+    }
+
+    // 4. Raylib (CMakeLists.txt / Makefile / C/C++ entry referencing raylib)
+    for (dir, rel) in &candidates {
+        if let Some(marker) = mentions_raylib(dir) {
+            let uses_cmake = dir.join("CMakeLists.txt").is_file() && !dir.join("Makefile").is_file();
+            let (run_cmd, build_cmd) = if uses_cmake {
+                (
+                    if rel == "." {
+                        "cmake -B build && cmake --build build".to_string()
+                    } else {
+                        format!("cd {rel} && cmake -B build && cmake --build build")
+                    },
+                    if rel == "." {
+                        "cmake --build build".to_string()
+                    } else {
+                        format!("cd {rel} && cmake --build build")
+                    },
+                )
+            } else {
+                (
+                    if rel == "." {
+                        "make run".to_string()
+                    } else {
+                        format!("cd {rel} && make run")
+                    },
+                    if rel == "." {
+                        "make".to_string()
+                    } else {
+                        format!("cd {rel} && make")
+                    },
+                )
+            };
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "raylib".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(run_cmd),
+                build_command: Some(build_cmd),
+                detected_from: Some(format!("{} (Raylib)", rel_marker_path(rel, marker))),
+            });
+        }
+    }
+
+    // 5. Web (package.json with dev/start script or index.html)
+    for (dir, rel) in &candidates {
+        if has_package_json_web_project(dir) {
+            let (run_cmd, build_cmd) = detect_web_commands(dir, rel);
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "web".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(run_cmd),
+                build_command: Some(build_cmd),
+                detected_from: Some(rel_marker_path(rel, "package.json")),
+            });
+        }
+    }
+
+    // 6. Other known native / custom stacks (Unity, Unreal, Rust, Zig, Python, Makefile)
+    for (dir, rel) in &candidates {
+        if dir.join("ProjectSettings/ProjectVersion.txt").is_file() && dir.join("Assets").is_dir() {
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "custom".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(format!("unity-editor -projectPath {rel}")),
+                build_command: None,
+                detected_from: Some(format!(
+                    "{} (Unity)",
+                    rel_marker_path(rel, "ProjectSettings/ProjectVersion.txt")
+                )),
+            });
+        }
+
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("uproject")
+                {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let marker = rel_marker_path(rel, &fname);
+                    return Some(ProjectConfig {
+                        schema_version: 1,
+                        engine: "custom".to_string(),
+                        game_dir: rel.clone(),
+                        default_branch: "main".to_string(),
+                        run_command: Some(format!("UnrealEditor {marker}")),
+                        build_command: None,
+                        detected_from: Some(format!("{marker} (Unreal Engine)")),
+                    });
+                }
+            }
+        }
+
+        if dir.join("Cargo.toml").is_file() {
+            let run_cmd = if rel == "." {
+                "cargo run".to_string()
+            } else {
+                format!("cd {rel} && cargo run")
+            };
+            let build_cmd = if rel == "." {
+                "cargo build".to_string()
+            } else {
+                format!("cd {rel} && cargo build")
+            };
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "custom".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(run_cmd),
+                build_command: Some(build_cmd),
+                detected_from: Some(format!("{} (Rust)", rel_marker_path(rel, "Cargo.toml"))),
+            });
+        }
+
+        if dir.join("build.zig").is_file() {
+            let run_cmd = if rel == "." {
+                "zig build run".to_string()
+            } else {
+                format!("cd {rel} && zig build run")
+            };
+            let build_cmd = if rel == "." {
+                "zig build".to_string()
+            } else {
+                format!("cd {rel} && zig build")
+            };
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "custom".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(run_cmd),
+                build_command: Some(build_cmd),
+                detected_from: Some(format!("{} (Zig)", rel_marker_path(rel, "build.zig"))),
+            });
+        }
+
+        for py_entry in ["main.py", "src/main.py", "game.py"] {
+            if dir.join(py_entry).is_file() {
+                let entry_rel = rel_marker_path(rel, py_entry);
+                return Some(ProjectConfig {
+                    schema_version: 1,
+                    engine: "custom".to_string(),
+                    game_dir: rel.clone(),
+                    default_branch: "main".to_string(),
+                    run_command: Some(format!("python3 {entry_rel}")),
+                    build_command: None,
+                    detected_from: Some(format!("{entry_rel} (Python)")),
+                });
+            }
+        }
+
+        if dir.join("Makefile").is_file() {
+            let run_cmd = if rel == "." {
+                "make run".to_string()
+            } else {
+                format!("cd {rel} && make run")
+            };
+            let build_cmd = if rel == "." {
+                "make".to_string()
+            } else {
+                format!("cd {rel} && make")
+            };
+            return Some(ProjectConfig {
+                schema_version: 1,
+                engine: "custom".to_string(),
+                game_dir: rel.clone(),
+                default_branch: "main".to_string(),
+                run_command: Some(run_cmd),
+                build_command: Some(build_cmd),
+                detected_from: Some(rel_marker_path(rel, "Makefile")),
+            });
+        }
+    }
+
+    None
+}
+
+/// Resolves workspace project config: prefers `.hub/project.json`, enriching missing run/build
+/// commands if detected engine matches; otherwise auto-detects the stack of existing projects.
+pub fn resolve_project_config(workspace_root: &Path) -> Result<Option<ProjectConfig>, String> {
+    if let Some(mut cfg) = read_project_config(workspace_root)? {
+        if cfg.run_command.is_none() || cfg.build_command.is_none() {
+            if let Some(detected) = detect_project_stack(workspace_root) {
+                if detected.engine == cfg.engine {
+                    if cfg.run_command.is_none() {
+                        cfg.run_command = detected.run_command;
+                    }
+                    if cfg.build_command.is_none() {
+                        cfg.build_command = detected.build_command;
+                    }
+                    if cfg.detected_from.is_none() {
+                        cfg.detected_from = detected.detected_from;
+                    }
+                }
+            }
+        }
+        return Ok(Some(cfg));
+    }
+    Ok(detect_project_stack(workspace_root))
+}
+
 /// Checks if a process with `pid` is currently alive.
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -617,5 +1075,67 @@ mod tests {
         let decoded = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
         assert_eq!(decoded, b"glTF\x02\x00\x00\x00");
         assert!(read_binary_file_base64(dir.path(), "../secret.glb").is_err());
+    }
+
+    #[test]
+    fn detect_project_stack_handles_godot_root_and_nested() {
+        let root_ws = TempDir::new().unwrap();
+        fs::write(
+            root_ws.path().join("project.godot"),
+            "config_version=5\n[application]\nconfig/name=\"MeuJogo\"\n",
+        )
+        .unwrap();
+        let detected = detect_project_stack(root_ws.path()).expect("should detect root godot");
+        assert_eq!(detected.engine, "godot");
+        assert_eq!(detected.game_dir, ".");
+        assert!(detected.run_command.as_deref().unwrap_or("").contains("--path ."));
+        assert!(detected.detected_from.as_deref().unwrap_or("").contains("project.godot"));
+
+        let nested_ws = TempDir::new().unwrap();
+        fs::create_dir_all(nested_ws.path().join("game")).unwrap();
+        fs::write(nested_ws.path().join("game/project.godot"), "config_version=5\n").unwrap();
+        let nested = detect_project_stack(nested_ws.path()).expect("should detect nested godot");
+        assert_eq!(nested.engine, "godot");
+        assert_eq!(nested.game_dir, "game");
+        assert!(nested.run_command.as_deref().unwrap_or("").contains("--path game"));
+    }
+
+    #[test]
+    fn detect_project_stack_handles_bevy_love_raylib_web_and_empty() {
+        let empty = TempDir::new().unwrap();
+        assert!(detect_project_stack(empty.path()).is_none());
+
+        let bevy_ws = TempDir::new().unwrap();
+        fs::write(
+            bevy_ws.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n[dependencies]\nbevy = \"0.15\"\n",
+        )
+        .unwrap();
+        let bevy = detect_project_stack(bevy_ws.path()).expect("should detect bevy");
+        assert_eq!(bevy.engine, "bevy");
+        assert_eq!(bevy.run_command.as_deref(), Some("cargo run"));
+
+        let love_ws = TempDir::new().unwrap();
+        fs::write(love_ws.path().join("main.lua"), "function love.load() end\n").unwrap();
+        let love = detect_project_stack(love_ws.path()).expect("should detect love");
+        assert_eq!(love.engine, "love");
+        assert_eq!(love.run_command.as_deref(), Some("love ."));
+
+        let raylib_ws = TempDir::new().unwrap();
+        fs::write(raylib_ws.path().join("Makefile"), "all:\n\tcc main.c -lraylib\n").unwrap();
+        let raylib = detect_project_stack(raylib_ws.path()).expect("should detect raylib");
+        assert_eq!(raylib.engine, "raylib");
+        assert_eq!(raylib.run_command.as_deref(), Some("make run"));
+
+        let web_ws = TempDir::new().unwrap();
+        fs::write(
+            web_ws.path().join("package.json"),
+            "{\"name\":\"web-game\",\"scripts\":{\"dev\":\"vite\"}}",
+        )
+        .unwrap();
+        fs::write(web_ws.path().join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        let web = detect_project_stack(web_ws.path()).expect("should detect web");
+        assert_eq!(web.engine, "web");
+        assert_eq!(web.run_command.as_deref(), Some("pnpm dev"));
     }
 }

@@ -4913,6 +4913,26 @@ button:disabled {
   color: var(--hub-text-bright);
 }
 
+.native-runner-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.runner-detected-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 6px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-family: var(--hub-font-mono);
+  color: var(--hub-accent);
+  background: color-mix(in srgb, var(--hub-accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--hub-accent) 30%, transparent);
+}
+
 .runner-status-text {
   font-size: 11.5px;
   font-weight: 500;

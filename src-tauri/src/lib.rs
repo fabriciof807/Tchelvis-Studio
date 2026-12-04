@@ -37,10 +37,10 @@ use types::{
     FlowBridgeCallbackPayload, FlowGenerationResult, GitBranchListResult, GitSwitchBranchResult,
     GlobalConfig, KanbanBoard, KanbanCard, LensInfo, LoopCheckResult, LoopInspectResult,
     LoopRunState, LoopWorkflowDetails, LoopWorkflowInfo, MarkdownFilePayload, MergeCheckResult,
-    MergeResult, PiAuthCheckResult, PiConfigureProviderRequest, PiSetupStatus, PiTurnAck,
-    PreviewStatus, ProjectConfig, ProviderModelsDiscovery, RecentWorkspace, ResumeLoopOptions,
-    TchelvisLoopSyncStatus, UpdateApplyResult, UpdateCheckResult, UpdateKanbanCardRequest,
-    WorkspaceInfo, WriteMarkdownResult,
+    MergeResult, NativeRunLogLine, NativeRunResult, PiAuthCheckResult, PiConfigureProviderRequest,
+    PiSetupStatus, PiTurnAck, PreviewStatus, ProjectConfig, ProviderModelsDiscovery,
+    RecentWorkspace, ResumeLoopOptions, TchelvisLoopSyncStatus, UpdateApplyResult,
+    UpdateCheckResult, UpdateKanbanCardRequest, WorkspaceInfo, WriteMarkdownResult,
 };
 #[cfg(feature = "desktop")]
 use types::{LocalLlmChatRequest, LocalLlmChatResponse, LocalLlmProviderStatus};
@@ -286,7 +286,7 @@ pub fn cmd_open_workspace(state: &AppStateInner, path: String) -> Result<Workspa
         .unwrap_or_else(|| PathBuf::from("headless.sock"));
 
     workspace::acquire_workspace_lock(&canonical, &sock_path)?;
-    let project_config = workspace::read_project_config(&canonical)?;
+    let project_config = workspace::resolve_project_config(&canonical)?;
     let orphan_worktrees = git_ops::list_orphan_worktrees(&canonical).unwrap_or_default();
     let offline_completed_runs = {
         let mut cache = state
@@ -322,6 +322,88 @@ pub fn cmd_open_workspace(state: &AppStateInner, path: String) -> Result<Workspa
         project_config,
         orphan_worktrees,
         offline_completed_runs,
+    })
+}
+
+pub fn cmd_detect_project_stack(
+    state: &AppStateInner,
+    persist: bool,
+) -> Result<Option<ProjectConfig>, String> {
+    let root = state.active_root()?;
+    let detected = workspace::detect_project_stack(&root);
+    if let Some(ref cfg) = detected {
+        if persist {
+            workspace::write_project_config(&root, cfg)?;
+        }
+        *state
+            .project_config
+            .lock()
+            .map_err(|_| "project_config poisoned".to_string())? = Some(cfg.clone());
+    }
+    Ok(detected)
+}
+
+pub fn cmd_run_project_command(
+    state: &AppStateInner,
+    command: String,
+) -> Result<NativeRunResult, String> {
+    let root = state.active_root()?;
+    let clean = command.trim().to_string();
+    if clean.is_empty() {
+        return Ok(NativeRunResult {
+            ok: false,
+            command: clean,
+            exit_code: 1,
+            duration_ms: 0,
+            logs: vec![NativeRunLogLine {
+                level: "error".to_string(),
+                line: "Command must not be empty.".to_string(),
+            }],
+        });
+    }
+
+    let started = std::time::Instant::now();
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&clean)
+        .current_dir(&root)
+        .output()
+        .map_err(|e| format!("failed to execute `{clean}`: {e}"))?;
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let exit_code = output.status.code().unwrap_or(1);
+    let mut logs = Vec::new();
+    logs.push(NativeRunLogLine {
+        level: "info".to_string(),
+        line: format!("$ {clean}"),
+    });
+    for line in String::from_utf8_lossy(&output.stdout).lines().take(200) {
+        if !line.trim().is_empty() {
+            logs.push(NativeRunLogLine {
+                level: "info".to_string(),
+                line: line.to_string(),
+            });
+        }
+    }
+    for line in String::from_utf8_lossy(&output.stderr).lines().take(200) {
+        if !line.trim().is_empty() {
+            logs.push(NativeRunLogLine {
+                level: if output.status.success() {
+                    "warn".to_string()
+                } else {
+                    "error".to_string()
+                },
+                line: line.to_string(),
+            });
+        }
+    }
+
+    Ok(NativeRunResult {
+        ok: output.status.success(),
+        command: clean,
+        exit_code,
+        duration_ms,
+        logs,
     })
 }
 
@@ -1963,6 +2045,23 @@ mod desktop_ipc {
         Ok(res)
     }
 
+    #[tauri::command]
+    pub async fn detect_project_stack(
+        state: State<'_, AppState>,
+        persist: Option<bool>,
+    ) -> Result<Option<ProjectConfig>, String> {
+        let should_persist = persist.unwrap_or(false);
+        run_blocking(&state, move |s| cmd_detect_project_stack(s, should_persist)).await
+    }
+
+    #[tauri::command]
+    pub async fn run_project_command(
+        state: State<'_, AppState>,
+        command: String,
+    ) -> Result<NativeRunResult, String> {
+        run_blocking(&state, move |s| cmd_run_project_command(s, command)).await
+    }
+
     pub fn run_desktop(global_config: GlobalConfig) {
         tauri::Builder::default()
             .plugin(tauri_plugin_fs::init())
@@ -1970,6 +2069,8 @@ mod desktop_ipc {
             .manage(AppState::new(global_config))
             .invoke_handler(tauri::generate_handler![
                 open_workspace,
+                detect_project_stack,
+                run_project_command,
                 list_recent_workspaces,
                 get_workspace_tree,
                 read_markdown_file,
@@ -2148,5 +2249,29 @@ mod tests {
         );
 
         let _ = &mut custom_state;
+    }
+
+    #[test]
+    fn open_workspace_auto_detects_existing_godot_project() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("project.godot"),
+            "config_version=5\n[application]\nconfig/name=\"ExistingGodot\"\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(GlobalConfig::default());
+        let info = cmd_open_workspace(&state, dir.path().to_string_lossy().to_string()).unwrap();
+        assert!(!info.is_uninitialized);
+        let cfg = info
+            .project_config
+            .expect("should auto-detect godot project_config");
+        assert_eq!(cfg.engine, "godot");
+        assert_eq!(cfg.game_dir, ".");
+        assert!(cfg.run_command.as_deref().unwrap_or("").contains("--path ."));
+
+        let persisted = cmd_detect_project_stack(&state, true).unwrap().unwrap();
+        assert_eq!(persisted.engine, "godot");
+        assert!(dir.path().join(".hub/project.json").is_file());
     }
 }

@@ -11,6 +11,7 @@ import {
   renderChatHelpMarkdown,
   type StudioManualContext,
 } from '../chat/studioManual';
+import { detectProjectStackFromTree } from '../utils/detectProjectStack';
 import {
   DEFAULT_LOCAL_LLM_URLS,
   ipc,
@@ -42,6 +43,7 @@ import {
   type PiSetupStatus,
   type PiToolCall,
   type PreviewStatus,
+  type ProjectConfig,
   type RecentWorkspace,
   type TchelvisLoopSyncStatus,
   type UpdateChannel,
@@ -178,6 +180,7 @@ interface WorkspaceState {
   ) => Promise<void>;
   closeWorkspace: () => void;
   updateProjectRunCommand: (runCommand: string, buildCommand?: string) => void;
+  redetectProjectStack: (persist?: boolean) => Promise<ProjectConfig | null>;
   runProjectCommand: (commandOverride?: string) => Promise<NativeRunResult>;
   openCommandInTerminal: (command: string) => void;
   refreshFileTree: () => Promise<void>;
@@ -834,8 +837,56 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         ipc.listMcpServers().catch(() => []),
       ]);
 
+    const readStackMarkerContents = async (nodes: FileTreeNode[]): Promise<Record<string, string>> => {
+      const targetNames = new Set([
+        'project.godot',
+        'Cargo.toml',
+        'main.lua',
+        'Makefile',
+        'CMakeLists.txt',
+      ]);
+      const paths: string[] = [];
+      const walk = (list: FileTreeNode[], depth: number) => {
+        if (depth > 2) return;
+        for (const n of list) {
+          if (n.is_dir) {
+            if (!n.name.startsWith('.') && n.name !== 'node_modules' && n.name !== 'target') {
+              walk(n.children ?? [], depth + 1);
+            }
+          } else if (targetNames.has(n.name)) {
+            paths.push(n.rel_path);
+          }
+        }
+      };
+      walk(nodes, 0);
+      const entries = await Promise.all(
+        paths.slice(0, 8).map(async (relPath) => {
+          try {
+            const file = await ipc.readMarkdownFile(relPath);
+            return [relPath, file.content] as const;
+          } catch {
+            return [relPath, ''] as const;
+          }
+        })
+      );
+      return Object.fromEntries(entries);
+    };
+
+    let resolvedConfig: ProjectConfig | null = info.project_config ?? null;
+    if (!resolvedConfig && !info.is_uninitialized) {
+      resolvedConfig = await ipc.detectProjectStack(false).catch(() => null);
+      if (!resolvedConfig && tree.length > 0) {
+        const markerContents = await readStackMarkerContents(tree);
+        resolvedConfig = detectProjectStackFromTree(tree, markerContents);
+      }
+    }
+    const effectiveWorkspace: WorkspaceInfo =
+      resolvedConfig && resolvedConfig !== info.project_config
+        ? { ...info, project_config: resolvedConfig }
+        : info;
+
     const systemNotes: ChatMessage[] = [];
-    if (info.is_uninitialized) {
+    if (effectiveWorkspace.is_uninitialized) {
       systemNotes.push({
         id: `sys-init-${Date.now()}`,
         role: 'system',
@@ -843,11 +894,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         timestamp: new Date().toISOString(),
       });
     }
-    if (info.offline_completed_runs.length > 0) {
+    if (effectiveWorkspace.offline_completed_runs.length > 0) {
       systemNotes.push({
         id: `sys-offline-${Date.now()}`,
         role: 'system',
-        text: `${info.offline_completed_runs.length} loop(s) concluído(s) enquanto o Hub estava fechado: ${info.offline_completed_runs
+        text: `${effectiveWorkspace.offline_completed_runs.length} loop(s) concluído(s) enquanto o Hub estava fechado: ${effectiveWorkspace.offline_completed_runs
           .map((r) => `${r.title} (${r.status})`)
           .join(', ')}.`,
         timestamp: new Date().toISOString(),
@@ -855,21 +906,25 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     }
 
     const nowIso = new Date().toISOString();
+    const detectedDetail = effectiveWorkspace.project_config?.detected_from
+      ? `detectado via ${effectiveWorkspace.project_config.detected_from}`
+      : undefined;
     const initialLogs: ConsoleLogEntry[] = [
       {
         id: `log-ws-${Date.now()}`,
         timestamp: nowIso,
         level: 'success',
         source: 'workspace',
-        message: `Workspace "${info.name}" carregado`,
-        detail: info.root_path,
+        message: `Workspace "${effectiveWorkspace.name}" carregado`,
+        detail: effectiveWorkspace.root_path,
       },
       {
         id: `log-data-${Date.now() + 1}`,
         timestamp: nowIso,
         level: 'info',
         source: 'data',
-        message: `Engine ativa: ${info.project_config?.engine ?? 'web'} · branch ${gitBranches?.current_branch ?? 'main'}`,
+        message: `Engine ativa: ${effectiveWorkspace.project_config?.engine ?? 'custom'} · branch ${gitBranches?.current_branch ?? 'main'}`,
+        detail: detectedDetail,
       },
     ];
 
@@ -877,6 +932,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       get().chatBackendMode === 'local' && get().localLlmConfig.model.trim().length > 0;
 
     set({
+      workspace: effectiveWorkspace,
       fileTree: tree,
       lenses,
       loopRuns: runs,
@@ -928,6 +984,73 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         },
       };
     });
+  },
+
+  redetectProjectStack: async (persist = false) => {
+    const currentWs = get().workspace;
+    if (!currentWs) return null;
+
+    let detected = await ipc.detectProjectStack(persist).catch(() => null);
+    if (!detected) {
+      const tree = get().fileTree;
+      const targetNames = new Set([
+        'project.godot',
+        'Cargo.toml',
+        'main.lua',
+        'Makefile',
+        'CMakeLists.txt',
+      ]);
+      const paths: string[] = [];
+      const walk = (list: FileTreeNode[], depth: number) => {
+        if (depth > 2) return;
+        for (const n of list) {
+          if (n.is_dir) {
+            if (!n.name.startsWith('.') && n.name !== 'node_modules' && n.name !== 'target') {
+              walk(n.children ?? [], depth + 1);
+            }
+          } else if (targetNames.has(n.name)) {
+            paths.push(n.rel_path);
+          }
+        }
+      };
+      walk(tree, 0);
+      const entries = await Promise.all(
+        paths.slice(0, 8).map(async (relPath) => {
+          try {
+            const file = await ipc.readMarkdownFile(relPath);
+            return [relPath, file.content] as const;
+          } catch {
+            return [relPath, ''] as const;
+          }
+        })
+      );
+      detected = detectProjectStackFromTree(tree, Object.fromEntries(entries));
+    }
+
+    if (detected) {
+      set((state) => {
+        if (!state.workspace) return state;
+        return {
+          workspace: {
+            ...state.workspace,
+            project_config: detected,
+          },
+        };
+      });
+      get().appendConsoleLog(
+        'success',
+        'workspace',
+        `Stack detectada: ${detected.engine}${detected.detected_from ? ` (${detected.detected_from})` : ''}`,
+        detected.run_command ?? undefined
+      );
+    } else {
+      get().appendConsoleLog(
+        'warn',
+        'workspace',
+        'Nenhuma stack conhecida detectada automaticamente neste diretório.'
+      );
+    }
+    return detected;
   },
 
   runProjectCommand: async (commandOverride?: string) => {
