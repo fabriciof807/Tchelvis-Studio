@@ -77,6 +77,12 @@ import {
   type WorkspaceInfo,
 } from '../types/ipc';
 
+export interface ProviderDiscoveryEntry {
+  loading: boolean;
+  result: ProviderModelsDiscovery | null;
+  error: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -167,12 +173,7 @@ interface WorkspaceState {
 
   // Loop Model Catalog & Visibility Preferences
   loopModelPrefs: LoopModelPrefs;
-  providerDiscoveryCache: Partial<
-    Record<
-      StageProviderId,
-      { loading: boolean; result: ProviderModelsDiscovery | null; error: string | null }
-    >
-  >;
+  providerDiscoveryCache: Partial<Record<StageProviderId, ProviderDiscoveryEntry>>;
   toggleLoopModelEnabled: (
     provider: StageProviderId,
     modelId: string,

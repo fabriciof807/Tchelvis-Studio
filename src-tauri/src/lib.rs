@@ -2382,7 +2382,13 @@ mod tests {
     #[test]
     fn end_to_end_ipc_flow_without_desktop_feature() {
         let dir = TempDir::new().unwrap();
-        let state = AppState::new(GlobalConfig::default());
+        let state = AppState::new(GlobalConfig {
+            sidecar: types::SidecarConfig {
+                dpi_backend_bin: "__nonexistent_dpi__".to_string(),
+                tchelvis_bin: "__nonexistent_tchelvis__".to_string(),
+            },
+            ..GlobalConfig::default()
+        });
 
         let info = cmd_open_workspace(&state, dir.path().to_string_lossy().to_string()).unwrap();
         assert!(info.is_uninitialized);

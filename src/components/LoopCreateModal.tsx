@@ -606,7 +606,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                 onChange={(nextWf) => setWorkflow(nextWf)}
                 searchable={workflowSelectOptions.length > 6}
                 searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
-                emptyLabel={t('loops.dropdownEmpty')}
+                emptyLabel={t('loops.dropdownNoMatches')}
               />
             </div>
 
@@ -871,7 +871,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                               mono
                               searchable
                               searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
-                              emptyLabel={t('loops.dropdownEmpty')}
+                              emptyLabel={t('loops.dropdownNoMatches')}
                               onOpen={() => void discoverModelsForProvider('pi')}
                               onChange={(val) => {
                                 setStageSelections((prev) => ({
@@ -935,7 +935,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                               mono={sel.cliModel !== '' && !isCustomCli}
                               searchable
                               searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
-                              emptyLabel={t('loops.dropdownEmpty')}
+                              emptyLabel={t('loops.dropdownNoMatches')}
                               onOpen={() =>
                                 void discoverModelsForProvider(sel.mode as StageProviderId)
                               }

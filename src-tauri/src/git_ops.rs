@@ -1447,7 +1447,7 @@ mod tests {
 
     #[test]
     fn ensure_ref_or_create_branch_creates_missing_branch_and_reuses_existing() {
-        let repo = init_temp_git_repo();
+        let repo = init_temp_repo();
         // Existing branch is reused without error
         assert!(!ensure_ref_or_create_branch(repo.path(), "main").unwrap());
         // Missing branch is automatically created at HEAD without switching current branch
