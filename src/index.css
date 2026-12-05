@@ -7805,6 +7805,365 @@ button:disabled {
   gap: 6px;
 }
 
+/* ==========================================================================
+   Dynamic Entity & Balance Editor, Two-Tier @-Mentions & Kanban File Chips
+   ========================================================================== */
+
+.gamedata-file-tabs {
+  max-width: 460px;
+  overflow-x: auto;
+}
+
+.gamedata-new-file-bar,
+.gamedata-add-column-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--hub-surface);
+  border-bottom: 1px solid var(--hub-border);
+  flex-wrap: wrap;
+}
+
+.gamedata-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.gamedata-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 16px;
+  text-align: center;
+  font-size: 12.5px;
+}
+
+.gamedata-th-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.gamedata-th-inner.num {
+  justify-content: flex-end;
+}
+
+.gamedata-col-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--hub-muted);
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.gamedata-th-inner:hover .gamedata-col-remove-btn,
+.gamedata-col-remove-btn:focus-visible {
+  opacity: 1;
+}
+
+.gamedata-col-remove-btn:hover {
+  color: var(--hub-danger);
+  background: var(--hub-surface-3);
+}
+
+.gamedata-cell-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.gamedata-complex-cell-btn {
+  display: inline-flex;
+  align-items: center;
+  max-width: 180px;
+  padding: 2px 7px;
+  border: 1px solid var(--hub-border);
+  border-radius: 4px;
+  background: var(--hub-surface-2);
+  color: var(--hub-text);
+  font-family: var(--hub-font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.gamedata-complex-cell-btn:hover,
+.gamedata-complex-cell-btn.active {
+  border-color: var(--hub-accent);
+  color: var(--hub-text-bright);
+  background: var(--hub-surface-3);
+}
+
+.gamedata-expanded-row td {
+  padding: 0 !important;
+  background: var(--hub-bg);
+}
+
+.gamedata-expanded-drawer {
+  padding: 12px 14px;
+  border-top: 1px solid var(--hub-border-subtle);
+  border-bottom: 1px solid var(--hub-border);
+}
+
+.gamedata-nested-obj {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.gamedata-nested-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.gamedata-nested-section {
+  grid-column: 1 / -1;
+  border: 1px solid var(--hub-border);
+  border-radius: 6px;
+  background: var(--hub-surface);
+  overflow: hidden;
+}
+
+.gamedata-nested-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--hub-surface-2);
+  border-bottom: 1px solid var(--hub-border-subtle);
+}
+
+.gamedata-section-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--hub-text-bright);
+  cursor: pointer;
+  padding: 0;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.gamedata-section-meta {
+  font-family: var(--hub-font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
+}
+
+.gamedata-nested-section-body {
+  padding: 10px 12px;
+}
+
+.gamedata-nested-footer {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.gamedata-nested-empty {
+  font-size: 12px;
+  padding: 4px 0;
+}
+
+.gamedata-field-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gamedata-bool-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.gamedata-array-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gamedata-string-array-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gamedata-tag-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px;
+  border: 1px solid var(--hub-border);
+  border-radius: 4px;
+  background: var(--hub-surface-2);
+}
+
+.gamedata-tag-input {
+  width: 92px;
+  border: none;
+  background: transparent;
+  color: var(--hub-text-bright);
+  font-size: 11.5px;
+  font-family: var(--hub-font-mono);
+  outline: none;
+}
+
+.gamedata-array-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gamedata-array-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--hub-border-subtle);
+  border-radius: 5px;
+  background: var(--hub-bg-elevated);
+}
+
+.gamedata-array-index {
+  font-family: var(--hub-font-mono);
+  font-size: 11px;
+  color: var(--hub-muted);
+  padding-top: 4px;
+  flex-shrink: 0;
+}
+
+.gamedata-array-row-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.gamedata-array-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Two-tier @-mention group headers (Chat & Kanban) */
+.mention-group-label {
+  padding: 5px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--hub-muted);
+  border-top: 1px solid var(--hub-border-subtle);
+  background: var(--hub-bg-elevated);
+  user-select: none;
+}
+
+.mention-group-label:first-child {
+  border-top: none;
+}
+
+/* Kanban card description @-mention popover & file chips */
+.kanban-desc-editor-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.kanban-mention-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  border-radius: 7px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+  overflow: hidden;
+  max-height: 240px;
+  display: flex;
+  flex-direction: column;
+}
+
+.kanban-edit-files-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.kanban-edit-files-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kanban-card-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.kanban-card-files.editing {
+  margin-top: 0;
+}
+
+.kanban-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid var(--hub-border);
+  border-radius: 4px;
+  background: var(--hub-surface-2);
+  color: var(--hub-text);
+  font-family: var(--hub-font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.kanban-file-chip:hover {
+  border-color: var(--hub-accent);
+  color: var(--hub-text-bright);
+  background: var(--hub-surface-3);
+}
+
+.kanban-file-chip.is-ticket {
+  border-color: color-mix(in srgb, var(--hub-accent) 45%, var(--hub-border));
+  color: var(--hub-text-bright);
+}
+
+.kanban-file-chip.editable {
+  cursor: default;
+  padding-right: 4px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -7814,5 +8173,6 @@ button:disabled {
     transition-duration: 0.01ms !important;
   }
 }
+
 
 

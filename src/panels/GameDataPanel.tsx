@@ -3,23 +3,36 @@ import type { IDockviewPanelProps } from 'dockview-react';
 import { ipc, type FileTreeNode } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { CodeIcon, CopyIcon, GamepadIcon, PlusIcon, SlidersIcon, TrashIcon } from '../components/Icons';
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  CodeIcon,
+  CopyIcon,
+  GamepadIcon,
+  PlusIcon,
+  SlidersIcon,
+  TrashIcon,
+} from '../components/Icons';
+import {
+  createNewEntryFromSchema,
+  deleteKeyAtPath,
+  inferCollectionColumns,
+  isObjectArray,
+  isPlainObject,
+  isStringArray,
+  setValueAtPath,
+  slugifyJsonFilePath,
+  summarizeComplexValue,
+  type FieldValueType,
+  type InferredColumn,
+  type JsonObject,
+  type JsonValue,
+} from '../utils/gameDataHelpers';
 
 export interface GameDataPanelParams {
   relPath?: string;
-}
-
-interface EntityRecord {
-  id: string;
-  name: string;
-  role: string;
-  hp: number;
-  attack: number;
-  speed: number;
-  heatCost: number;
-  rarity: string;
-  tags: string[];
-  [key: string]: unknown;
+  path?: string;
 }
 
 function collectJsonFiles(nodes: FileTreeNode[]): string[] {
@@ -36,24 +49,514 @@ function collectJsonFiles(nodes: FileTreeNode[]): string[] {
 
 function sliderBoundsForKey(key: string, currentVal: number): { min: number; max: number; step: number } {
   const lower = key.toLowerCase();
-  if (lower.includes('multiplier') || lower.includes('ratio') || lower.includes('scale')) {
-    return { min: 0.5, max: 3, step: 0.05 };
+  if (lower.includes('multiplier') || lower.includes('ratio') || lower.includes('scale') || lower.includes('chance') || lower.includes('crit')) {
+    return { min: 0, max: Math.max(3, Math.ceil(Math.abs(currentVal) * 2)), step: 0.05 };
   }
   if (lower.includes('cooldown') || lower.includes('duration') || lower.includes('sec')) {
-    return { min: 0.1, max: 30, step: 0.1 };
+    return { min: 0.1, max: Math.max(30, Math.ceil(Math.abs(currentVal) * 2)), step: 0.1 };
   }
+  const minVal = currentVal < 0 ? Math.floor(currentVal * 2) : 0;
   const maxBase = Math.max(100, Math.ceil(Math.abs(currentVal) * 2.5));
-  return { min: 0, max: maxBase, step: currentVal % 1 === 0 ? 1 : 0.1 };
+  return { min: minVal, max: maxBase, step: Number.isInteger(currentVal) ? 1 : 0.1 };
 }
+
+function parseInitialFieldValue(type: FieldValueType, raw: string): JsonValue {
+  const trimmed = raw.trim();
+  if (type === 'number') {
+    const n = Number(trimmed.replace(',', '.'));
+    return Number.isNaN(n) ? 0 : n;
+  }
+  if (type === 'boolean') {
+    return trimmed === 'true' || trimmed === '1' || trimmed.toLowerCase() === 'sim';
+  }
+  if (type === 'string_array') {
+    if (!trimmed) return [];
+    return trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (type === 'array') return [];
+  if (type === 'object') return {};
+  return trimmed;
+}
+
+interface AddFieldInlineFormProps {
+  onAdd: (fieldName: string, fieldType: FieldValueType, initialValue: JsonValue) => void;
+  onCancel: () => void;
+  placeholder: string;
+  submitLabel: string;
+  cancelLabel: string;
+}
+
+const AddFieldInlineForm: React.FC<AddFieldInlineFormProps> = ({
+  onAdd,
+  onCancel,
+  placeholder,
+  submitLabel,
+  cancelLabel,
+}) => {
+  const [name, setName] = useState('');
+  const [type, setType] = useState<FieldValueType>('number');
+  const [rawDefault, setRawDefault] = useState('0');
+
+  const handleTypeChange = (nextType: FieldValueType) => {
+    setType(nextType);
+    if (nextType === 'number') setRawDefault('0');
+    else if (nextType === 'boolean') setRawDefault('false');
+    else if (nextType === 'string') setRawDefault('');
+    else if (nextType === 'string_array') setRawDefault('');
+    else setRawDefault('');
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanKey = name.trim();
+    if (!cleanKey) return;
+    onAdd(cleanKey, type, parseInitialFieldValue(type, rawDefault));
+    setName('');
+  };
+
+  return (
+    <form className="gamedata-inline-form" onSubmit={handleSubmit} data-testid="gamedata-add-field-form">
+      <input
+        type="text"
+        className="loop-input-sm"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        placeholder={placeholder}
+        autoFocus
+        required
+      />
+      <select
+        className="select-sm"
+        value={type}
+        onChange={(e) => handleTypeChange(e.target.value as FieldValueType)}
+        aria-label="Field type"
+      >
+        <option value="number">Number</option>
+        <option value="string">Text</option>
+        <option value="boolean">Boolean</option>
+        <option value="string_array">Tags / List</option>
+        <option value="object">Object {'{ }'}</option>
+        <option value="array">Array [ ]</option>
+      </select>
+      {type === 'number' && (
+        <input
+          type="number"
+          step="any"
+          className="loop-input-sm tabular-num"
+          style={{ width: 88 }}
+          value={rawDefault}
+          onChange={(e) => setRawDefault(e.target.value)}
+        />
+      )}
+      {type === 'string' && (
+        <input
+          type="text"
+          className="loop-input-sm"
+          style={{ width: 120 }}
+          value={rawDefault}
+          onChange={(e) => setRawDefault(e.target.value)}
+          placeholder="valor padrão"
+        />
+      )}
+      {type === 'boolean' && (
+        <select
+          className="select-sm"
+          value={rawDefault}
+          onChange={(e) => setRawDefault(e.target.value)}
+        >
+          <option value="false">false</option>
+          <option value="true">true</option>
+        </select>
+      )}
+      {type === 'string_array' && (
+        <input
+          type="text"
+          className="loop-input-sm"
+          style={{ width: 130 }}
+          value={rawDefault}
+          onChange={(e) => setRawDefault(e.target.value)}
+          placeholder="a, b, c"
+        />
+      )}
+      <button type="submit" className="btn-primary-sm" disabled={!name.trim()}>
+        {submitLabel}
+      </button>
+      <button type="button" className="btn-ghost-sm" onClick={onCancel}>
+        {cancelLabel}
+      </button>
+    </form>
+  );
+};
+
+interface NestedJsonEditorProps {
+  value: JsonValue;
+  path: Array<string | number>;
+  depth?: number;
+  onChangePath: (path: Array<string | number>, nextVal: JsonValue) => void;
+  onDeletePath: (path: Array<string | number>) => void;
+  t: ReturnType<typeof useI18n>['t'];
+}
+
+const NestedJsonEditor: React.FC<NestedJsonEditorProps> = ({
+  value,
+  path,
+  depth = 0,
+  onChangePath,
+  onDeletePath,
+  t,
+}) => {
+  const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({});
+  const [addingField, setAddingField] = useState(false);
+  const [newListItem, setNewListItem] = useState('');
+
+  const toggleCollapse = (key: string) => {
+    setCollapsedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value);
+    return (
+      <div className={`gamedata-nested-obj depth-${Math.min(depth, 3)}`}>
+        {entries.length === 0 && !addingField && (
+          <div className="gamedata-nested-empty muted-text">{t('gamedata.emptyObject')}</div>
+        )}
+        <div className={depth === 0 ? 'config-tuning-grid' : 'gamedata-nested-grid'}>
+          {entries.map(([key, val]) => {
+            const childPath = [...path, key];
+            if (typeof val === 'number') {
+              const bounds = sliderBoundsForKey(key, val);
+              return (
+                <div key={key} className="config-tuning-row">
+                  <div className="config-tuning-head">
+                    <span className="config-tuning-key">{key}</span>
+                    <div className="gamedata-field-controls">
+                      <input
+                        type="number"
+                        step={bounds.step}
+                        className="table-inline-input num tabular-num"
+                        value={val}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          onChangePath(childPath, Number.isNaN(n) ? 0 : n);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-icon-xs"
+                        title={t('gamedata.removeFieldTooltip', { key })}
+                        onClick={() => onDeletePath(childPath)}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    className="config-slider"
+                    min={bounds.min}
+                    max={bounds.max}
+                    step={bounds.step}
+                    value={val}
+                    onChange={(e) => onChangePath(childPath, Number(e.target.value))}
+                  />
+                </div>
+              );
+            }
+
+            if (typeof val === 'boolean') {
+              return (
+                <div key={key} className="config-tuning-row">
+                  <div className="config-tuning-head">
+                    <span className="config-tuning-key">{key}</span>
+                    <div className="gamedata-field-controls">
+                      <label className="gamedata-bool-toggle">
+                        <input
+                          type="checkbox"
+                          checked={val}
+                          onChange={(e) => onChangePath(childPath, e.target.checked)}
+                        />
+                        <span className="muted-text tabular-num">{val ? 'true' : 'false'}</span>
+                      </label>
+                      <button
+                        type="button"
+                        className="btn-icon-xs"
+                        title={t('gamedata.removeFieldTooltip', { key })}
+                        onClick={() => onDeletePath(childPath)}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            if (typeof val === 'string' || val === null) {
+              return (
+                <div key={key} className="config-tuning-row">
+                  <div className="config-tuning-head">
+                    <span className="config-tuning-key">{key}</span>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      title={t('gamedata.removeFieldTooltip', { key })}
+                      onClick={() => onDeletePath(childPath)}
+                    >
+                      <CloseIcon size={11} />
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    className="explorer-search-input"
+                    value={val ?? ''}
+                    onChange={(e) => onChangePath(childPath, e.target.value)}
+                  />
+                </div>
+              );
+            }
+
+            // Nested object or array section
+            const isCollapsed = Boolean(collapsedKeys[key]);
+            const summary = summarizeComplexValue(val);
+            return (
+              <div key={key} className="gamedata-nested-section">
+                <div className="gamedata-nested-section-head">
+                  <button
+                    type="button"
+                    className="gamedata-section-toggle"
+                    onClick={() => toggleCollapse(key)}
+                    aria-expanded={!isCollapsed}
+                  >
+                    {isCollapsed ? <ChevronRightIcon size={12} /> : <ChevronDownIcon size={12} />}
+                    <span className="config-tuning-key">{key}</span>
+                    <span className="gamedata-section-meta muted-text">{summary}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-icon-xs"
+                    title={t('gamedata.removeFieldTooltip', { key })}
+                    onClick={() => onDeletePath(childPath)}
+                  >
+                    <TrashIcon size={11} />
+                  </button>
+                </div>
+                {!isCollapsed && (
+                  <div className="gamedata-nested-section-body">
+                    <NestedJsonEditor
+                      value={val}
+                      path={childPath}
+                      depth={depth + 1}
+                      onChangePath={onChangePath}
+                      onDeletePath={onDeletePath}
+                      t={t}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="gamedata-nested-footer">
+          {addingField ? (
+            <AddFieldInlineForm
+              placeholder={t('gamedata.fieldNamePlaceholder')}
+              submitLabel={t('gamedata.addFieldConfirm')}
+              cancelLabel={t('kanban.cancel')}
+              onCancel={() => setAddingField(false)}
+              onAdd={(fieldName, _type, initialVal) => {
+                onChangePath([...path, fieldName], initialVal);
+                setAddingField(false);
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              className="btn-ghost-sm inline-icon-btn"
+              onClick={() => setAddingField(true)}
+            >
+              <PlusIcon size={12} />
+              <span>{t('gamedata.addField')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (Array.isArray(value)) {
+    const isStrings = isStringArray(value);
+    return (
+      <div className="gamedata-array-editor">
+        {value.length === 0 ? (
+          <div className="gamedata-nested-empty muted-text">{t('gamedata.emptyArray')}</div>
+        ) : isStrings ? (
+          <div className="gamedata-string-array-items">
+            {value.map((item, idx) => (
+              <span key={`${item}-${idx}`} className="gamedata-tag-item">
+                <input
+                  type="text"
+                  className="gamedata-tag-input"
+                  value={String(item)}
+                  onChange={(e) => onChangePath([...path, idx], e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-icon-xs"
+                  onClick={() => onDeletePath([...path, idx])}
+                  aria-label={t('gamedata.removeItemTooltip')}
+                >
+                  <CloseIcon size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div className="gamedata-array-rows">
+            {value.map((item, idx) => (
+              <div key={idx} className="gamedata-array-row">
+                <span className="gamedata-array-index tabular-num">#{idx + 1}</span>
+                <div className="gamedata-array-row-content">
+                  {typeof item === 'number' ? (
+                    <input
+                      type="number"
+                      step="any"
+                      className="table-inline-input num tabular-num"
+                      value={item}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        onChangePath([...path, idx], Number.isNaN(n) ? 0 : n);
+                      }}
+                    />
+                  ) : typeof item === 'boolean' ? (
+                    <input
+                      type="checkbox"
+                      checked={item}
+                      onChange={(e) => onChangePath([...path, idx], e.target.checked)}
+                    />
+                  ) : typeof item === 'string' || item === null ? (
+                    <input
+                      type="text"
+                      className="table-inline-input"
+                      value={item ?? ''}
+                      onChange={(e) => onChangePath([...path, idx], e.target.value)}
+                    />
+                  ) : (
+                    <NestedJsonEditor
+                      value={item}
+                      path={[...path, idx]}
+                      depth={depth + 1}
+                      onChangePath={onChangePath}
+                      onDeletePath={onDeletePath}
+                      t={t}
+                    />
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn-icon-xs"
+                  onClick={() => onDeletePath([...path, idx])}
+                  title={t('gamedata.removeItemTooltip')}
+                >
+                  <TrashIcon size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="gamedata-array-add-row">
+          <input
+            type="text"
+            className="loop-input-sm"
+            style={{ maxWidth: 200 }}
+            value={newListItem}
+            onChange={(e) => setNewListItem(e.target.value)}
+            placeholder={t('gamedata.newItemPlaceholder')}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                const raw = newListItem.trim();
+                let nextItem: JsonValue = raw;
+                if (!isStrings && raw) {
+                  if (raw === 'true') nextItem = true;
+                  else if (raw === 'false') nextItem = false;
+                  else if (!Number.isNaN(Number(raw))) nextItem = Number(raw);
+                } else if (!raw && value.length > 0 && isPlainObject(value[0])) {
+                  const templateObj: JsonObject = {};
+                  for (const [k, v] of Object.entries(value[0])) {
+                    templateObj[k] =
+                      typeof v === 'number' ? 0 : typeof v === 'boolean' ? false : '';
+                  }
+                  nextItem = templateObj;
+                }
+                onChangePath(path, [...value, nextItem]);
+                setNewListItem('');
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn-ghost-sm inline-icon-btn"
+            onClick={() => {
+              const raw = newListItem.trim();
+              let nextItem: JsonValue = raw;
+              if (!raw && value.length > 0 && isPlainObject(value[0])) {
+                const templateObj: JsonObject = {};
+                for (const [k, v] of Object.entries(value[0])) {
+                  templateObj[k] =
+                    typeof v === 'number' ? 0 : typeof v === 'boolean' ? false : '';
+                }
+                nextItem = templateObj;
+              } else if (!isStrings && raw) {
+                if (raw === 'true') nextItem = true;
+                else if (raw === 'false') nextItem = false;
+                else if (!Number.isNaN(Number(raw))) nextItem = Number(raw);
+              }
+              onChangePath(path, [...value, nextItem]);
+              setNewListItem('');
+            }}
+          >
+            <PlusIcon size={12} />
+            <span>{t('gamedata.addItem')}</span>
+          </button>
+          <button
+            type="button"
+            className="btn-ghost-sm"
+            onClick={() => onChangePath(path, [...value, {}])}
+            title={t('gamedata.addNestedObjectItem')}
+          >
+            + {'{ }'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <input
+      type="text"
+      className="explorer-search-input"
+      value={String(value ?? '')}
+      onChange={(e) => onChangePath(path, e.target.value)}
+    />
+  );
+};
 
 export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> = ({ params }) => {
   const { t } = useI18n();
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
   const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
+  const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const markDirty = useWorkspaceStore((s) => s.markDirty);
+
+  const paramPath = params?.relPath || params?.path;
 
   const jsonFiles = useMemo(() => {
     const found = collectJsonFiles(fileTree).filter((p) => !p.startsWith('.'));
@@ -62,53 +565,70 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
   }, [fileTree]);
 
   const [activePath, setActivePath] = useState<string>(
-    params?.relPath && params.relPath.endsWith('.json')
-      ? params.relPath
+    paramPath && paramPath.toLowerCase().endsWith('.json')
+      ? paramPath
       : jsonFiles[0] ?? 'data/entities.json'
   );
   const [viewMode, setViewMode] = useState<'visual' | 'raw'>('visual');
   const [rawText, setRawText] = useState('');
-  const [parsedData, setParsedData] = useState<unknown>(null);
+  const [parsedData, setParsedData] = useState<JsonValue | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
 
-  // Table filter & keyboard selection
+  // Dynamic table state
   const [search, setSearch] = useState('');
-  const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const [expandedRowIndices, setExpandedRowIndices] = useState<Record<number, boolean>>({});
+  const [addingColumn, setAddingColumn] = useState(false);
+
+  // Create new JSON file inline state
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+  const [newFileKind, setNewFileKind] = useState<'collection' | 'config'>('collection');
 
   useEffect(() => {
-    if (params?.relPath && params.relPath !== activePath) {
-      setActivePath(params.relPath);
+    if (paramPath && paramPath.toLowerCase().endsWith('.json') && paramPath !== activePath) {
+      setActivePath(paramPath);
     }
-  }, [params?.relPath, activePath]);
+  }, [paramPath, activePath]);
 
-  const loadFile = useCallback(async (path: string) => {
-    setLoading(true);
-    setParseError(null);
-    try {
-      const res = await ipc.readMarkdownFile(path);
-      const content = res.content;
-      setRawText(content);
-      const parsed = JSON.parse(content) as unknown;
-      setParsedData(parsed);
-      setDirty(false);
-      markDirty(path, false);
-    } catch (err) {
-      setParseError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [markDirty]);
+  const displayedJsonFiles = useMemo(() => {
+    if (!activePath || jsonFiles.includes(activePath)) return jsonFiles;
+    return [activePath, ...jsonFiles];
+  }, [jsonFiles, activePath]);
+
+  const loadFile = useCallback(
+    async (path: string) => {
+      setLoading(true);
+      setParseError(null);
+      try {
+        const res = await ipc.readMarkdownFile(path);
+        const content = res.content;
+        setRawText(content);
+        const parsed = JSON.parse(content) as JsonValue;
+        setParsedData(parsed);
+        setDirty(false);
+        setCategoryFilter('all');
+        setExpandedRowIndices({});
+        markDirty(path, false);
+      } catch (err) {
+        setParseError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [markDirty]
+  );
 
   useEffect(() => {
     void loadFile(activePath);
   }, [activePath, dataVersion, loadFile]);
 
   const commitParsed = useCallback(
-    (next: unknown) => {
+    (next: JsonValue) => {
       setParsedData(next);
       setRawText(JSON.stringify(next, null, 2));
       setParseError(null);
@@ -123,7 +643,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     try {
       let textToSave = rawText;
       if (viewMode === 'raw') {
-        const parsed = JSON.parse(rawText) as unknown;
+        const parsed = JSON.parse(rawText) as JsonValue;
         setParsedData(parsed);
         textToSave = JSON.stringify(parsed, null, 2);
         setRawText(textToSave);
@@ -157,94 +677,268 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [dirty, handleSave]);
 
-  const isEntityArray = useMemo(
-    () =>
-      Array.isArray(parsedData) &&
-      (parsedData.length === 0 ||
-        (typeof parsedData[0] === 'object' && parsedData[0] !== null && 'hp' in parsedData[0])),
-    [parsedData]
-  );
+  const handleCreateNewFile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetPath = slugifyJsonFilePath(newFileName || 'custom-balance');
+    const initialContent: JsonValue =
+      newFileKind === 'collection'
+        ? [{ id: 'entity_1', name: t('gamedata.newEntityDefault', { n: 1 }), hp: 100, mana: 20, speed: 5 }]
+        : { hp: 100, mana: 20, speed: 5 };
+    try {
+      await ipc.writeMarkdownFile(targetPath, JSON.stringify(initialContent, null, 2));
+      await refreshFileTree();
+      bumpDataVersion();
+      setCreatingFile(false);
+      setNewFileName('');
+      setActivePath(targetPath);
+      appendConsoleLog('success', 'data', t('gamedata.logSaved', { path: targetPath }));
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
-  const entities = useMemo<EntityRecord[]>(() => {
-    if (!isEntityArray || !Array.isArray(parsedData)) return [];
-    return parsedData as EntityRecord[];
-  }, [isEntityArray, parsedData]);
+  const isCollection = useMemo(() => isObjectArray(parsedData), [parsedData]);
+  const rows = useMemo<JsonObject[]>(() => {
+    if (!isCollection || !Array.isArray(parsedData)) return [];
+    return parsedData as JsonObject[];
+  }, [isCollection, parsedData]);
 
-  const filteredEntities = useMemo(() => {
+  const columns = useMemo<InferredColumn[]>(() => inferCollectionColumns(rows), [rows]);
+
+  // Dynamic categorical filter column (prefers role, type, category, rarity if present with 2..8 distinct values)
+  const filterDimension = useMemo(() => {
+    const preferred = ['role', 'category', 'type', 'rarity'];
+    for (const candidateKey of preferred) {
+      if (!columns.some((c) => c.key === candidateKey)) continue;
+      const values = new Set<string>();
+      for (const row of rows) {
+        const v = row[candidateKey];
+        if (typeof v === 'string' && v.trim()) values.add(v.trim());
+      }
+      if (values.size >= 2 && values.size <= 8) {
+        return { key: candidateKey, values: ['all', ...Array.from(values)] };
+      }
+    }
+    return null;
+  }, [columns, rows]);
+
+  const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return entities
+    return rows
       .map((item, originalIndex) => ({ item, originalIndex }))
       .filter(({ item }) => {
-        if (roleFilter !== 'all' && item.role !== roleFilter) return false;
+        if (
+          filterDimension &&
+          categoryFilter !== 'all' &&
+          String(item[filterDimension.key] ?? '') !== categoryFilter
+        ) {
+          return false;
+        }
         if (!q) return true;
-        const hay = `${item.name} ${item.id} ${item.role} ${item.rarity} ${(item.tags ?? []).join(' ')}`.toLowerCase();
-        return hay.includes(q);
+        return JSON.stringify(item).toLowerCase().includes(q);
       });
-  }, [entities, search, roleFilter]);
+  }, [rows, search, filterDimension, categoryFilter]);
 
-  const handleEntityField = (
-    originalIndex: number,
-    field: keyof EntityRecord,
-    value: string | number
-  ) => {
-    const next = entities.map((ent, idx) =>
-      idx === originalIndex ? { ...ent, [field]: value } : ent
+  const handleRowCellChange = (originalIndex: number, key: string, value: JsonValue) => {
+    const next = rows.map((row, idx) =>
+      idx === originalIndex ? { ...row, [key]: value } : row
     );
     commitParsed(next);
   };
 
-  const handleAddEntity = () => {
-    const count = entities.length + 1;
-    const newItem: EntityRecord = {
-      id: `entity_${count}`,
-      name: t('gamedata.newEntityDefault', { n: count }),
-      role: 'enemy',
-      hp: 100,
-      attack: 16,
-      speed: 3.5,
-      heatCost: 12,
-      rarity: 'common',
-      tags: ['arena'],
-    };
-    commitParsed([...entities, newItem]);
-    setSelectedIdx(filteredEntities.length);
+  const handleAddCollectionColumn = (fieldName: string, _type: FieldValueType, initialVal: JsonValue) => {
+    if (rows.length === 0) {
+      commitParsed([
+        {
+          id: 'entry_1',
+          name: t('gamedata.newEntityDefault', { n: 1 }),
+          [fieldName]: initialVal,
+        },
+      ]);
+    } else {
+      const next = rows.map((row) => ({
+        ...row,
+        [fieldName]:
+          fieldName in row
+            ? row[fieldName]
+            : Array.isArray(initialVal)
+              ? [...initialVal]
+              : isPlainObject(initialVal)
+                ? { ...initialVal }
+                : initialVal,
+      }));
+      commitParsed(next);
+    }
+    setAddingColumn(false);
   };
 
-  const handleDuplicateEntity = (originalIndex: number) => {
-    const source = entities[originalIndex];
+  const handleRemoveCollectionColumn = (colKey: string) => {
+    const next = rows.map((row) => {
+      const copy: JsonObject = {};
+      for (const [k, v] of Object.entries(row)) {
+        if (k !== colKey) copy[k] = v;
+      }
+      return copy;
+    });
+    commitParsed(next);
+  };
+
+  const handleAddEntry = () => {
+    const count = rows.length + 1;
+    const newItem = createNewEntryFromSchema(
+      rows,
+      columns,
+      t('gamedata.newEntityDefault', { n: count })
+    );
+    commitParsed([...rows, newItem]);
+    setSelectedIdx(filteredRows.length);
+  };
+
+  const handleDuplicateEntry = (originalIndex: number) => {
+    const source = rows[originalIndex];
     if (!source) return;
-    const copy: EntityRecord = {
-      ...source,
-      id: `${source.id}_copy`,
-      name: `${source.name} ${t('gamedata.copySuffix')}`,
-    };
-    const next = [...entities];
+    const copy = JSON.parse(JSON.stringify(source)) as JsonObject;
+    if (typeof copy.id === 'string') copy.id = `${copy.id}_copy`;
+    if (typeof copy.name === 'string') copy.name = `${copy.name} ${t('gamedata.copySuffix')}`;
+    const next = [...rows];
     next.splice(originalIndex + 1, 0, copy);
     commitParsed(next);
   };
 
-  const handleDeleteEntity = (originalIndex: number) => {
-    const next = entities.filter((_, idx) => idx !== originalIndex);
+  const handleDeleteEntry = (originalIndex: number) => {
+    const next = rows.filter((_, idx) => idx !== originalIndex);
     commitParsed(next);
   };
 
-  const handleConfigChange = (key: string, value: number | string | boolean) => {
-    if (!parsedData || typeof parsedData !== 'object' || Array.isArray(parsedData)) return;
-    commitParsed({ ...(parsedData as Record<string, unknown>), [key]: value });
+  const handlePathChange = useCallback(
+    (path: Array<string | number>, nextVal: JsonValue) => {
+      if (parsedData === null) return;
+      commitParsed(setValueAtPath(parsedData, path, nextVal));
+    },
+    [parsedData, commitParsed]
+  );
+
+  const handlePathDelete = useCallback(
+    (path: Array<string | number>) => {
+      if (parsedData === null) return;
+      commitParsed(deleteKeyAtPath(parsedData, path));
+    },
+    [parsedData, commitParsed]
+  );
+
+  const toggleRowExpanded = (originalIndex: number) => {
+    setExpandedRowIndices((prev) => ({
+      ...prev,
+      [originalIndex]: !prev[originalIndex],
+    }));
   };
 
-  const isPlainConfigObject =
-    !Array.isArray(parsedData) && parsedData !== null && typeof parsedData === 'object';
+  const isPlainConfigObject = isPlainObject(parsedData);
 
-  const roles = ['all', 'player', 'enemy', 'boss', 'relic'];
+  const renderCell = (item: JsonObject, originalIndex: number, col: InferredColumn) => {
+    const val = item[col.key];
+
+    if (col.kind === 'complex' || (val !== undefined && val !== null && (isPlainObject(val) || (Array.isArray(val) && !isStringArray(val))))) {
+      const expanded = Boolean(expandedRowIndices[originalIndex]);
+      return (
+        <button
+          type="button"
+          className={`gamedata-complex-cell-btn ${expanded ? 'active' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleRowExpanded(originalIndex);
+          }}
+          title={t('gamedata.expandNestedTooltip')}
+        >
+          <span className="truncate-text">{summarizeComplexValue(val ?? {})}</span>
+        </button>
+      );
+    }
+
+    if (col.kind === 'boolean' || typeof val === 'boolean') {
+      return (
+        <label className="gamedata-cell-checkbox" onClick={(e) => e.stopPropagation()}>
+          <input
+            type="checkbox"
+            checked={Boolean(val)}
+            onChange={(e) => handleRowCellChange(originalIndex, col.key, e.target.checked)}
+          />
+        </label>
+      );
+    }
+
+    if (col.kind === 'number' || typeof val === 'number') {
+      const numVal = typeof val === 'number' ? val : Number(val ?? 0);
+      return (
+        <input
+          type="number"
+          step="any"
+          className="table-inline-input num tabular-num"
+          value={Number.isNaN(numVal) ? 0 : numVal}
+          onChange={(e) => {
+            const parsed = Number(e.target.value);
+            handleRowCellChange(originalIndex, col.key, Number.isNaN(parsed) ? 0 : parsed);
+          }}
+        />
+      );
+    }
+
+    if (col.kind === 'enum' && col.options) {
+      const strVal = typeof val === 'string' ? val : col.options[0] ?? '';
+      return (
+        <select
+          className="table-inline-input"
+          value={strVal}
+          onChange={(e) => handleRowCellChange(originalIndex, col.key, e.target.value)}
+        >
+          {col.options.map((opt) => (
+            <option key={opt} value={opt}>
+              {opt}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    if (col.kind === 'string_array' || isStringArray(val)) {
+      const arr = Array.isArray(val) ? val.map(String) : [];
+      return (
+        <input
+          type="text"
+          className="table-inline-input"
+          value={arr.join(', ')}
+          placeholder="tag1, tag2"
+          onChange={(e) =>
+            handleRowCellChange(
+              originalIndex,
+              col.key,
+              e.target.value
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            )
+          }
+        />
+      );
+    }
+
+    return (
+      <input
+        type="text"
+        className="table-inline-input"
+        value={val === undefined || val === null ? '' : String(val)}
+        onChange={(e) => handleRowCellChange(originalIndex, col.key, e.target.value)}
+      />
+    );
+  };
 
   return (
     <div className="panel-shell">
       <div className="panel-toolbar">
         <div className="panel-toolbar-left">
           <SlidersIcon size={14} />
-          <div className="explorer-mode-tabs" role="tablist" aria-label={t('gamedata.jsonFilesAria')}>
-            {jsonFiles.map((file) => {
+          <div className="explorer-mode-tabs gamedata-file-tabs" role="tablist" aria-label={t('gamedata.jsonFilesAria')}>
+            {displayedJsonFiles.map((file) => {
               const short = file.split('/').pop() ?? file;
               return (
                 <button
@@ -252,6 +946,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
                   type="button"
                   role="tab"
                   aria-selected={activePath === file}
+                  title={file}
                   className={`filter-seg-btn ${activePath === file ? 'active' : ''}`}
                   onClick={() => setActivePath(file)}
                 >
@@ -260,6 +955,16 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
               );
             })}
           </div>
+          <button
+            type="button"
+            className="btn-ghost-sm inline-icon-btn"
+            data-testid="gamedata-new-file-btn"
+            onClick={() => setCreatingFile((prev) => !prev)}
+            title={t('gamedata.newFileTooltip')}
+          >
+            <PlusIcon size={12} />
+            <span>{t('gamedata.newFileBtn')}</span>
+          </button>
           {dirty && <span className="dirty-dot" title={t('gamedata.unsaved')} />}
         </div>
 
@@ -312,6 +1017,38 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
         </div>
       </div>
 
+      {creatingFile && (
+        <form
+          className="gamedata-new-file-bar"
+          data-testid="gamedata-new-file-form"
+          onSubmit={(e) => void handleCreateNewFile(e)}
+        >
+          <input
+            type="text"
+            className="loop-input-sm"
+            value={newFileName}
+            onChange={(e) => setNewFileName(e.target.value)}
+            placeholder={t('gamedata.newFilePlaceholder')}
+            autoFocus
+            required
+          />
+          <select
+            className="select-sm"
+            value={newFileKind}
+            onChange={(e) => setNewFileKind(e.target.value as 'collection' | 'config')}
+          >
+            <option value="collection">{t('gamedata.templateCollection')}</option>
+            <option value="config">{t('gamedata.templateConfig')}</option>
+          </select>
+          <button type="submit" className="btn-primary-sm">
+            {t('gamedata.createFileConfirm')}
+          </button>
+          <button type="button" className="btn-ghost-sm" onClick={() => setCreatingFile(false)}>
+            {t('kanban.cancel')}
+          </button>
+        </form>
+      )}
+
       {parseError && <div className="banner-error">{parseError}</div>}
 
       <div className="gamedata-body">
@@ -334,14 +1071,14 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
               setDirty(true);
               markDirty(activePath, true);
               try {
-                setParsedData(JSON.parse(nextVal));
+                setParsedData(JSON.parse(nextVal) as JsonValue);
                 setParseError(null);
               } catch (err) {
                 setParseError(err instanceof Error ? err.message : t('editor.invalidJson'));
               }
             }}
           />
-        ) : isEntityArray ? (
+        ) : isCollection ? (
           <>
             <div className="assets-filter-strip">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -353,28 +1090,40 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={t('gamedata.filterPlaceholder')}
                 />
-                <div className="explorer-mode-tabs">
-                  {roles.map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      className={`filter-seg-btn ${roleFilter === r ? 'active' : ''}`}
-                      onClick={() => setRoleFilter(r)}
-                    >
-                      {r === 'all' ? t('gamedata.all') : r}
-                    </button>
-                  ))}
-                </div>
+                {filterDimension && (
+                  <div className="explorer-mode-tabs">
+                    {filterDimension.values.map((val) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`filter-seg-btn ${categoryFilter === val ? 'active' : ''}`}
+                        onClick={() => setCategoryFilter(val)}
+                      >
+                        {val === 'all' ? t('gamedata.all') : val}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span className="muted-text tabular-num" style={{ fontSize: 12 }}>
-                  {t('gamedata.countOf', { shown: filteredEntities.length, total: entities.length })}
+                  {t('gamedata.countOf', { shown: filteredRows.length, total: rows.length })}
                 </span>
                 <button
                   type="button"
+                  className="btn-ghost-sm inline-icon-btn"
+                  data-testid="gamedata-add-column-btn"
+                  onClick={() => setAddingColumn((prev) => !prev)}
+                >
+                  <PlusIcon size={12} />
+                  <span>{t('gamedata.addField')}</span>
+                </button>
+                <button
+                  type="button"
                   className="btn-primary-sm inline-icon-btn"
-                  onClick={handleAddEntity}
+                  data-testid="gamedata-new-entry-btn"
+                  onClick={handleAddEntry}
                 >
                   <PlusIcon size={13} />
                   <span>{t('gamedata.newEntity')}</span>
@@ -382,139 +1131,144 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
               </div>
             </div>
 
-            <div className="gamedata-table-wrap">
-              <table className="gamedata-table">
-                <thead>
-                  <tr>
-                    <th>{t('gamedata.colName')}</th>
-                    <th>{t('gamedata.colRole')}</th>
-                    <th className="num">{t('gamedata.colHp')}</th>
-                    <th className="num">{t('gamedata.colAttack')}</th>
-                    <th className="num">{t('gamedata.colSpeed')}</th>
-                    <th className="num">{t('gamedata.colHeat')}</th>
-                    <th>{t('gamedata.colRarity')}</th>
-                    <th style={{ width: 76 }} />
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredEntities.map(({ item, originalIndex }, rowIdx) => (
-                    <tr
-                      key={`${item.id}-${originalIndex}`}
-                      className={rowIdx === selectedIdx ? 'selected' : ''}
-                      onClick={() => setSelectedIdx(rowIdx)}
-                    >
-                      <td>
-                        <input
-                          type="text"
-                          className="table-inline-input"
-                          value={item.name ?? ''}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'name', e.target.value)
-                          }
-                        />
-                      </td>
-                      <td>
-                        <select
-                          className="table-inline-input"
-                          value={item.role ?? 'enemy'}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'role', e.target.value)
-                          }
-                        >
-                          <option value="player">player</option>
-                          <option value="enemy">enemy</option>
-                          <option value="boss">boss</option>
-                          <option value="relic">relic</option>
-                        </select>
-                      </td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          className="table-inline-input num"
-                          value={Number(item.hp ?? 0)}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'hp', Number(e.target.value))
-                          }
-                        />
-                      </td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          className="table-inline-input num"
-                          value={Number(item.attack ?? 0)}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'attack', Number(e.target.value))
-                          }
-                        />
-                      </td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          step="0.1"
-                          className="table-inline-input num"
-                          value={Number(item.speed ?? 0)}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'speed', Number(e.target.value))
-                          }
-                        />
-                      </td>
-                      <td className="num">
-                        <input
-                          type="number"
-                          className="table-inline-input num"
-                          value={Number(item.heatCost ?? 0)}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'heatCost', Number(e.target.value))
-                          }
-                        />
-                      </td>
-                      <td>
-                        <select
-                          className="table-inline-input"
-                          value={item.rarity ?? 'common'}
-                          onChange={(e) =>
-                            handleEntityField(originalIndex, 'rarity', e.target.value)
-                          }
-                        >
-                          <option value="core">core</option>
-                          <option value="common">common</option>
-                          <option value="rare">rare</option>
-                          <option value="legendary">legendary</option>
-                        </select>
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 2, justifyContent: 'flex-end' }}>
-                          <button
-                            type="button"
-                            className="btn-icon-xs"
-                            title={t('gamedata.duplicateTooltip')}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDuplicateEntity(originalIndex);
-                            }}
-                          >
-                            <CopyIcon size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-icon-xs"
-                            title={t('gamedata.deleteTooltip')}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteEntity(originalIndex);
-                            }}
-                          >
-                            <TrashIcon size={12} />
-                          </button>
-                        </div>
-                      </td>
+            {addingColumn && (
+              <div className="gamedata-add-column-strip">
+                <AddFieldInlineForm
+                  placeholder={t('gamedata.fieldNamePlaceholder')}
+                  submitLabel={t('gamedata.addFieldConfirm')}
+                  cancelLabel={t('kanban.cancel')}
+                  onAdd={handleAddCollectionColumn}
+                  onCancel={() => setAddingColumn(false)}
+                />
+              </div>
+            )}
+
+            {rows.length === 0 ? (
+              <div className="gamedata-empty-state">
+                <p className="muted-text">{t('gamedata.emptyCollectionHint')}</p>
+                <button type="button" className="btn-primary-sm inline-icon-btn" onClick={handleAddEntry}>
+                  <PlusIcon size={13} />
+                  <span>{t('gamedata.newEntity')}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="gamedata-table-wrap">
+                <table className="gamedata-table" data-testid="gamedata-dynamic-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 28 }} aria-label="Expand" />
+                      {columns.map((col) => (
+                        <th key={col.key} className={col.kind === 'number' ? 'num' : undefined}>
+                          <div className={`gamedata-th-inner ${col.kind === 'number' ? 'num' : ''}`}>
+                            <span>{col.key}</span>
+                            {!col.isCoreIdentity && (
+                              <button
+                                type="button"
+                                className="gamedata-col-remove-btn"
+                                title={t('gamedata.removeFieldTooltip', { key: col.key })}
+                                aria-label={t('gamedata.removeFieldTooltip', { key: col.key })}
+                                onClick={() => handleRemoveCollectionColumn(col.key)}
+                              >
+                                <CloseIcon size={10} />
+                              </button>
+                            )}
+                          </div>
+                        </th>
+                      ))}
+                      <th style={{ width: 76 }} />
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {filteredRows.map(({ item, originalIndex }, rowIdx) => {
+                      const isExpanded = Boolean(expandedRowIndices[originalIndex]);
+                      const rowKey =
+                        typeof item.id === 'string' && item.id
+                          ? `${item.id}-${originalIndex}`
+                          : `row-${originalIndex}`;
+                      return (
+                        <React.Fragment key={rowKey}>
+                          <tr
+                            className={rowIdx === selectedIdx ? 'selected' : ''}
+                            onClick={() => setSelectedIdx(rowIdx)}
+                          >
+                            <td>
+                              <button
+                                type="button"
+                                className="btn-icon-xs"
+                                aria-expanded={isExpanded}
+                                title={t('gamedata.expandNestedTooltip')}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleRowExpanded(originalIndex);
+                                }}
+                              >
+                                {isExpanded ? (
+                                  <ChevronDownIcon size={12} />
+                                ) : (
+                                  <ChevronRightIcon size={12} />
+                                )}
+                              </button>
+                            </td>
+                            {columns.map((col) => (
+                              <td
+                                key={col.key}
+                                className={col.kind === 'number' ? 'num' : undefined}
+                              >
+                                {renderCell(item, originalIndex, col)}
+                              </td>
+                            ))}
+                            <td>
+                              <div style={{ display: 'flex', gap: 2, justifyContent: 'flex-end' }}>
+                                <button
+                                  type="button"
+                                  className="btn-icon-xs"
+                                  title={t('gamedata.duplicateTooltip')}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDuplicateEntry(originalIndex);
+                                  }}
+                                >
+                                  <CopyIcon size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-icon-xs"
+                                  title={t('gamedata.deleteTooltip')}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteEntry(originalIndex);
+                                  }}
+                                >
+                                  <TrashIcon size={12} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="gamedata-expanded-row">
+                              <td colSpan={columns.length + 2}>
+                                <div className="gamedata-expanded-drawer" data-testid={`gamedata-row-drawer-${originalIndex}`}>
+                                  <NestedJsonEditor
+                                    value={item}
+                                    path={[originalIndex]}
+                                    depth={1}
+                                    onChangePath={handlePathChange}
+                                    onDeletePath={handlePathDelete}
+                                    t={t}
+                                  />
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </>
-        ) : isPlainConfigObject ? (
+        ) : isPlainConfigObject && parsedData !== null ? (
           <>
             <div className="assets-filter-strip">
               <div>
@@ -527,65 +1281,35 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
               </div>
             </div>
 
-            <div className="config-tuning-grid">
-              {Object.entries(parsedData as Record<string, unknown>).map(([key, val]) => {
-                if (typeof val === 'number') {
-                  const bounds = sliderBoundsForKey(key, val);
-                  return (
-                    <div key={key} className="config-tuning-row">
-                      <div className="config-tuning-head">
-                        <span className="config-tuning-key">{key}</span>
-                        <input
-                          type="number"
-                          step={bounds.step}
-                          className="table-inline-input num"
-                          value={val}
-                          onChange={(e) => handleConfigChange(key, Number(e.target.value))}
-                        />
-                      </div>
-                      <input
-                        type="range"
-                        className="config-slider"
-                        min={bounds.min}
-                        max={bounds.max}
-                        step={bounds.step}
-                        value={val}
-                        onChange={(e) => handleConfigChange(key, Number(e.target.value))}
-                      />
-                    </div>
-                  );
-                }
-
-                if (typeof val === 'boolean') {
-                  return (
-                    <div key={key} className="config-tuning-row">
-                      <div className="config-tuning-head">
-                        <span className="config-tuning-key">{key}</span>
-                        <input
-                          type="checkbox"
-                          checked={val}
-                          onChange={(e) => handleConfigChange(key, e.target.checked)}
-                        />
-                      </div>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div key={key} className="config-tuning-row">
-                    <div className="config-tuning-head">
-                      <span className="config-tuning-key">{key}</span>
-                    </div>
-                    <input
-                      type="text"
-                      className="explorer-search-input"
-                      value={typeof val === 'string' ? val : JSON.stringify(val)}
-                      onChange={(e) => handleConfigChange(key, e.target.value)}
-                    />
-                  </div>
-                );
-              })}
+            <NestedJsonEditor
+              value={parsedData}
+              path={[]}
+              depth={0}
+              onChangePath={handlePathChange}
+              onDeletePath={handlePathDelete}
+              t={t}
+            />
+          </>
+        ) : Array.isArray(parsedData) ? (
+          <>
+            <div className="assets-filter-strip">
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--hub-text-bright)' }}>
+                  {t('gamedata.paramsTitle', { path: activePath })}
+                </div>
+                <div className="muted-text" style={{ fontSize: 12 }}>
+                  {t('gamedata.paramsHint')}
+                </div>
+              </div>
             </div>
+            <NestedJsonEditor
+              value={parsedData}
+              path={[]}
+              depth={0}
+              onChangePath={handlePathChange}
+              onDeletePath={handlePathDelete}
+              t={t}
+            />
           </>
         ) : (
           <div className="empty-tree-msg">{t('gamedata.customJsonHint')}</div>

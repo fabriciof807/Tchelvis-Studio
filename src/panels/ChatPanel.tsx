@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ipc, type FileTreeNode, type PiToolCall } from '../types/ipc';
+import { ipc, type PiToolCall } from '../types/ipc';
 import { useWorkspaceStore, type ChatMessage } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
@@ -19,37 +19,16 @@ import { PiSetupWizard } from '../components/PiSetupWizard';
 import { StudioManualModal } from '../components/StudioManualModal';
 import { ChatMarkdown } from '../components/ChatMarkdown';
 import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+import {
+  collectMentionCandidates,
+  findActiveAtMention,
+  flattenProjectFiles,
+  partitionMentionMatches,
+  type ActiveAtMention,
+  type MentionFileCandidate,
+} from '../utils/workspaceMentions';
 
-export interface ActiveAtMention {
-  start: number;
-  end: number;
-  query: string;
-}
-
-export function flattenProjectFiles(nodes: FileTreeNode[]): FileTreeNode[] {
-  const out: FileTreeNode[] = [];
-  const walk = (list: FileTreeNode[]) => {
-    for (const node of list) {
-      if (node.is_dir) {
-        if (node.children) walk(node.children);
-      } else {
-        out.push(node);
-      }
-    }
-  };
-  walk(nodes);
-  return out;
-}
-
-export function findActiveAtMention(text: string, cursorPos: number): ActiveAtMention | null {
-  const safeCursor = Math.max(0, Math.min(cursorPos, text.length));
-  const before = text.slice(0, safeCursor);
-  const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[1];
-  const start = safeCursor - query.length - 1;
-  return { start, end: safeCursor, query };
-}
+export { findActiveAtMention, flattenProjectFiles, type ActiveAtMention };
 
 function renderProjectFileIcon(relPath: string, size = 12): React.ReactNode {
   const kind = getFileKind(relPath);
@@ -343,7 +322,7 @@ export const ChatPanel: React.FC = memo(() => {
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
 
-  const projectFiles = useMemo(() => flattenProjectFiles(fileTree), [fileTree]);
+  const mentionCandidates = useMemo(() => collectMentionCandidates(fileTree), [fileTree]);
 
   const activeMention = useMemo(() => {
     const found = findActiveAtMention(draft, cursorPos);
@@ -352,25 +331,15 @@ export const ChatPanel: React.FC = memo(() => {
     return found;
   }, [draft, cursorPos, mentionDismissedAt]);
 
-  const mentionMatches = useMemo(() => {
-    if (!activeMention) return [];
-    const q = activeMention.query.trim().toLowerCase();
-    const list = q
-      ? projectFiles.filter(
-          (f) =>
-            f.name.toLowerCase().includes(q) || f.rel_path.toLowerCase().includes(q)
-        )
-      : projectFiles;
-    const sorted = [...list].sort((a, b) => {
-      if (q) {
-        const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1;
-        const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1;
-        if (aStarts !== bStarts) return aStarts - bStarts;
-      }
-      return a.rel_path.localeCompare(b.rel_path);
+  const mentionPartition = useMemo(() => {
+    if (!activeMention) return { tickets: [], otherFiles: [], flat: [] };
+    return partitionMentionMatches(mentionCandidates, activeMention.query, {
+      maxTickets: 8,
+      maxOthers: 8,
     });
-    return sorted.slice(0, 8);
-  }, [activeMention, projectFiles]);
+  }, [activeMention, mentionCandidates]);
+
+  const mentionMatches = mentionPartition.flat;
 
   useEffect(() => {
     setActiveMentionIdx(0);
@@ -396,7 +365,7 @@ export const ChatPanel: React.FC = memo(() => {
   );
 
   const handleSelectMentionFile = useCallback(
-    (file: FileTreeNode) => {
+    (file: Pick<MentionFileCandidate, 'name' | 'rel_path'>) => {
       const mention = activeMention;
       const insertedToken = `@${file.rel_path} `;
       let nextDraft = draft;
@@ -746,10 +715,43 @@ export const ChatPanel: React.FC = memo(() => {
               </div>
             ) : (
               <div className="chat-mention-list">
-                {mentionMatches.map((file, idx) => {
-                  const dirPart = file.rel_path.includes('/')
-                    ? file.rel_path.slice(0, file.rel_path.lastIndexOf('/'))
-                    : '.';
+                {mentionPartition.tickets.length > 0 && (
+                  <div className="mention-group-label" data-testid="chat-mention-tickets-group">
+                    {t('mention.ticketsGroup')}
+                  </div>
+                )}
+                {mentionPartition.tickets.map((file, idx) => (
+                  <button
+                    key={file.rel_path}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeMentionIdx}
+                    className={`chat-mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
+                    onMouseEnter={() => setActiveMentionIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleSelectMentionFile(file);
+                    }}
+                  >
+                    <span className="chat-mention-icon">
+                      {renderProjectFileIcon(file.rel_path, 13)}
+                    </span>
+                    <span className="chat-mention-name">{file.name}</span>
+                    <span className="chat-mention-path" title={file.rel_path}>
+                      {file.dirLabel}
+                    </span>
+                    <span className="chat-mention-lang">
+                      {file.featureName ? file.featureName : 'ticket'}
+                    </span>
+                  </button>
+                ))}
+                {mentionPartition.otherFiles.length > 0 && (
+                  <div className="mention-group-label" data-testid="chat-mention-others-group">
+                    {t('mention.projectFilesGroup')}
+                  </div>
+                )}
+                {mentionPartition.otherFiles.map((file, relIdx) => {
+                  const idx = mentionPartition.tickets.length + relIdx;
                   return (
                     <button
                       key={file.rel_path}
@@ -768,7 +770,7 @@ export const ChatPanel: React.FC = memo(() => {
                       </span>
                       <span className="chat-mention-name">{file.name}</span>
                       <span className="chat-mention-path" title={file.rel_path}>
-                        {dirPart}
+                        {file.dirLabel}
                       </span>
                       <span className="chat-mention-lang">{getLanguageLabel(file.rel_path)}</span>
                     </button>

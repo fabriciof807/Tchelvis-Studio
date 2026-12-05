@@ -1013,6 +1013,18 @@ const mockFiles = new Map<string, string>([
     `# Inbox de Brainstorm\n\n- Ideia: barra de calor curva que muda para laranja acima de 80%.\n- Testar [[mecanica-inexistente]] para criar nota.\n`,
   ],
   [
+    'tickets/ticket-01-thermal-dash.md',
+    `---\ntitle: Dash Térmico sem Clipping em Quinas\npriority: high\ntags: [gameplay, physics, dash]\n---\n\n# Dash Térmico sem Clipping em Quinas\n\nGarantir que o dash térmico use colisão swept AABB para evitar atravessar pilares de basalto em velocidade máxima.\n\n## Critérios de Aceite\n- Manter custo térmico configurável em \`data/heat-config.json\`\n- Zero penetração em quinas a 60 FPS\n`,
+  ],
+  [
+    'tickets/ticket-02-heat-hud.md',
+    `---\ntitle: Feedback Visual de Superaquecimento no HUD\npriority: medium\ntags: [ui, hud, thermal]\n---\n\n# Feedback Visual de Superaquecimento no HUD\n\nExibir pulso âmbar quando o calor ultrapassar 80% e indicador claro de cooldown.\n`,
+  ],
+  [
+    '.loops/combat-arena/ticket-03-boss-phases.md',
+    `---\ntitle: Fases da Sentinela de Obsidiana\npriority: urgent\ntags: [boss, combat, balance]\n---\n\n# Fases da Sentinela de Obsidiana\n\nImplementar transição para Fase 2 aos 50% de HP com ataque sísmico telegráfico e ajuste de stats em \`data/entities.json\`.\n`,
+  ],
+  [
     'data/entities.json',
     JSON.stringify(
       [

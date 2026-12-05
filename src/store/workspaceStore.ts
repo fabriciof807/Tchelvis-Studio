@@ -33,6 +33,18 @@ import {
   type LoopModelPrefs,
 } from '../utils/loopModelCatalog';
 import {
+  buildBalanceUpsertPlanFromChat,
+  ensureDescriptionEndsWithLinkedRefs,
+  extractKanbanCardFromTicket,
+  hasExplicitBalanceJsonIntent,
+  hasExplicitKanbanCardIntent,
+  mergeGameDataPayload,
+  referencesConversationHistory,
+  slugifyJsonFilePath,
+  type JsonValue,
+} from '../utils/gameDataHelpers';
+import { isTicketFilePath } from '../utils/workspaceMentions';
+import {
   DEFAULT_LOCAL_LLM_URLS,
   ipc,
   MCP_PRESET_TEMPLATES,
@@ -2107,7 +2119,28 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       latestLoop: latestRun,
       openTabs: [...state.openTabs],
     };
-    const studioManualPrompt = buildStudioManualSystemPrompt(manualCtx);
+    const priorSessionMessages = state.chatMessages.map((m) => ({
+      role: m.role,
+      text: m.text,
+    }));
+    const existingJsonPaths = Array.from(allProjectPaths).filter((p) =>
+      p.toLowerCase().endsWith('.json')
+    );
+
+    const sessionHistoryDigest =
+      (referencesConversationHistory(trimmed) || hasExplicitBalanceJsonIntent(trimmed)) &&
+      priorSessionMessages.length > 0
+        ? [
+            '',
+            '[Current Chat Session History — for consolidating agreed values if explicitly requested]:',
+            ...priorSessionMessages
+              .filter((m) => m.role === 'user' || m.role === 'assistant')
+              .slice(-16)
+              .map((m) => `${m.role}: ${m.text.slice(0, 600)}`),
+          ].join('\n')
+        : '';
+
+    const studioManualPrompt = `${buildStudioManualSystemPrompt(manualCtx)}${sessionHistoryDigest}`;
 
     const envelope: AmbientEnvelope = {
       user_message: trimmed,
@@ -2678,6 +2711,120 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       return;
     }
 
+    const applyGameDataUpsert = async (args: {
+      path?: string;
+      mode?: 'create' | 'replace' | 'merge' | 'append';
+      data: JsonValue;
+      open_editor?: boolean;
+    }): Promise<{ path: string; mode: string; data: JsonValue }> => {
+      const targetPath = slugifyJsonFilePath(args.path || 'data/custom-balance.json');
+      const mode = args.mode || 'create';
+      let existingData: JsonValue | null = null;
+      if (mode === 'merge' || mode === 'append') {
+        try {
+          const existingFile = await ipc.readMarkdownFile(targetPath);
+          existingData = JSON.parse(existingFile.content) as JsonValue;
+        } catch {
+          existingData = null;
+        }
+      }
+      const finalData = mergeGameDataPayload(existingData, args.data, mode);
+      const serialized = JSON.stringify(finalData, null, 2);
+      await ipc.writeMarkdownFile(targetPath, serialized);
+      await get().refreshFileTree().catch(() => {});
+      get().bumpDataVersion();
+      if (args.open_editor !== false) {
+        const fileName = targetPath.split('/').pop() ?? targetPath;
+        get().requestOpenPanel('gamedata', fileName, { relPath: targetPath });
+      }
+      return { path: targetPath, mode, data: finalData };
+    };
+
+    // Explicit `/balance` or `/gamedata` slash command shortcut
+    if (/^\/(?:balance|gamedata|entityjson)\b/i.test(trimmed)) {
+      const plan = buildBalanceUpsertPlanFromChat(
+        trimmed,
+        priorSessionMessages,
+        referencedFiles,
+        existingJsonPaths
+      );
+      const callId = `hub-gamedata-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      if (!plan) {
+        set((s) => ({
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          chatMessages: [
+            ...s.chatMessages,
+            {
+              id: `gamedata-empty-${Date.now()}`,
+              role: 'assistant',
+              text:
+                s.locale === 'pt-BR'
+                  ? 'Não encontrei atributos numéricos/chave-valor para converter. Exemplo: `/balance hp 5, mana 10, vel 7` ou peça após discutir os valores na conversa.'
+                  : 'No key/value attributes found to convert. Example: `/balance hp 5, mana 10, vel 7` or ask after discussing values in this session.',
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }));
+        return;
+      }
+      try {
+        const saved = await applyGameDataUpsert({
+          path: plan.path,
+          mode: plan.mode,
+          data: plan.data,
+          open_editor: true,
+        });
+        const toolCall: PiToolCall = {
+          id: callId,
+          name: 'gamedata_upsert',
+          arguments_json: JSON.stringify(
+            { path: plan.path, mode: plan.mode, used_session_history: plan.usedSessionHistory },
+            null,
+            2
+          ),
+          result_json: JSON.stringify(saved, null, 2),
+          status: 'completed',
+        };
+        set((s) => ({
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          chatMessages: [
+            ...s.chatMessages,
+            {
+              id: `gamedata-ok-${Date.now()}`,
+              role: 'assistant',
+              text:
+                s.locale === 'pt-BR'
+                  ? `Arquivo \`${saved.path}\` salvo${plan.usedSessionHistory ? ' (consolidado do histórico da conversa)' : ''} e aberto no **Entity & Balance Editor**.`
+                  : `Saved \`${saved.path}\`${plan.usedSessionHistory ? ' (consolidated from session history)' : ''} and opened it in **Entity & Balance Editor**.`,
+              timestamp: new Date().toISOString(),
+              tool_calls: [toolCall],
+            },
+          ],
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        set((s) => ({
+          isSendingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          chatMessages: [
+            ...s.chatMessages,
+            {
+              id: `gamedata-err-${Date.now()}`,
+              role: 'system',
+              text: `Erro ao salvar JSON de balanceamento: ${msg}`,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }));
+      }
+      return;
+    }
+
     const executeHubActionsFromReply = async (replyText: string): Promise<PiToolCall[]> => {
       const hubActions = parseHubActionBlocks(replyText || '');
       const extraToolCalls: PiToolCall[] = [];
@@ -2694,20 +2841,36 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                     ? act.card
                     : act) as Record<string, unknown>,
                 ];
+          const ticketRefsFromPrompt = referencedFiles.filter((f) => isTicketFilePath(f));
           for (const rawCard of rawCards) {
             const cardTitle = typeof rawCard.title === 'string' ? rawCard.title.trim() : '';
             if (!cardTitle) continue;
+            const explicitLinked = Array.isArray(rawCard.linked_files)
+              ? rawCard.linked_files.filter((f): f is string => typeof f === 'string' && Boolean(f.trim()))
+              : [];
+            const mergedLinked = Array.from(
+              new Set(
+                explicitLinked.length > 0
+                  ? [...explicitLinked, ...ticketRefsFromPrompt]
+                  : ticketRefsFromPrompt.length > 0
+                    ? ticketRefsFromPrompt
+                    : referencedFiles
+              )
+            );
+            const rawDesc = typeof rawCard.description === 'string' ? rawCard.description : '';
+            const finalDesc =
+              mergedLinked.length > 0
+                ? ensureDescriptionEndsWithLinkedRefs(rawDesc, mergedLinked)
+                : rawDesc;
             const reqPayload = {
               title: cardTitle,
-              description: typeof rawCard.description === 'string' ? rawCard.description : '',
+              description: finalDesc,
               column_id: typeof rawCard.column_id === 'string' ? rawCard.column_id : 'todo',
               priority: typeof rawCard.priority === 'string' ? rawCard.priority : 'medium',
               labels: Array.isArray(rawCard.labels)
                 ? rawCard.labels.filter((l): l is string => typeof l === 'string')
                 : [],
-              linked_files: Array.isArray(rawCard.linked_files)
-                ? rawCard.linked_files.filter((f): f is string => typeof f === 'string')
-                : [],
+              linked_files: mergedLinked,
             };
             const callId = `hub-kanban-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
             try {
@@ -2725,6 +2888,43 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
                 id: callId,
                 name: 'create_kanban_card',
                 arguments_json: JSON.stringify(reqPayload, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        } else if (actionType === 'gamedata_upsert') {
+          const targetPath = typeof act.path === 'string' && act.path.trim()
+            ? act.path.trim()
+            : 'data/custom-balance.json';
+          const rawMode = typeof act.mode === 'string' ? act.mode.trim().toLowerCase() : 'create';
+          const mode: 'create' | 'replace' | 'merge' | 'append' =
+            rawMode === 'replace' || rawMode === 'merge' || rawMode === 'append'
+              ? rawMode
+              : 'create';
+          const openEditor = typeof act.open_editor === 'boolean' ? act.open_editor : true;
+          const payloadData = act.data as JsonValue | undefined;
+          if (payloadData !== undefined && payloadData !== null && typeof payloadData === 'object') {
+            const callId = `hub-gamedata-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const saved = await applyGameDataUpsert({
+                path: targetPath,
+                mode,
+                data: payloadData,
+                open_editor: openEditor,
+              });
+              extraToolCalls.push({
+                id: callId,
+                name: 'gamedata_upsert',
+                arguments_json: JSON.stringify({ path: saved.path, mode: saved.mode }, null, 2),
+                result_json: JSON.stringify(saved.data, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'gamedata_upsert',
+                arguments_json: JSON.stringify({ path: targetPath, mode }, null, 2),
                 result_json: err instanceof Error ? err.message : String(err),
                 status: 'error',
               });
@@ -2953,12 +3153,19 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
               typeof act.title === 'string' && act.title.trim()
                 ? act.title.trim()
                 : panelType.charAt(0).toUpperCase() + panelType.slice(1);
-            get().requestOpenPanel(panelType, title, {});
+            const panelRelPath =
+              typeof act.relPath === 'string' && act.relPath.trim()
+                ? act.relPath.trim()
+                : typeof act.path === 'string' && act.path.trim()
+                  ? act.path.trim()
+                  : undefined;
+            const panelParams = panelRelPath ? { relPath: panelRelPath } : {};
+            get().requestOpenPanel(panelType, title, panelParams);
             extraToolCalls.push({
               id: `hub-panel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               name: 'open_panel',
-              arguments_json: JSON.stringify({ panel: panelType, title }, null, 2),
-              result_json: JSON.stringify({ opened: panelType }),
+              arguments_json: JSON.stringify({ panel: panelType, title, ...panelParams }, null, 2),
+              result_json: JSON.stringify({ opened: panelType, ...panelParams }),
               status: 'completed',
             });
           }
@@ -3179,8 +3386,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       try {
         const recentHistory = get()
           .chatMessages.filter((m) => m.role === 'user' || m.role === 'assistant')
-          .slice(-12)
+          .slice(-24)
           .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.text }));
+        // Inject text contents of @referenced files (tickets, JSONs, docs) into the latest user turn for Local LLM
+        if (referencedFiles.length > 0 && recentHistory.length > 0) {
+          const excerpts: string[] = [];
+          for (const rel of referencedFiles.slice(0, 3)) {
+            if (/\.(png|jpg|jpeg|webp|gif|glb|gltf|mp4|wav|mp3)$/i.test(rel)) continue;
+            try {
+              const filePayload = await ipc.readMarkdownFile(rel);
+              const snippet = filePayload.content.slice(0, 6000);
+              excerpts.push(`--- @${rel} ---\n${snippet}`);
+            } catch {
+              // Ignore unreadable file
+            }
+          }
+          if (excerpts.length > 0) {
+            const lastIdx = recentHistory.length - 1;
+            recentHistory[lastIdx] = {
+              ...recentHistory[lastIdx],
+              content: `${recentHistory[lastIdx].content}\n\n[Referenced Workspace Files]\n${excerpts.join('\n\n')}`,
+            };
+          }
+        }
         const baseUrl =
           localCfg.baseUrls[localCfg.provider] || DEFAULT_LOCAL_LLM_URLS[localCfg.provider];
         const res = await ipc.localLlmChat({
@@ -3249,12 +3477,105 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     try {
       const ack = await ipc.piSendMessage(envelope);
       const extraToolCalls = await executeHubActionsFromReply(ack.reply_text || '');
+      let finalReplyText = ack.reply_text;
+
+      // Offline / web-preview fallback: execute explicit Chat -> Kanban (@ticket) or explicit Chat -> Balance JSON intents
+      const isOfflineAck = ack.mode === 'offline_fallback' || ack.mode === 'offline';
+      if (isOfflineAck && extraToolCalls.length === 0) {
+        const ticketOrDocRefs = referencedFiles.filter(
+          (f) => isTicketFilePath(f) || /\.(md|markdown|txt)$/i.test(f)
+        );
+        if (ticketOrDocRefs.length > 0 && hasExplicitKanbanCardIntent(trimmed)) {
+          const boardColumns = get().kanbanBoard?.columns ?? [];
+          const createdTitles: string[] = [];
+          for (const refPath of ticketOrDocRefs) {
+            const callId = `hub-kanban-ticket-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const payload = await ipc.readMarkdownFile(refPath);
+              const extraLinked = referencedFiles.filter((f) => f !== refPath);
+              const draftCard = extractKanbanCardFromTicket(
+                refPath,
+                payload.content,
+                trimmed,
+                boardColumns,
+                extraLinked
+              );
+              const created = await ipc.kanbanCreateCard(draftCard);
+              createdTitles.push(`**${created.title}** (\`${refPath}\`)`);
+              extraToolCalls.push({
+                id: callId,
+                name: 'create_kanban_card',
+                arguments_json: JSON.stringify(draftCard, null, 2),
+                result_json: JSON.stringify(created, null, 2),
+                status: 'completed',
+              });
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'create_kanban_card',
+                arguments_json: JSON.stringify({ ticket: refPath }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+          if (createdTitles.length > 0) {
+            await get().refreshKanbanBoard().catch(() => {});
+            get().requestOpenPanel('kanban', 'Kanban', {});
+            finalReplyText =
+              get().locale === 'pt-BR'
+                ? `Card criado no Kanban a partir do ticket: ${createdTitles.join(', ')}. O link \`@ticket\` foi adicionado ao final da descrição e vinculado ao card.`
+                : `Created Kanban card from ticket: ${createdTitles.join(', ')}. The \`@ticket\` link was appended to the end of the description and attached to the card.`;
+          }
+        } else if (hasExplicitBalanceJsonIntent(trimmed)) {
+          const plan = buildBalanceUpsertPlanFromChat(
+            trimmed,
+            priorSessionMessages,
+            referencedFiles,
+            existingJsonPaths
+          );
+          if (plan) {
+            const callId = `hub-gamedata-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            try {
+              const saved = await applyGameDataUpsert({
+                path: plan.path,
+                mode: plan.mode,
+                data: plan.data,
+                open_editor: true,
+              });
+              extraToolCalls.push({
+                id: callId,
+                name: 'gamedata_upsert',
+                arguments_json: JSON.stringify(
+                  { path: saved.path, mode: saved.mode, used_session_history: plan.usedSessionHistory },
+                  null,
+                  2
+                ),
+                result_json: JSON.stringify(saved.data, null, 2),
+                status: 'completed',
+              });
+              finalReplyText =
+                get().locale === 'pt-BR'
+                  ? `Arquivo \`${saved.path}\` gerado${plan.usedSessionHistory ? ' com os valores consolidados da conversa' : ''} e aberto no **Entity & Balance Editor**.`
+                  : `Generated \`${saved.path}\`${plan.usedSessionHistory ? ' from consolidated session values' : ''} and opened it in **Entity & Balance Editor**.`;
+            } catch (err) {
+              extraToolCalls.push({
+                id: callId,
+                name: 'gamedata_upsert',
+                arguments_json: JSON.stringify({ path: plan.path, mode: plan.mode }, null, 2),
+                result_json: err instanceof Error ? err.message : String(err),
+                status: 'error',
+              });
+            }
+          }
+        }
+      }
 
       const combinedToolCalls = [...(ack.tool_calls ?? []), ...extraToolCalls];
       const assistantMsg: ChatMessage = {
         id: ack.turn_id,
         role: 'assistant',
-        text: ack.reply_text,
+        text: finalReplyText,
         timestamp: new Date().toISOString(),
         mode: ack.mode,
         tool_calls: combinedToolCalls,

@@ -7,16 +7,40 @@ import { useI18n } from '../i18n/useI18n';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
+  BoxIcon,
   CloseIcon,
+  CodeIcon,
+  FileTextIcon,
+  ImageIcon,
+  PaperclipIcon,
   PlusIcon,
   RefreshIcon,
+  SlidersIcon,
   TrashIcon,
 } from '../components/Icons';
+import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+import {
+  collectMentionCandidates,
+  extractValidAtMentions,
+  findActiveAtMention,
+  isTicketFilePath,
+  partitionMentionMatches,
+  type MentionFileCandidate,
+} from '../utils/workspaceMentions';
 
 const PRIORITIES: KanbanPriority[] = ['low', 'medium', 'high', 'urgent'];
 const EMPTY_CARDS: KanbanCard[] = [];
 
 type TranslateFn = ReturnType<typeof useI18n>['t'];
+
+function renderFileKindIcon(relPath: string, size = 12): React.ReactNode {
+  const kind = getFileKind(relPath);
+  if (kind === 'image') return <ImageIcon size={size} />;
+  if (kind === 'model3d') return <BoxIcon size={size} />;
+  if (kind === 'data') return <SlidersIcon size={size} />;
+  if (kind === 'code') return <CodeIcon size={size} />;
+  return <FileTextIcon size={size} />;
+}
 
 interface KanbanCardItemProps {
   card: KanbanCard;
@@ -28,12 +52,16 @@ interface KanbanCardItemProps {
   editDescription: string;
   editPriority: string;
   editLabels: string;
+  editLinkedFiles: string[];
+  mentionCandidates: MentionFileCandidate[];
   busy: boolean;
   t: TranslateFn;
   onEditTitleChange: (val: string) => void;
   onEditDescriptionChange: (val: string) => void;
   onEditPriorityChange: (val: string) => void;
   onEditLabelsChange: (val: string) => void;
+  onEditLinkedFilesChange: (files: string[]) => void;
+  onOpenProjectFile: (relPath: string) => void;
   onStartEdit: (card: KanbanCard) => void;
   onSaveEdit: (e: React.FormEvent) => void;
   onCancelEdit: () => void;
@@ -54,12 +82,16 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
   editDescription,
   editPriority,
   editLabels,
+  editLinkedFiles,
+  mentionCandidates,
   busy,
   t,
   onEditTitleChange,
   onEditDescriptionChange,
   onEditPriorityChange,
   onEditLabelsChange,
+  onEditLinkedFilesChange,
+  onOpenProjectFile,
   onStartEdit,
   onSaveEdit,
   onCancelEdit,
@@ -69,6 +101,131 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
   onDragStartCard,
   onDragEndCard,
 }) => {
+  const descRef = useRef<HTMLTextAreaElement | null>(null);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [activeMentionIdx, setActiveMentionIdx] = useState(0);
+
+  const activeMention = useMemo(() => {
+    if (!isEditing) return null;
+    const found = findActiveAtMention(editDescription, cursorPos);
+    if (!found) return null;
+    if (mentionDismissedAt === found.start) return null;
+    return found;
+  }, [isEditing, editDescription, cursorPos, mentionDismissedAt]);
+
+  const mentionPartition = useMemo(() => {
+    if (!activeMention) return { tickets: [], otherFiles: [], flat: [] };
+    return partitionMentionMatches(mentionCandidates, activeMention.query, {
+      maxTickets: 8,
+      maxOthers: 8,
+    });
+  }, [activeMention, mentionCandidates]);
+
+  const mentionMatches = mentionPartition.flat;
+
+  useEffect(() => {
+    setActiveMentionIdx(0);
+  }, [activeMention?.query, activeMention?.start]);
+
+  const handleSelectMention = useCallback(
+    (file: MentionFileCandidate) => {
+      const inserted = `@${file.rel_path} `;
+      let nextText = editDescription;
+      let nextCaret = editDescription.length;
+      if (activeMention) {
+        nextText =
+          editDescription.slice(0, activeMention.start) +
+          inserted +
+          editDescription.slice(activeMention.end);
+        nextCaret = activeMention.start + inserted.length;
+      } else {
+        const needsSpace = editDescription.length > 0 && !/\s$/.test(editDescription);
+        nextText = `${editDescription}${needsSpace ? ' ' : ''}${inserted}`;
+        nextCaret = nextText.length;
+      }
+      onEditDescriptionChange(nextText);
+      setCursorPos(nextCaret);
+      setMentionDismissedAt(null);
+
+      if (!editLinkedFiles.includes(file.rel_path)) {
+        onEditLinkedFilesChange([...editLinkedFiles, file.rel_path]);
+      }
+
+      window.setTimeout(() => {
+        const ta = descRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextCaret, nextCaret);
+        }
+      }, 0);
+    },
+    [
+      activeMention,
+      editDescription,
+      editLinkedFiles,
+      onEditDescriptionChange,
+      onEditLinkedFilesChange,
+    ]
+  );
+
+  const handleTriggerAttachAt = useCallback(() => {
+    const ta = descRef.current;
+    const pos = ta?.selectionStart ?? editDescription.length;
+    const before = editDescription.slice(0, pos);
+    const after = editDescription.slice(pos);
+    const needsSpace = before.length > 0 && !/\s$/.test(before);
+    const prefix = needsSpace ? ' @' : '@';
+    const nextText = `${before}${prefix}${after}`;
+    const nextCaret = pos + prefix.length;
+    onEditDescriptionChange(nextText);
+    setCursorPos(nextCaret);
+    setMentionDismissedAt(null);
+    window.setTimeout(() => {
+      const el = descRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    }, 0);
+  }, [editDescription, onEditDescriptionChange]);
+
+  const handleRemoveLinkedFile = useCallback(
+    (relPath: string) => {
+      onEditLinkedFilesChange(editLinkedFiles.filter((p) => p !== relPath));
+    },
+    [editLinkedFiles, onEditLinkedFilesChange]
+  );
+
+  const handleDescKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (activeMention && mentionMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveMentionIdx((idx) => (idx + 1) % mentionMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveMentionIdx((idx) => (idx - 1 + mentionMatches.length) % mentionMatches.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const chosen = mentionMatches[activeMentionIdx] ?? mentionMatches[0];
+        if (chosen) handleSelectMention(chosen);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionDismissedAt(activeMention.start);
+        return;
+      }
+    } else if (activeMention && e.key === 'Escape') {
+      e.preventDefault();
+      setMentionDismissedAt(activeMention.start);
+    }
+  };
+
   if (isEditing) {
     return (
       <form
@@ -83,13 +240,153 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
           placeholder={t('kanban.cardTitle')}
           required
         />
-        <textarea
-          className="loop-textarea"
-          rows={3}
-          value={editDescription}
-          onChange={(e) => onEditDescriptionChange(e.target.value)}
-          placeholder={t('kanban.cardDescription')}
-        />
+        <div className="kanban-desc-editor-wrap">
+          <textarea
+            ref={descRef}
+            className="loop-textarea"
+            data-testid="kanban-edit-description"
+            rows={4}
+            value={editDescription}
+            onChange={(e) => {
+              onEditDescriptionChange(e.target.value);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setMentionDismissedAt(null);
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? editDescription.length)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? editDescription.length)}
+            onKeyDown={handleDescKeyDown}
+            placeholder={t('kanban.cardDescriptionMentionPlaceholder')}
+          />
+
+          {activeMention && (
+            <div
+              className="kanban-mention-popover"
+              role="listbox"
+              aria-label={t('kanban.mentionAria')}
+              data-testid="kanban-mention-popover"
+            >
+              <div className="chat-mention-header">
+                <span>{t('kanban.mentionTitle')}</span>
+                <span className="muted-text">↑↓ · Enter · Esc</span>
+              </div>
+              {mentionMatches.length === 0 ? (
+                <div className="chat-mention-empty">
+                  {t('chat.mentionEmpty', { query: activeMention.query })}
+                </div>
+              ) : (
+                <div className="chat-mention-list">
+                  {mentionPartition.tickets.length > 0 && (
+                    <div className="mention-group-label" data-testid="kanban-mention-tickets-group">
+                      {t('mention.ticketsGroup')}
+                    </div>
+                  )}
+                  {mentionPartition.tickets.map((file, idx) => (
+                    <button
+                      key={file.rel_path}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeMentionIdx}
+                      className={`chat-mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
+                      onMouseEnter={() => setActiveMentionIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        handleSelectMention(file);
+                      }}
+                    >
+                      <span className="chat-mention-icon">
+                        {renderFileKindIcon(file.rel_path, 12)}
+                      </span>
+                      <span className="chat-mention-name">{file.name}</span>
+                      <span className="chat-mention-path" title={file.rel_path}>
+                        {file.dirLabel}
+                      </span>
+                      <span className="chat-mention-lang">
+                        {file.featureName ? file.featureName : 'ticket'}
+                      </span>
+                    </button>
+                  ))}
+
+                  {mentionPartition.otherFiles.length > 0 && (
+                    <div className="mention-group-label" data-testid="kanban-mention-others-group">
+                      {t('mention.projectFilesGroup')}
+                    </div>
+                  )}
+                  {mentionPartition.otherFiles.map((file, relIdx) => {
+                    const idx = mentionPartition.tickets.length + relIdx;
+                    return (
+                      <button
+                        key={file.rel_path}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === activeMentionIdx}
+                        className={`chat-mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
+                        onMouseEnter={() => setActiveMentionIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectMention(file);
+                        }}
+                      >
+                        <span className="chat-mention-icon">
+                          {renderFileKindIcon(file.rel_path, 12)}
+                        </span>
+                        <span className="chat-mention-name">{file.name}</span>
+                        <span className="chat-mention-path" title={file.rel_path}>
+                          {file.dirLabel}
+                        </span>
+                        <span className="chat-mention-lang">{getLanguageLabel(file.rel_path)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="kanban-edit-files-section">
+          <div className="kanban-edit-files-header">
+            <span className="muted-text" style={{ fontSize: 11 }}>
+              {t('kanban.linkedFilesLabel')}
+            </span>
+            <button
+              type="button"
+              className="btn-ghost-xs inline-icon-btn"
+              data-testid="kanban-attach-file-btn"
+              onClick={handleTriggerAttachAt}
+              title={t('kanban.attachFileTooltip')}
+            >
+              <PaperclipIcon size={11} />
+              <span>{t('kanban.attachFileBtn')}</span>
+            </button>
+          </div>
+          {editLinkedFiles.length > 0 && (
+            <div className="kanban-card-files editing">
+              {editLinkedFiles.map((relPath) => {
+                const shortName = relPath.split('/').pop() ?? relPath;
+                const isTicket = isTicketFilePath(relPath);
+                return (
+                  <span
+                    key={relPath}
+                    className={`kanban-file-chip editable ${isTicket ? 'is-ticket' : ''}`}
+                    title={relPath}
+                  >
+                    {renderFileKindIcon(relPath, 11)}
+                    <span className="truncate-text">{shortName}</span>
+                    <button
+                      type="button"
+                      className="chip-remove"
+                      onClick={() => handleRemoveLinkedFile(relPath)}
+                      aria-label={t('kanban.removeFileTooltip', { path: relPath })}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         <div className="kanban-edit-row">
           <select
             className="select-sm"
@@ -117,7 +414,14 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
           <button
             type="button"
             className="btn-ghost-sm"
-            onClick={() => onSendToLoop(card)}
+            onClick={() =>
+              onSendToLoop({
+                ...card,
+                title: editTitle.trim() || card.title,
+                description: editDescription,
+                linked_files: editLinkedFiles,
+              })
+            }
           >
             {t('kanban.sendToLoop')}
           </button>
@@ -192,6 +496,33 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
       {card.description && (
         <div className="kanban-card-desc">{card.description}</div>
       )}
+      {card.linked_files && card.linked_files.length > 0 && (
+        <div
+          className="kanban-card-files"
+          onClick={(e) => e.stopPropagation()}
+          data-testid={`kanban-card-files-${card.id}`}
+        >
+          {card.linked_files.map((relPath) => {
+            const shortName = relPath.split('/').pop() ?? relPath;
+            const isTicket = isTicketFilePath(relPath);
+            return (
+              <button
+                key={relPath}
+                type="button"
+                className={`kanban-file-chip ${isTicket ? 'is-ticket' : ''}`}
+                title={t('chat.openFileTooltip', { path: relPath })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenProjectFile(relPath);
+                }}
+              >
+                {renderFileKindIcon(relPath, 11)}
+                <span className="truncate-text">{shortName}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
       {card.labels.length > 0 && (
         <div className="kanban-card-labels">
           {card.labels.map((label) => (
@@ -219,6 +550,8 @@ interface KanbanColumnViewProps {
   editDescription: string;
   editPriority: string;
   editLabels: string;
+  editLinkedFiles: string[];
+  mentionCandidates: MentionFileCandidate[];
   busy: boolean;
   canDeleteColumn: boolean;
   t: TranslateFn;
@@ -231,6 +564,8 @@ interface KanbanColumnViewProps {
   onEditDescriptionChange: (val: string) => void;
   onEditPriorityChange: (val: string) => void;
   onEditLabelsChange: (val: string) => void;
+  onEditLinkedFilesChange: (files: string[]) => void;
+  onOpenProjectFile: (relPath: string) => void;
   onStartEdit: (card: KanbanCard) => void;
   onSaveEdit: (e: React.FormEvent) => void;
   onCancelEdit: () => void;
@@ -253,6 +588,8 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   editDescription,
   editPriority,
   editLabels,
+  editLinkedFiles,
+  mentionCandidates,
   busy,
   canDeleteColumn,
   t,
@@ -265,6 +602,8 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   onEditDescriptionChange,
   onEditPriorityChange,
   onEditLabelsChange,
+  onEditLinkedFilesChange,
+  onOpenProjectFile,
   onStartEdit,
   onSaveEdit,
   onCancelEdit,
@@ -362,12 +701,16 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
               editDescription={isEditing ? editDescription : ''}
               editPriority={isEditing ? editPriority : 'medium'}
               editLabels={isEditing ? editLabels : ''}
+              editLinkedFiles={isEditing ? editLinkedFiles : []}
+              mentionCandidates={mentionCandidates}
               busy={busy}
               t={t}
               onEditTitleChange={onEditTitleChange}
               onEditDescriptionChange={onEditDescriptionChange}
               onEditPriorityChange={onEditPriorityChange}
               onEditLabelsChange={onEditLabelsChange}
+              onEditLinkedFilesChange={onEditLinkedFilesChange}
+              onOpenProjectFile={onOpenProjectFile}
               onStartEdit={onStartEdit}
               onSaveEdit={onSaveEdit}
               onCancelEdit={onCancelEdit}
@@ -389,8 +732,10 @@ KanbanColumnView.displayName = 'KanbanColumnView';
 export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   const { t } = useI18n();
   const kanbanBoard = useWorkspaceStore((s) => s.kanbanBoard);
+  const fileTree = useWorkspaceStore((s) => s.fileTree);
   const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
@@ -402,6 +747,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   const [editDescription, setEditDescription] = useState('');
   const [editPriority, setEditPriority] = useState<string>('medium');
   const [editLabels, setEditLabels] = useState('');
+  const [editLinkedFiles, setEditLinkedFiles] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [addingColumn, setAddingColumn] = useState(false);
@@ -409,6 +755,12 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   const [columnToDelete, setColumnToDelete] = useState<KanbanColumn | null>(null);
   const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
   const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
+
+  const mentionCandidates = useMemo(() => collectMentionCandidates(fileTree), [fileTree]);
+  const validProjectPaths = useMemo(
+    () => new Set(mentionCandidates.map((c) => c.rel_path)),
+    [mentionCandidates]
+  );
 
   useEffect(() => {
     if (!columnToDelete) return;
@@ -446,7 +798,8 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
       const inTitle = card.title.toLowerCase().includes(q);
       const inDesc = card.description.toLowerCase().includes(q);
       const inLabels = card.labels.some((l) => l.toLowerCase().includes(q));
-      return inTitle || inDesc || inLabels;
+      const inFiles = (card.linked_files ?? []).some((f) => f.toLowerCase().includes(q));
+      return inTitle || inDesc || inLabels || inFiles;
     });
   }, [cards, searchQuery, priorityFilter]);
 
@@ -466,18 +819,38 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     return map;
   }, [columns, filteredCards]);
 
+  const handleOpenProjectFile = useCallback(
+    (relPath: string) => {
+      const name = relPath.split('/').pop() ?? relPath;
+      setSelectedExplorerPath(relPath);
+      const kind = getFileKind(relPath);
+      if (kind === 'image' || kind === 'model3d') {
+        const mediaKind = getMediaKind(relPath) ?? 'image';
+        requestOpenPanel('media', name, { relPath, mediaKind });
+      } else if (kind === 'data') {
+        requestOpenPanel('gamedata', name, { relPath });
+      } else if (kind === 'code') {
+        requestOpenPanel('code', name, { relPath });
+      } else {
+        requestOpenPanel('markdown', name, { relPath });
+      }
+    },
+    [requestOpenPanel, setSelectedExplorerPath]
+  );
+
   const handleQuickAdd = useCallback(async (columnId: string, raw: string): Promise<boolean> => {
     if (!raw || busy) return false;
     setBusy(true);
     setError(null);
     try {
+      const mentionedInTitle = extractValidAtMentions(raw, validProjectPaths);
       await ipc.kanbanCreateCard({
         title: raw,
         description: '',
         column_id: columnId,
         priority: 'medium',
         labels: [],
-        linked_files: [],
+        linked_files: mentionedInTitle,
       });
       await refreshKanbanBoard();
       return true;
@@ -487,7 +860,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     } finally {
       setBusy(false);
     }
-  }, [busy, refreshKanbanBoard]);
+  }, [busy, validProjectPaths, refreshKanbanBoard]);
 
   const handleMoveCard = useCallback(async (cardId: string, targetColumnId: string) => {
     setError(null);
@@ -509,6 +882,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     setEditDescription(card.description);
     setEditPriority(card.priority || 'medium');
     setEditLabels(card.labels.join(', '));
+    setEditLinkedFiles(card.linked_files ? [...card.linked_files] : []);
   }, []);
 
   const handleCancelEdit = useCallback(() => {
@@ -525,12 +899,15 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
         .split(',')
         .map((l) => l.trim())
         .filter(Boolean);
+      const mentionedPaths = extractValidAtMentions(editDescription, validProjectPaths);
+      const mergedLinkedFiles = Array.from(new Set([...editLinkedFiles, ...mentionedPaths]));
       await ipc.kanbanUpdateCard({
         id: editingCardId,
         title: editTitle.trim(),
         description: editDescription,
         priority: editPriority,
         labels,
+        linked_files: mergedLinkedFiles,
       });
       setEditingCardId(null);
       await refreshKanbanBoard();
@@ -539,7 +916,17 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     } finally {
       setBusy(false);
     }
-  }, [editingCardId, editTitle, editDescription, editPriority, editLabels, busy, refreshKanbanBoard]);
+  }, [
+    editingCardId,
+    editTitle,
+    editDescription,
+    editPriority,
+    editLabels,
+    editLinkedFiles,
+    validProjectPaths,
+    busy,
+    refreshKanbanBoard,
+  ]);
 
   const handleDeleteCard = useCallback(async (cardId: string) => {
     if (busy) return;
@@ -601,14 +988,26 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
   }, [columnToDelete, busy, refreshKanbanBoard]);
 
   const handleSendToLoop = useCallback((card: KanbanCard) => {
-    const spec = card.description.trim()
-      ? `# ${card.title}\n\n${card.description}`
-      : card.title;
+    const descTrimmed = card.description.trim();
+    const linked = Array.from(
+      new Set([
+        ...(card.linked_files ?? []),
+        ...extractValidAtMentions(descTrimmed, validProjectPaths),
+      ])
+    );
+    const missingFromDesc = linked.filter((relPath) => !descTrimmed.includes(`@${relPath}`));
+    const filesSection =
+      missingFromDesc.length > 0
+        ? `\n\n## Arquivos / Tickets Vinculados\n${missingFromDesc.map((p) => `- @${p}`).join('\n')}`
+        : '';
+    const spec = descTrimmed
+      ? `# ${card.title}\n\n${descTrimmed}${filesSection}`
+      : `# ${card.title}${filesSection}`;
     requestOpenPanel('loops', 'Loops', {
       draftTitle: card.title,
       draftSpec: spec,
     });
-  }, [requestOpenPanel]);
+  }, [requestOpenPanel, validProjectPaths]);
 
   const handleDragStartCard = useCallback((cardId: string) => {
     dragCardIdRef.current = cardId;
@@ -762,6 +1161,8 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
               editDescription={hasEditingCard ? editDescription : ''}
               editPriority={hasEditingCard ? editPriority : 'medium'}
               editLabels={hasEditingCard ? editLabels : ''}
+              editLinkedFiles={hasEditingCard ? editLinkedFiles : []}
+              mentionCandidates={mentionCandidates}
               busy={busy}
               canDeleteColumn={columns.length > 1}
               t={t}
@@ -774,6 +1175,8 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
               onEditDescriptionChange={setEditDescription}
               onEditPriorityChange={setEditPriority}
               onEditLabelsChange={setEditLabels}
+              onEditLinkedFilesChange={setEditLinkedFiles}
+              onOpenProjectFile={handleOpenProjectFile}
               onStartEdit={startEditing}
               onSaveEdit={handleSaveEdit}
               onCancelEdit={handleCancelEdit}
