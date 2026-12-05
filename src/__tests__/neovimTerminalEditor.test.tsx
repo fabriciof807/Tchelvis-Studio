@@ -196,4 +196,65 @@ describe('Embedded Neovim Terminal Editor & Unified Raw JSON Editor', () => {
     spawnSpy.mockRestore();
     killSpy.mockRestore();
   });
+
+  it('right-clicking a folder in Explorer opens context menu and creates a file directly inside that folder', async () => {
+    if (typeof globalThis.ResizeObserver === 'undefined') {
+      globalThis.ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      } as unknown as typeof ResizeObserver;
+    }
+    if (typeof window.matchMedia !== 'function') {
+      window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }));
+    }
+
+    const { DockManager } = await import('../docking/DockManager');
+    const createSpy = vi.spyOn(useWorkspaceStore.getState(), 'createWorkspaceFile');
+
+    const { container } = render(<DockManager />);
+
+    const dataFolderBtn = container.querySelector(
+      'button.tree-dir[data-dir-path="data"]'
+    ) as HTMLButtonElement | null;
+    expect(dataFolderBtn).toBeTruthy();
+
+    // Right-click the 'data' folder
+    fireEvent.contextMenu(dataFolderBtn!, { clientX: 120, clientY: 180 });
+    const ctxMenu = screen.getByTestId('explorer-folder-context-menu');
+    expect(ctxMenu).toBeTruthy();
+    expect(ctxMenu.textContent).toContain('data/');
+
+    // Click "New file in this folder"
+    fireEvent.click(screen.getByTestId('explorer-ctx-new-file'));
+
+    expect(screen.getByTestId('explorer-new-file-target-dir').textContent).toContain('data/');
+    const input = screen.getByTestId('explorer-new-file-input') as HTMLInputElement;
+    // 'data' folder automatically defaults to JSON template
+    expect(input.value).toMatch(/\.json$/);
+
+    // Type custom name without extension and switch type to TXT then back to JSON
+    fireEvent.change(input, { target: { value: 'armas' } });
+    fireEvent.click(screen.getByTestId('explorer-tpl-txt'));
+    expect(input.value).toBe('armas.txt');
+    fireEvent.click(screen.getByTestId('explorer-tpl-json'));
+    expect(input.value).toBe('armas.json');
+
+    fireEvent.submit(screen.getByTestId('explorer-new-file-form'));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith('data/armas.json', expect.any(String));
+    });
+
+    createSpy.mockRestore();
+  });
 });

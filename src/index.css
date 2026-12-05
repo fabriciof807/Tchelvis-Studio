@@ -8272,6 +8272,72 @@ button:disabled {
   margin-top: 2px;
 }
 
+/* Explorer Folder Context Menu */
+.explorer-context-menu {
+  position: fixed;
+  z-index: 9500;
+  min-width: 210px;
+  max-width: 280px;
+  padding: 5px;
+  border-radius: 7px;
+  background: var(--hub-surface);
+  border: 1px solid var(--hub-border);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.explorer-context-menu-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 5px;
+  font-family: var(--hub-font-mono);
+  font-size: 11px;
+  color: var(--hub-muted);
+  border-bottom: 1px solid var(--hub-border-subtle);
+  margin-bottom: 2px;
+}
+
+.explorer-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--hub-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.explorer-context-menu-item:hover {
+  background: var(--hub-surface-2);
+  color: var(--hub-text-bright);
+}
+
+.explorer-create-target-dir {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--hub-accent) 10%, var(--hub-surface-2));
+  border: 1px solid color-mix(in srgb, var(--hub-accent) 30%, var(--hub-border));
+  font-family: var(--hub-font-mono);
+  font-size: 11px;
+  color: var(--hub-text-bright);
+}
+
+.explorer-create-target-dir .btn-icon-xs {
+  margin-left: auto;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   DockviewReact,
   type DockviewApi,
@@ -75,7 +76,7 @@ const SPLITTER_WIDTH = 4;
 const MIN_CENTER_WIDTH = 280;
 
 type ExplorerFormatFilter = 'all' | 'media' | 'gamedata' | 'code' | 'markdown';
-type NewFileTemplate = 'gdd' | 'ts' | 'gd' | 'lua' | 'rs' | 'c' | 'json';
+type NewFileTemplate = 'gdd' | 'ts' | 'gd' | 'lua' | 'rs' | 'c' | 'json' | 'txt';
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -209,6 +210,9 @@ function buildTemplateContent(template: NewFileTemplate, relPath: string): strin
   if (template === 'c') {
     return `#include "raylib.h"\n\nvoid ${baseName.replace(/[^a-zA-Z0-9_]/g, '_') || 'update'}(float dt) {\n    (void)dt;\n}\n`;
   }
+  if (template === 'txt') {
+    return '';
+  }
   return JSON.stringify(
     {
       name: baseName,
@@ -220,6 +224,22 @@ function buildTemplateContent(template: NewFileTemplate, relPath: string): strin
   );
 }
 
+function extensionForTemplate(template: NewFileTemplate): string {
+  if (template === 'gdd') return 'md';
+  return template;
+}
+
+function defaultFileNameForTemplate(template: NewFileTemplate): string {
+  if (template === 'gdd') return 'novo-sistema.md';
+  if (template === 'ts') return 'novoSistema.ts';
+  if (template === 'gd') return 'novo_ator.gd';
+  if (template === 'lua') return 'sistema.lua';
+  if (template === 'rs') return 'sistema.rs';
+  if (template === 'c') return 'sistema.c';
+  if (template === 'txt') return 'notas.txt';
+  return 'novo-config.json';
+}
+
 function defaultPathForTemplate(template: NewFileTemplate): string {
   if (template === 'gdd') return 'gdd/novo-sistema.md';
   if (template === 'ts') return 'game/src/novoSistema.ts';
@@ -227,7 +247,42 @@ function defaultPathForTemplate(template: NewFileTemplate): string {
   if (template === 'lua') return 'src/sistema.lua';
   if (template === 'rs') return 'src/sistema.rs';
   if (template === 'c') return 'src/sistema.c';
+  if (template === 'txt') return 'notas.txt';
   return 'data/novo-config.json';
+}
+
+function inferDefaultTemplateForFolder(dirRelPath: string, engine?: string): NewFileTemplate {
+  const lower = dirRelPath.toLowerCase();
+  const segments = lower.split('/').filter(Boolean);
+  const last = segments[segments.length - 1] ?? '';
+  if (last === 'data' || segments.includes('data')) return 'json';
+  if (
+    last === 'gdd' ||
+    last === 'tickets' ||
+    last === 'docs' ||
+    segments.includes('tickets') ||
+    segments.includes('.loops')
+  ) {
+    return 'gdd';
+  }
+  if (engine === 'godot' || last === 'scripts') return 'gd';
+  if (engine === 'love') return 'lua';
+  if (engine === 'bevy') return 'rs';
+  if (engine === 'raylib') return 'c';
+  return 'ts';
+}
+
+function swapFilenameExtensionForTemplate(currentName: string, template: NewFileTemplate): string {
+  const ext = extensionForTemplate(template);
+  const trimmed = currentName.trim();
+  if (!trimmed) return defaultFileNameForTemplate(template);
+  const parts = trimmed.split('/');
+  const leaf = parts[parts.length - 1] ?? '';
+  if (!leaf) return `${trimmed}${defaultFileNameForTemplate(template)}`;
+  const dotIdx = leaf.lastIndexOf('.');
+  const nextLeaf = dotIdx > 0 ? `${leaf.slice(0, dotIdx)}.${ext}` : `${leaf}.${ext}`;
+  parts[parts.length - 1] = nextLeaf;
+  return parts.join('/');
 }
 
 interface TreeExpandSignal {
@@ -243,46 +298,60 @@ const FileTreeItem: React.FC<{
   selectedPath: string | null;
   onSelectFile: (relPath: string) => void;
   onOpenFile: (relPath: string, name: string) => void;
-}> = memo(({ node, depth, unsavedLabel, expandSignal, selectedPath, onSelectFile, onOpenFile }) => {
-  const [expanded, setExpanded] = useState(depth < 1);
-  const isDirty = useWorkspaceStore((s) => !node.is_dir && s.dirtyFilesSet.has(node.rel_path));
+  onDirContextMenu: (e: React.MouseEvent<HTMLButtonElement>, dirRelPath: string) => void;
+}> = memo(
+  ({
+    node,
+    depth,
+    unsavedLabel,
+    expandSignal,
+    selectedPath,
+    onSelectFile,
+    onOpenFile,
+    onDirContextMenu,
+  }) => {
+    const [expanded, setExpanded] = useState(depth < 1);
+    const isDirty = useWorkspaceStore((s) => !node.is_dir && s.dirtyFilesSet.has(node.rel_path));
 
-  useEffect(() => {
-    if (expandSignal && expandSignal.version > 0) {
-      setExpanded(expandSignal.expanded);
+    useEffect(() => {
+      if (expandSignal && expandSignal.version > 0) {
+        setExpanded(expandSignal.expanded);
+      }
+    }, [expandSignal]);
+
+    if (node.is_dir) {
+      return (
+        <div className="tree-node-group">
+          <button
+            type="button"
+            className="tree-row tree-dir"
+            style={{ paddingLeft: `${8 + depth * 12}px` }}
+            onClick={() => setExpanded((e) => !e)}
+            onContextMenu={(e) => onDirContextMenu(e, node.rel_path)}
+            data-dir-path={node.rel_path}
+          >
+            <span className="tree-caret">
+              {expanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+            </span>
+            <span className="tree-label">{node.name}</span>
+          </button>
+          {expanded &&
+            node.children?.map((child) => (
+              <FileTreeItem
+                key={child.rel_path}
+                node={child}
+                depth={depth + 1}
+                unsavedLabel={unsavedLabel}
+                expandSignal={expandSignal}
+                selectedPath={selectedPath}
+                onSelectFile={onSelectFile}
+                onOpenFile={onOpenFile}
+                onDirContextMenu={onDirContextMenu}
+              />
+            ))}
+        </div>
+      );
     }
-  }, [expandSignal]);
-
-  if (node.is_dir) {
-    return (
-      <div className="tree-node-group">
-        <button
-          type="button"
-          className="tree-row tree-dir"
-          style={{ paddingLeft: `${8 + depth * 12}px` }}
-          onClick={() => setExpanded((e) => !e)}
-        >
-          <span className="tree-caret">
-            {expanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-          </span>
-          <span className="tree-label">{node.name}</span>
-        </button>
-        {expanded &&
-          node.children?.map((child) => (
-            <FileTreeItem
-              key={child.rel_path}
-              node={child}
-              depth={depth + 1}
-              unsavedLabel={unsavedLabel}
-              expandSignal={expandSignal}
-              selectedPath={selectedPath}
-              onSelectFile={onSelectFile}
-              onOpenFile={onOpenFile}
-            />
-          ))}
-      </div>
-    );
-  }
 
   const fileKind = getFileKind(node.rel_path);
   const mediaKind = getMediaKind(node.rel_path);
@@ -505,9 +574,76 @@ export const DockManager: React.FC = () => {
   const [explorerQuery, setExplorerQuery] = useState('');
   const [explorerFormat, setExplorerFormat] = useState<ExplorerFormatFilter>('all');
   const [showNewFileForm, setShowNewFileForm] = useState(false);
+  const [newFileTargetDir, setNewFileTargetDir] = useState<string | null>(null);
   const [newFileTemplate, setNewFileTemplate] = useState<NewFileTemplate>('ts');
   const [newFilePath, setNewFilePath] = useState(defaultPathForTemplate('ts'));
   const [newTagText, setNewTagText] = useState('');
+  const [folderContextMenu, setFolderContextMenu] = useState<{
+    dirRelPath: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const newFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!folderContextMenu) return;
+    const closeMenu = () => setFolderContextMenu(null);
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') closeMenu();
+    };
+    window.addEventListener('mousedown', closeMenu);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', closeMenu);
+    return () => {
+      window.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', closeMenu);
+    };
+  }, [folderContextMenu]);
+
+  const handleDirContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>, dirRelPath: string) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+      const menuW = 224;
+      const menuH = 88;
+      setFolderContextMenu({
+        dirRelPath,
+        x: Math.max(8, Math.min(e.clientX, vw - menuW - 8)),
+        y: Math.max(8, Math.min(e.clientY, vh - menuH - 8)),
+      });
+    },
+    []
+  );
+
+  const openNewFileInDir = useCallback(
+    (dirRelPath: string) => {
+      const normalizedDir = dirRelPath.replace(/^\/+|\/+$/g, '');
+      const inferredTpl = inferDefaultTemplateForFolder(
+        normalizedDir,
+        workspace?.project_config?.engine
+      );
+      setFolderContextMenu(null);
+      setNewFileTargetDir(normalizedDir);
+      setNewFileTemplate(inferredTpl);
+      setNewFilePath(defaultFileNameForTemplate(inferredTpl));
+      setShowNewFileForm(true);
+      window.requestAnimationFrame(() => {
+        const input = newFileInputRef.current;
+        if (!input) return;
+        input.focus();
+        const dotIdx = input.value.lastIndexOf('.');
+        if (dotIdx > 0) {
+          input.setSelectionRange(0, dotIdx);
+        } else {
+          input.select();
+        }
+      });
+    },
+    [workspace?.project_config?.engine]
+  );
 
   const handleToggleAllFolders = useCallback(() => {
     setAllFoldersExpanded((prev) => {
@@ -813,12 +949,26 @@ export const DockManager: React.FC = () => {
 
   const handleCreateFileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = newFilePath.trim().replace(/^\/+/, '');
-    if (!cleaned) return;
-    const content = buildTemplateContent(newFileTemplate, cleaned);
-    await createWorkspaceFile(cleaned, content);
+    const rawInput = newFilePath.trim().replace(/^\/+/, '');
+    if (!rawInput) return;
+
+    let finalPath = rawInput;
+    if (newFileTargetDir) {
+      const cleanDir = newFileTargetDir.replace(/^\/+|\/+$/g, '');
+      const relativeLeaf = rawInput.replace(/^\/+/, '');
+      const leafSegment = relativeLeaf.split('/').pop() ?? relativeLeaf;
+      const hasExtension = leafSegment.includes('.') && !leafSegment.startsWith('.');
+      const leafWithExt = hasExtension
+        ? relativeLeaf
+        : `${relativeLeaf}.${extensionForTemplate(newFileTemplate)}`;
+      finalPath = cleanDir ? `${cleanDir}/${leafWithExt}` : leafWithExt;
+    }
+
+    const content = buildTemplateContent(newFileTemplate, finalPath);
+    await createWorkspaceFile(finalPath, content);
     setShowNewFileForm(false);
-    handleOpenFile(cleaned, cleaned.split('/').pop() ?? cleaned);
+    setNewFileTargetDir(null);
+    handleOpenFile(finalPath, finalPath.split('/').pop() ?? finalPath);
   };
 
   const normalizedQuery = explorerQuery.trim().toLowerCase();
@@ -998,7 +1148,16 @@ export const DockManager: React.FC = () => {
                   <button
                     type="button"
                     className="btn-icon-xs"
-                    onClick={() => setShowNewFileForm((v) => !v)}
+                    onClick={() => {
+                      setNewFileTargetDir(null);
+                      setShowNewFileForm((v) => {
+                        const next = !v;
+                        if (next) {
+                          setNewFilePath(defaultPathForTemplate(newFileTemplate));
+                        }
+                        return next;
+                      });
+                    }}
                     title={t('explorer.createFile')}
                     aria-label={t('explorer.createFile')}
                   >
@@ -1095,8 +1254,32 @@ export const DockManager: React.FC = () => {
               {showNewFileForm && (
                 <form
                   className="explorer-create-inline"
+                  data-testid="explorer-new-file-form"
                   onSubmit={(e) => void handleCreateFileSubmit(e)}
                 >
+                  {newFileTargetDir && (
+                    <div
+                      className="explorer-create-target-dir"
+                      data-testid="explorer-new-file-target-dir"
+                    >
+                      <FolderIcon size={12} />
+                      <span className="truncate-text" title={`${newFileTargetDir}/`}>
+                        {newFileTargetDir}/
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-icon-xs"
+                        onClick={() => {
+                          setShowNewFileForm(false);
+                          setNewFileTargetDir(null);
+                        }}
+                        title={t('kanban.cancel')}
+                        aria-label={t('kanban.cancel')}
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    </div>
+                  )}
                   <div className="explorer-create-row" style={{ flexWrap: 'wrap' }}>
                     {(
                       [
@@ -1107,15 +1290,21 @@ export const DockManager: React.FC = () => {
                         ['c', 'C'],
                         ['json', 'JSON'],
                         ['gdd', 'MD'],
+                        ['txt', 'TXT'],
                       ] as const
                     ).map(([tpl, label]) => (
                       <button
                         key={tpl}
                         type="button"
                         className={`filter-seg-btn ${newFileTemplate === tpl ? 'active' : ''}`}
+                        data-testid={`explorer-tpl-${tpl}`}
                         onClick={() => {
                           setNewFileTemplate(tpl);
-                          setNewFilePath(defaultPathForTemplate(tpl));
+                          if (newFileTargetDir) {
+                            setNewFilePath((prev) => swapFilenameExtensionForTemplate(prev, tpl));
+                          } else {
+                            setNewFilePath(defaultPathForTemplate(tpl));
+                          }
                         }}
                       >
                         {label}
@@ -1124,11 +1313,24 @@ export const DockManager: React.FC = () => {
                   </div>
                   <div className="explorer-create-row">
                     <input
+                      ref={newFileInputRef}
                       type="text"
                       className="explorer-search-input"
+                      data-testid="explorer-new-file-input"
                       value={newFilePath}
                       onChange={(e) => setNewFilePath(e.target.value)}
-                      placeholder={t('explorer.pathPlaceholder')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setShowNewFileForm(false);
+                          setNewFileTargetDir(null);
+                        }
+                      }}
+                      placeholder={
+                        newFileTargetDir
+                          ? t('explorer.fileNameInFolderPlaceholder')
+                          : t('explorer.pathPlaceholder')
+                      }
                       autoFocus
                     />
                     <button type="submit" className="btn-primary-sm">
@@ -1154,6 +1356,7 @@ export const DockManager: React.FC = () => {
                       selectedPath={selectedExplorerPath}
                       onSelectFile={setSelectedExplorerPath}
                       onOpenFile={handleOpenFile}
+                      onDirContextMenu={handleDirContextMenu}
                     />
                   ))
                 ) : (
@@ -1434,9 +1637,41 @@ export const DockManager: React.FC = () => {
         onOpenSettings={() => setSettingsOpen(true)}
         onStartNewFile={() => {
           setActiveLeftSection('explorer');
+          setNewFileTargetDir(null);
           setShowNewFileForm(true);
         }}
       />
+
+      {folderContextMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="explorer-context-menu"
+            role="menu"
+            data-testid="explorer-folder-context-menu"
+            style={{ left: folderContextMenu.x, top: folderContextMenu.y }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="explorer-context-menu-header">
+              <FolderIcon size={12} />
+              <span className="truncate-text" title={`${folderContextMenu.dirRelPath}/`}>
+                {folderContextMenu.dirRelPath}/
+              </span>
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              className="explorer-context-menu-item"
+              data-testid="explorer-ctx-new-file"
+              onClick={() => openNewFileInDir(folderContextMenu.dirRelPath)}
+            >
+              <FilePlusIcon size={13} />
+              <span>{t('explorer.newFileInFolder')}</span>
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };
