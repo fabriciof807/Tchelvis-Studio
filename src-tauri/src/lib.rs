@@ -20,7 +20,7 @@ use fs_watcher::{
 };
 use kanban::KanbanBoardCache;
 use preview::PreviewManager;
-use pty::PtyManager;
+use pty::{detect_nvim_availability, NvimAvailability, PtyManager};
 use sidecar::{
     create_pi_adapter,
     discover_provider_models_with_workspace as sidecar_discover_provider_models, list_lenses,
@@ -516,6 +516,42 @@ where
 {
     let root = state.active_root()?;
     state.pty_manager.spawn(&root, cols, rows, on_output)
+}
+
+pub fn cmd_check_nvim_available() -> NvimAvailability {
+    detect_nvim_availability()
+}
+
+pub fn cmd_pty_spawn_editor_with_cb<F, E>(
+    state: &AppStateInner,
+    rel_path: String,
+    cols: u16,
+    rows: u16,
+    on_output: F,
+    on_exit: E,
+) -> Result<String, String>
+where
+    F: FnMut(String, String) + Send + 'static,
+    E: FnMut(String) + Send + 'static,
+{
+    let root = state.active_root()?;
+    let availability = detect_nvim_availability();
+    let bin_path = availability.bin_path.ok_or_else(|| {
+        "Neovim (nvim) não encontrado no PATH. Instale o Neovim ou use o editor integrado."
+            .to_string()
+    })?;
+
+    let trimmed = rel_path.trim();
+    let args = if trimmed.is_empty() {
+        vec![".".to_string()]
+    } else {
+        let abs = workspace::canonicalize_in_workspace(&root, trimmed)?;
+        vec!["--".to_string(), abs.to_string_lossy().to_string()]
+    };
+
+    state
+        .pty_manager
+        .spawn_program(&root, &bin_path, &args, cols, rows, on_output, on_exit)
 }
 
 pub fn cmd_pty_write(state: &AppStateInner, session_id: String, data: String) -> Result<(), String> {
@@ -1414,6 +1450,41 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub fn check_nvim_available() -> NvimAvailability {
+        cmd_check_nvim_available()
+    }
+
+    #[tauri::command]
+    pub fn pty_spawn_editor(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        rel_path: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<String, String> {
+        let app_for_out = app.clone();
+        let app_for_exit = app;
+        cmd_pty_spawn_editor_with_cb(
+            &state,
+            rel_path,
+            cols,
+            rows,
+            move |session_id, data| {
+                let _ = app_for_out.emit(
+                    "pty://output",
+                    serde_json::json!({ "session_id": session_id, "data": data }),
+                );
+            },
+            move |session_id| {
+                let _ = app_for_exit.emit(
+                    "pty://exit",
+                    serde_json::json!({ "session_id": session_id }),
+                );
+            },
+        )
+    }
+
+    #[tauri::command]
     pub fn pty_write(
         state: State<'_, AppState>,
         session_id: String,
@@ -2293,6 +2364,8 @@ mod desktop_ipc {
                 list_presets,
                 load_preset,
                 pty_spawn,
+                check_nvim_available,
+                pty_spawn_editor,
                 pty_write,
                 pty_resize,
                 pty_kill,

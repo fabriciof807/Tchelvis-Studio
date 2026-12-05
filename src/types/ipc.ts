@@ -873,6 +873,18 @@ export interface PtyOutputPayload {
   data: string;
 }
 
+export interface PtyExitPayload {
+  session_id: string;
+}
+
+export interface NvimAvailability {
+  available: boolean;
+  editor_name: string | null;
+  bin_path: string | null;
+  version: string | null;
+  fallback_used: boolean;
+}
+
 export interface FsChangedPayload {
   rel_path: string;
   kind: 'create' | 'modify' | 'remove' | string;
@@ -1807,6 +1819,34 @@ export const ipc = {
         data: `\r\n\x1b[36m[mock-pty ${cols}x${rows}]\x1b[0m $ `,
       });
     }, 30);
+    return id;
+  },
+
+  async checkNvimAvailable(): Promise<NvimAvailability> {
+    if (isTauriEnv()) {
+      return invoke<NvimAvailability>('check_nvim_available');
+    }
+    return {
+      available: false,
+      editor_name: null,
+      bin_path: null,
+      version: null,
+      fallback_used: false,
+    };
+  },
+
+  async ptySpawnEditor(relPath: string, cols: number, rows: number): Promise<string> {
+    if (isTauriEnv()) {
+      return invoke<string>('pty_spawn_editor', { relPath, cols, rows });
+    }
+    mockPtyCounter += 1;
+    const id = `mock-nvim-${mockPtyCounter}`;
+    setTimeout(() => {
+      emitMockEvent<PtyOutputPayload>('pty://output', {
+        session_id: id,
+        data: `\r\n\x1b[32m[nvim -- ${relPath || '.'} (${cols}x${rows})]\x1b[0m\r\n`,
+      });
+    }, 20);
     return id;
   },
 

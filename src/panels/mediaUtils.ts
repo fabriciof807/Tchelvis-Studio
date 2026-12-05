@@ -85,6 +85,21 @@ export function getFileKind(path: string): FileKind {
   return 'other';
 }
 
+export function resolvePanelForWorkspaceFile(
+  relPath: string,
+  options?: { openMarkdownInNeovim?: boolean; nvimAvailable?: boolean }
+): 'media' | 'gamedata' | 'code' | 'markdown' {
+  const kind = getFileKind(relPath);
+  if (kind === 'image' || kind === 'model3d') return 'media';
+  if (kind === 'data') return 'gamedata';
+  if (kind === 'markdown') {
+    return options?.openMarkdownInNeovim && options?.nvimAvailable ? 'code' : 'markdown';
+  }
+  // Both 'code' and plain text ('other' such as .txt, .cfg, .ini, .env, .log, .csv)
+  // open in the unified Code / Neovim terminal editor in the center panel.
+  return 'code';
+}
+
 export function getLanguageLabel(path: string): string {
   const ext = getFileExtension(path);
   const base = (path.split(/[?#]/)[0] ?? '').split('/').pop()?.toLowerCase() ?? '';

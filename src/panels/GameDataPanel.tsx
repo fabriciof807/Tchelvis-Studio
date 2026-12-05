@@ -14,6 +14,7 @@ import {
   SlidersIcon,
   TrashIcon,
 } from '../components/Icons';
+import { CodeEditorSurface } from './CodeEditorPanel';
 import {
   createNewEntryFromSchema,
   deleteKeyAtPath,
@@ -666,6 +667,20 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     }
   }, [activePath, rawText, parsedData, viewMode, markDirty, bumpDataVersion, appendConsoleLog, t]);
 
+  const handleSwitchViewMode = useCallback(
+    async (nextMode: 'visual' | 'raw') => {
+      if (nextMode === viewMode) return;
+      if (nextMode === 'raw' && dirty) {
+        await handleSave();
+      }
+      setViewMode(nextMode);
+      if (nextMode === 'visual') {
+        await loadFile(activePath);
+      }
+    },
+    [viewMode, dirty, handleSave, loadFile, activePath]
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && dirty) {
@@ -973,14 +988,15 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
             <button
               type="button"
               className={`filter-seg-btn ${viewMode === 'visual' ? 'active' : ''}`}
-              onClick={() => setViewMode('visual')}
+              onClick={() => void handleSwitchViewMode('visual')}
             >
               {t('gamedata.visual')}
             </button>
             <button
               type="button"
               className={`filter-seg-btn ${viewMode === 'raw' ? 'active' : ''}`}
-              onClick={() => setViewMode('raw')}
+              data-testid="gamedata-raw-tab-btn"
+              onClick={() => void handleSwitchViewMode('raw')}
             >
               {t('gamedata.rawJson')}
             </button>
@@ -1006,14 +1022,16 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
           >
             <CodeIcon size={13} />
           </button>
-          <button
-            type="button"
-            className="btn-primary-sm"
-            onClick={() => void handleSave()}
-            disabled={saving || !dirty}
-          >
-            {saving ? t('gamedata.saving') : t('gamedata.saveAndApply')}
-          </button>
+          {viewMode === 'visual' && (
+            <button
+              type="button"
+              className="btn-primary-sm"
+              onClick={() => void handleSave()}
+              disabled={saving || !dirty}
+            >
+              {saving ? t('gamedata.saving') : t('gamedata.saveAndApply')}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1051,31 +1069,25 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
 
       {parseError && <div className="banner-error">{parseError}</div>}
 
-      <div className="gamedata-body">
+      <div className={`gamedata-body ${viewMode === 'raw' ? 'gamedata-body-raw' : ''}`}>
         {loading ? (
           <div className="panel-loading">{t('gamedata.loading')}</div>
         ) : viewMode === 'raw' ? (
-          <textarea
-            className="loop-textarea"
-            style={{
-              flex: 1,
-              minHeight: 360,
-              fontFamily: 'var(--hub-font-mono)',
-              fontSize: 12.5,
-              lineHeight: 1.55,
-            }}
-            value={rawText}
-            onChange={(e) => {
-              const nextVal = e.target.value;
-              setRawText(nextVal);
-              setDirty(true);
-              markDirty(activePath, true);
+          <CodeEditorSurface
+            relPath={activePath}
+            embedded
+            onSaved={(savedText) => {
+              setRawText(savedText);
+              setDirty(false);
               try {
-                setParsedData(JSON.parse(nextVal) as JsonValue);
+                setParsedData(JSON.parse(savedText) as JsonValue);
                 setParseError(null);
               } catch (err) {
                 setParseError(err instanceof Error ? err.message : t('editor.invalidJson'));
               }
+            }}
+            onExternalDiskChange={() => {
+              void loadFile(activePath);
             }}
           />
         ) : isCollection ? (

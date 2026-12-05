@@ -18,7 +18,12 @@ import {
   SlidersIcon,
   TrashIcon,
 } from '../components/Icons';
-import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+import {
+  getFileKind,
+  getLanguageLabel,
+  getMediaKind,
+  resolvePanelForWorkspaceFile,
+} from './mediaUtils';
 import {
   collectMentionCandidates,
   extractValidAtMentions,
@@ -823,16 +828,16 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     (relPath: string) => {
       const name = relPath.split('/').pop() ?? relPath;
       setSelectedExplorerPath(relPath);
-      const kind = getFileKind(relPath);
-      if (kind === 'image' || kind === 'model3d') {
+      const { openMarkdownInNeovim, nvimAvailability } = useWorkspaceStore.getState();
+      const targetPanel = resolvePanelForWorkspaceFile(relPath, {
+        openMarkdownInNeovim,
+        nvimAvailable: Boolean(nvimAvailability?.available),
+      });
+      if (targetPanel === 'media') {
         const mediaKind = getMediaKind(relPath) ?? 'image';
         requestOpenPanel('media', name, { relPath, mediaKind });
-      } else if (kind === 'data') {
-        requestOpenPanel('gamedata', name, { relPath });
-      } else if (kind === 'code') {
-        requestOpenPanel('code', name, { relPath });
       } else {
-        requestOpenPanel('markdown', name, { relPath });
+        requestOpenPanel(targetPanel, name, { relPath });
       }
     },
     [requestOpenPanel, setSelectedExplorerPath]

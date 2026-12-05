@@ -26,6 +26,7 @@ import {
   RefreshIcon,
   SettingsIcon,
   SlidersIcon,
+  TerminalIcon,
   TrashIcon,
 } from './Icons';
 import { LoopModelsManager } from './LoopModelsManager';
@@ -80,6 +81,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
   const syncTchelvisLoops = useWorkspaceStore((s) => s.syncTchelvisLoops);
   const editorVimPointerIndicator = useWorkspaceStore((s) => s.editorVimPointerIndicator);
   const setEditorVimPointerIndicator = useWorkspaceStore((s) => s.setEditorVimPointerIndicator);
+  const defaultTextEditor = useWorkspaceStore((s) => s.defaultTextEditor);
+  const setDefaultTextEditor = useWorkspaceStore((s) => s.setDefaultTextEditor);
+  const openMarkdownInNeovim = useWorkspaceStore((s) => s.openMarkdownInNeovim);
+  const setOpenMarkdownInNeovim = useWorkspaceStore((s) => s.setOpenMarkdownInNeovim);
+  const nvimAvailability = useWorkspaceStore((s) => s.nvimAvailability);
+  const refreshNvimAvailability = useWorkspaceStore((s) => s.refreshNvimAvailability);
 
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [presetName, setPresetName] = useState('');
@@ -355,9 +362,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                 </div>
               </section>
 
-              {/* Editor (Vim / Neovim) Section */}
+              {/* Editor (Neovim PTY & Built-in) Section */}
               <section className="settings-section">
                 <div className="settings-lang-row">
+                  <div>
+                    <h3 className="inline-icon-text">
+                      <TerminalIcon size={15} />
+                      <span>{t('settings.defaultEditorTitle')}</span>
+                    </h3>
+                    <p className="muted-text">{t('settings.defaultEditorDesc')}</p>
+                    <p className="muted-text pi-settings-status" data-testid="settings-nvim-status">
+                      {nvimAvailability?.available
+                        ? t('settings.nvimDetected', {
+                            version:
+                              nvimAvailability.version ??
+                              nvimAvailability.editor_name ??
+                              'nvim',
+                            path: nvimAvailability.bin_path ?? 'nvim',
+                          })
+                        : t('settings.nvimNotFound')}
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <select
+                      className="select-sm"
+                      aria-label={t('settings.defaultEditorTitle')}
+                      data-testid="select-default-text-editor"
+                      value={defaultTextEditor}
+                      onChange={(e) =>
+                        setDefaultTextEditor(e.target.value as 'neovim' | 'builtin')
+                      }
+                    >
+                      <option value="neovim">{t('settings.editorOptionNeovim')}</option>
+                      <option value="builtin">{t('settings.editorOptionBuiltin')}</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-icon-xs"
+                      onClick={() => void refreshNvimAvailability()}
+                      title={t('settings.recheckNvim')}
+                      aria-label={t('settings.recheckNvim')}
+                    >
+                      <RefreshIcon size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-lang-row" style={{ marginTop: 12 }}>
+                  <div>
+                    <h3 className="inline-icon-text">
+                      <CodeIcon size={15} />
+                      <span>{t('settings.markdownInNeovimTitle')}</span>
+                    </h3>
+                    <p className="muted-text">{t('settings.markdownInNeovimDesc')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={openMarkdownInNeovim}
+                    aria-label={t('settings.markdownInNeovimTitle')}
+                    data-testid="toggle-markdown-in-neovim"
+                    className={`toggle-switch ${openMarkdownInNeovim ? 'checked' : ''}`}
+                    onClick={() => setOpenMarkdownInNeovim(!openMarkdownInNeovim)}
+                    title={openMarkdownInNeovim ? t('settings.toggleOn') : t('settings.toggleOff')}
+                  >
+                    <span className="toggle-switch-track" aria-hidden="true">
+                      <span className="toggle-switch-thumb" />
+                    </span>
+                  </button>
+                </div>
+
+                <div className="settings-lang-row" style={{ marginTop: 12 }}>
                   <div>
                     <h3 className="inline-icon-text">
                       <CodeIcon size={15} />

@@ -74,6 +74,7 @@ import {
   type McpServerState,
   type McpToolInvocationResult,
   type NativeRunResult,
+  type NvimAvailability,
   type OneShotAttachment,
   type PiConfigureProviderRequest,
   type PiEventPayload,
@@ -275,6 +276,13 @@ interface WorkspaceState {
   activeTurnId: string | null;
 
   // Neovim Hybrid Editor Preferences
+  defaultTextEditor: 'neovim' | 'builtin';
+  openMarkdownInNeovim: boolean;
+  nvimAvailability: NvimAvailability | null;
+  setDefaultTextEditor: (engine: 'neovim' | 'builtin') => void;
+  setOpenMarkdownInNeovim: (enabled: boolean) => void;
+  refreshNvimAvailability: () => Promise<NvimAvailability>;
+
   editorVimMode: boolean;
   editorRelativeLineNumbers: boolean;
   editorVimPointerIndicator: boolean;
@@ -411,11 +419,25 @@ interface WorkspaceState {
 }
 
 const UPDATE_CHANNEL_KEY = 'game-hub:update-channel';
+const DEFAULT_TEXT_EDITOR_KEY = 'game-hub:default-text-editor';
+const OPEN_MARKDOWN_IN_NEOVIM_KEY = 'game-hub:open-markdown-in-neovim';
 const VIM_MODE_KEY = 'game-hub:editor-vim-mode';
 const REL_LINE_NUMBERS_KEY = 'game-hub:editor-relative-line-numbers';
 const VIM_POINTER_INDICATOR_KEY = 'game-hub:editor-vim-pointer-indicator';
 const CHAT_BACKEND_MODE_KEY = 'hub-chat-backend-mode';
 const LOCAL_LLM_CONFIG_KEY = 'hub-local-llm-config';
+
+function getInitialDefaultTextEditor(): 'neovim' | 'builtin' {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem(DEFAULT_TEXT_EDITOR_KEY);
+      if (saved === 'neovim' || saved === 'builtin') return saved;
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return 'neovim';
+}
 
 function getInitialChatBackendMode(): 'cloud' | 'local' {
   if (typeof window !== 'undefined') {
@@ -1233,6 +1255,43 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   chatThinkingStartedAt: null,
   activeTurnId: null,
 
+  defaultTextEditor: getInitialDefaultTextEditor(),
+  openMarkdownInNeovim: getInitialBoolPref(OPEN_MARKDOWN_IN_NEOVIM_KEY, false),
+  nvimAvailability: null,
+  setDefaultTextEditor: (engine) => {
+    try {
+      window.localStorage.setItem(DEFAULT_TEXT_EDITOR_KEY, engine);
+    } catch {
+      // ignore storage errors
+    }
+    set({ defaultTextEditor: engine });
+  },
+  setOpenMarkdownInNeovim: (enabled) => {
+    try {
+      window.localStorage.setItem(OPEN_MARKDOWN_IN_NEOVIM_KEY, String(enabled));
+    } catch {
+      // ignore storage errors
+    }
+    set({ openMarkdownInNeovim: enabled });
+  },
+  refreshNvimAvailability: async () => {
+    try {
+      const status = await ipc.checkNvimAvailable();
+      set({ nvimAvailability: status });
+      return status;
+    } catch {
+      const fallback: NvimAvailability = {
+        available: false,
+        editor_name: null,
+        bin_path: null,
+        version: null,
+        fallback_used: false,
+      };
+      set({ nvimAvailability: fallback });
+      return fallback;
+    }
+  },
+
   editorVimMode: getInitialBoolPref(VIM_MODE_KEY, false),
   editorRelativeLineNumbers: getInitialBoolPref(REL_LINE_NUMBERS_KEY, false),
   editorVimPointerIndicator: getInitialBoolPref(VIM_POINTER_INDICATOR_KEY, true),
@@ -1423,6 +1482,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
     });
 
     void get().syncTchelvisLoops(true);
+    void get().refreshNvimAvailability();
   },
 
   createProject: async (name: string, engine: GameEngineId, customRunCommand?: string) => {

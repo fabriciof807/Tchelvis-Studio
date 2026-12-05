@@ -22,7 +22,12 @@ import { PreviewLightbox } from '../panels/PreviewLightbox';
 import { SettingsModal } from '../components/SettingsModal';
 import { BranchReviewModal } from '../components/BranchReviewModal';
 import { CommandPalette } from '../components/CommandPalette';
-import { getFileKind, getLanguageLabel, getMediaKind } from '../panels/mediaUtils';
+import {
+  getFileKind,
+  getLanguageLabel,
+  getMediaKind,
+  resolvePanelForWorkspaceFile,
+} from '../panels/mediaUtils';
 import {
   ActivityIcon,
   ArchiveIcon,
@@ -762,16 +767,16 @@ export const DockManager: React.FC = () => {
   const handleOpenFile = useCallback(
     (relPath: string, name: string) => {
       setSelectedExplorerPath(relPath);
-      const kind = getFileKind(relPath);
-      if (kind === 'image' || kind === 'model3d') {
+      const { openMarkdownInNeovim, nvimAvailability } = useWorkspaceStore.getState();
+      const targetPanel = resolvePanelForWorkspaceFile(relPath, {
+        openMarkdownInNeovim,
+        nvimAvailable: Boolean(nvimAvailability?.available),
+      });
+      if (targetPanel === 'media') {
         const mediaKind = getMediaKind(relPath) ?? 'image';
         requestOpenPanel('media', name, { relPath, mediaKind });
-      } else if (kind === 'data') {
-        requestOpenPanel('gamedata', name, { relPath });
-      } else if (kind === 'code') {
-        requestOpenPanel('code', name, { relPath });
       } else {
-        requestOpenPanel('markdown', name, { relPath });
+        requestOpenPanel(targetPanel, name, { relPath });
       }
     },
     [requestOpenPanel, setSelectedExplorerPath]

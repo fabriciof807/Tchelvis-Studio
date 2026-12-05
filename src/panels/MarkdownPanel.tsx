@@ -17,6 +17,7 @@ import {
   resolveWikilink,
 } from './markdownIndex';
 import { createMarkdownLivePreviewExtension } from './markdownLivePreview';
+import { EmbeddedNeovimEditor } from '../components/EmbeddedNeovimEditor';
 
 export interface MarkdownPanelParams {
   relPath: string;
@@ -73,6 +74,8 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
   const unregisterOpenTab = useWorkspaceStore((s) => s.unregisterOpenTab);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
+  const nvimAvailability = useWorkspaceStore((s) => s.nvimAvailability);
+  const refreshNvimAvailability = useWorkspaceStore((s) => s.refreshNvimAvailability);
 
   const [content, setContent] = useState<string>('');
   const [savedContent, setSavedContent] = useState<string>('');
@@ -81,6 +84,15 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
   const [externalConflict, setExternalConflict] = useState<boolean>(false);
   const [collisionChoices, setCollisionChoices] = useState<string[] | null>(null);
   const [missingTarget, setMissingTarget] = useState<string | null>(null);
+  const [useNeovim, setUseNeovim] = useState<boolean>(false);
+
+  const canRunNeovim = Boolean(nvimAvailability?.available);
+
+  useEffect(() => {
+    if (nvimAvailability === null) {
+      void refreshNvimAvailability();
+    }
+  }, [nvimAvailability, refreshNvimAvailability]);
 
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
@@ -202,7 +214,7 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
 
   // Initialize unified Obsidian-style Live Preview CodeMirror editor
   useEffect(() => {
-    if (isLoading || !editorContainerRef.current) return;
+    if (isLoading || useNeovim || !editorContainerRef.current) return;
     if (editorViewRef.current) {
       editorViewRef.current.destroy();
       editorViewRef.current = null;
@@ -266,7 +278,7 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
       view.destroy();
       editorViewRef.current = null;
     };
-  }, [isLoading, relPath]);
+  }, [isLoading, useNeovim, relPath]);
 
   const handleCreateMissingNote = useCallback(async () => {
     if (!missingTarget) return;
@@ -277,6 +289,26 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
     requestOpenPanel('markdown', `${title}.md`, { relPath: missingTarget });
   }, [missingTarget, refreshFileTree, requestOpenPanel]);
 
+  const handleToggleNeovim = useCallback(
+    async (enable: boolean) => {
+      if (enable === useNeovim) return;
+      if (enable) {
+        if (!canRunNeovim) {
+          const refreshed = await refreshNvimAvailability();
+          if (!refreshed.available) return;
+        }
+        if (isDirtyRef.current) {
+          await handleSaveRef.current();
+        }
+        setUseNeovim(true);
+      } else {
+        setUseNeovim(false);
+        await loadFromDisk();
+      }
+    },
+    [useNeovim, canRunNeovim, refreshNvimAvailability, loadFromDisk]
+  );
+
   return (
     <div className="panel-shell">
       <div className="panel-toolbar">
@@ -284,18 +316,55 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
           <span className="file-badge" title={relPath}>
             {relPath}
           </span>
-          {isDirty && <span className="dirty-pill">Modificado</span>}
+          {!useNeovim && isDirty && <span className="dirty-pill">Modificado</span>}
+          {useNeovim && (
+            <span className="editor-engine-meta">
+              {nvimAvailability?.editor_name === 'vim' ? 'Vim' : 'Neovim'} PTY
+            </span>
+          )}
         </div>
         <div className="panel-toolbar-right">
-          <button
-            type="button"
-            className="btn-primary-sm"
-            disabled={!isDirty}
-            onClick={() => void handleSave()}
-            title={t('md.save')}
+          <div
+            className="explorer-mode-tabs editor-engine-switch"
+            role="group"
+            aria-label={t('editor.engineSwitchAria')}
           >
-            {t('md.save')}
-          </button>
+            <button
+              type="button"
+              className={`filter-seg-btn ${!useNeovim ? 'active' : ''}`}
+              data-testid="md-mode-preview"
+              onClick={() => void handleToggleNeovim(false)}
+            >
+              {t('md.previewMode')}
+            </button>
+            <button
+              type="button"
+              className={`filter-seg-btn ${useNeovim ? 'active' : ''}`}
+              data-testid="md-mode-neovim"
+              disabled={!canRunNeovim}
+              onClick={() => void handleToggleNeovim(true)}
+              title={
+                canRunNeovim
+                  ? t('editor.useNeovimTooltip', {
+                      version: nvimAvailability?.version ?? 'nvim',
+                    })
+                  : t('editor.nvimUnavailableTooltip')
+              }
+            >
+              {nvimAvailability?.editor_name === 'vim' ? 'Vim' : 'Neovim'}
+            </button>
+          </div>
+          {!useNeovim && (
+            <button
+              type="button"
+              className="btn-primary-sm"
+              disabled={!isDirty}
+              onClick={() => void handleSave()}
+              title={t('md.save')}
+            >
+              {t('md.save')}
+            </button>
+          )}
         </div>
       </div>
 
@@ -373,7 +442,13 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
 
       {errorMsg && <div className="banner-error">{errorMsg}</div>}
 
-      {isLoading ? (
+      {useNeovim ? (
+        <EmbeddedNeovimEditor
+          relPath={relPath}
+          onFileChanged={() => void loadFromDisk()}
+          onFallbackToBuiltin={() => void handleToggleNeovim(false)}
+        />
+      ) : isLoading ? (
         <div className="panel-empty">{t('md.loading', { path: relPath })}</div>
       ) : (
         <div className="markdown-body">

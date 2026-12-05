@@ -3,7 +3,11 @@ import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { THEME_OPTIONS, type ThemeSelection } from '../themes';
 import type { FileTreeNode } from '../types/ipc';
-import { getFileKind, getMediaKind } from '../panels/mediaUtils';
+import {
+  getFileKind,
+  getMediaKind,
+  resolvePanelForWorkspaceFile,
+} from '../panels/mediaUtils';
 import {
   ActivityIcon,
   CodeIcon,
@@ -302,15 +306,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon,
         run: () => {
           setSelectedExplorerPath(file.rel_path);
-          if (isMedia) {
+          const { openMarkdownInNeovim, nvimAvailability } = useWorkspaceStore.getState();
+          const targetPanel = resolvePanelForWorkspaceFile(file.rel_path, {
+            openMarkdownInNeovim,
+            nvimAvailable: Boolean(nvimAvailability?.available),
+          });
+          if (targetPanel === 'media') {
             const mediaKind = getMediaKind(file.rel_path) ?? 'image';
             requestOpenPanel('media', file.name, { relPath: file.rel_path, mediaKind });
-          } else if (kind === 'data') {
-            requestOpenPanel('gamedata', file.name, { relPath: file.rel_path });
-          } else if (kind === 'code') {
-            requestOpenPanel('code', file.name, { relPath: file.rel_path });
           } else {
-            requestOpenPanel('markdown', file.name, { relPath: file.rel_path });
+            requestOpenPanel(targetPanel, file.name, { relPath: file.rel_path });
           }
         },
       };

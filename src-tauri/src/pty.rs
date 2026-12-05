@@ -1,13 +1,103 @@
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NvimAvailability {
+    pub available: bool,
+    pub editor_name: Option<String>,
+    pub bin_path: Option<String>,
+    pub version: Option<String>,
+    pub fallback_used: bool,
+}
+
+fn find_executable_in_paths(bin_name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in extra_dirs {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_editor_version(bin: &Path) -> Option<String> {
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(120).collect())
+}
+
+/// Probes whether Neovim (`nvim`) or fallback `vim` is installed and executable.
+pub fn detect_nvim_availability() -> NvimAvailability {
+    let mut extra_dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/snap/bin"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        extra_dirs.push(home_path.join(".local/bin"));
+        extra_dirs.push(home_path.join(".nix-profile/bin"));
+        extra_dirs.push(home_path.join("bin"));
+    }
+
+    if let Some(nvim_path) = find_executable_in_paths("nvim", &extra_dirs) {
+        if let Some(version) = probe_editor_version(&nvim_path) {
+            return NvimAvailability {
+                available: true,
+                editor_name: Some("nvim".to_string()),
+                bin_path: Some(nvim_path.to_string_lossy().to_string()),
+                version: Some(version),
+                fallback_used: false,
+            };
+        }
+    }
+
+    if let Some(vim_path) = find_executable_in_paths("vim", &extra_dirs) {
+        if let Some(version) = probe_editor_version(&vim_path) {
+            return NvimAvailability {
+                available: true,
+                editor_name: Some("vim".to_string()),
+                bin_path: Some(vim_path.to_string_lossy().to_string()),
+                version: Some(version),
+                fallback_used: true,
+            };
+        }
+    }
+
+    NvimAvailability {
+        available: false,
+        editor_name: None,
+        bin_path: None,
+        version: None,
+        fallback_used: false,
+    }
+}
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
@@ -32,10 +122,32 @@ impl PtyManager {
         cwd: &Path,
         cols: u16,
         rows: u16,
-        mut on_output: F,
+        on_output: F,
     ) -> Result<String, String>
     where
         F: FnMut(String, String) + Send + 'static,
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        self.spawn_program(cwd, &shell, &[], cols, rows, on_output, |_| {})
+    }
+
+    /// Spawns a specific program + arguments directly inside a PTY (no shell interpolation).
+    pub fn spawn_program<F, E>(
+        &self,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+        mut on_output: F,
+        mut on_exit: E,
+    ) -> Result<String, String>
+    where
+        F: FnMut(String, String) + Send + 'static,
+        E: FnMut(String) + Send + 'static,
     {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -47,19 +159,18 @@ impl PtyManager {
             })
             .map_err(|e| format!("failed to open PTY: {e}"))?;
 
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_string());
-
-        let mut cmd = CommandBuilder::new(&shell);
+        let mut cmd = CommandBuilder::new(program);
+        for arg in args {
+            cmd.arg(arg);
+        }
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
 
         let child = pair
             .slave
             .spawn_command(cmd)
-            .map_err(|e| format!("failed to spawn shell {shell}: {e}"))?;
+            .map_err(|e| format!("failed to spawn {program}: {e}"))?;
         drop(pair.slave);
 
         let mut reader = pair
@@ -85,6 +196,7 @@ impl PtyManager {
                     }
                 }
             }
+            on_exit(sid_for_thread);
         });
 
         let mut guard = self

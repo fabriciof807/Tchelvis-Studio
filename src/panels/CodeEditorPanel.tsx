@@ -24,10 +24,20 @@ import {
   searchInEditor,
   type VimEngineState,
 } from './vimEngine';
-import { CodeIcon, SlidersIcon } from '../components/Icons';
+import { CodeIcon, SlidersIcon, TerminalIcon } from '../components/Icons';
+import { EmbeddedNeovimEditor } from '../components/EmbeddedNeovimEditor';
 
 export interface CodeEditorPanelParams {
   relPath: string;
+  initialEngine?: 'neovim' | 'builtin';
+}
+
+export interface CodeEditorSurfaceProps {
+  relPath: string;
+  embedded?: boolean;
+  initialEngine?: 'neovim' | 'builtin';
+  onSaved?: (content: string) => void;
+  onExternalDiskChange?: () => void;
 }
 
 const studioHighlight = HighlightStyle.define([
@@ -78,11 +88,45 @@ const studioEditorTheme = EditorView.theme(
   { dark: true }
 );
 
-export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams>> = ({
-  params,
+function indentTabInEditor(view: EditorView, shiftOut: boolean): boolean {
+  const { state } = view;
+  const sel = state.selection.main;
+  const startLine = state.doc.lineAt(sel.from);
+  const endLine = state.doc.lineAt(sel.to);
+
+  if (!shiftOut && sel.empty) {
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: '  ' },
+      selection: EditorSelection.cursor(sel.from + 2),
+    });
+    return true;
+  }
+
+  const changes: Array<{ from: number; to: number; insert: string }> = [];
+  for (let ln = startLine.number; ln <= endLine.number; ln += 1) {
+    const line = state.doc.line(ln);
+    if (!shiftOut) {
+      changes.push({ from: line.from, to: line.from, insert: '  ' });
+    } else if (line.text.startsWith('  ')) {
+      changes.push({ from: line.from, to: line.from + 2, insert: '' });
+    } else if (line.text.startsWith('\t') || line.text.startsWith(' ')) {
+      changes.push({ from: line.from, to: line.from + 1, insert: '' });
+    }
+  }
+  if (changes.length > 0) {
+    view.dispatch({ changes });
+  }
+  return true;
+}
+
+export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
+  relPath,
+  embedded = false,
+  initialEngine,
+  onSaved,
+  onExternalDiskChange,
 }) => {
   const { t } = useI18n();
-  const relPath = params.relPath;
   const registerOpenTab = useWorkspaceStore((s) => s.registerOpenTab);
   const unregisterOpenTab = useWorkspaceStore((s) => s.unregisterOpenTab);
   const markDirty = useWorkspaceStore((s) => s.markDirty);
@@ -91,11 +135,31 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
   const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
 
+  const defaultTextEditor = useWorkspaceStore((s) => s.defaultTextEditor);
+  const nvimAvailability = useWorkspaceStore((s) => s.nvimAvailability);
+  const refreshNvimAvailability = useWorkspaceStore((s) => s.refreshNvimAvailability);
+
   const editorVimMode = useWorkspaceStore((s) => s.editorVimMode);
   const toggleEditorVimMode = useWorkspaceStore((s) => s.toggleEditorVimMode);
   const editorRelativeLineNumbers = useWorkspaceStore((s) => s.editorRelativeLineNumbers);
   const setEditorRelativeLineNumbers = useWorkspaceStore((s) => s.setEditorRelativeLineNumbers);
   const editorVimPointerIndicator = useWorkspaceStore((s) => s.editorVimPointerIndicator);
+
+  const [engineOverride, setEngineOverride] = useState<'neovim' | 'builtin' | null>(
+    initialEngine ?? null
+  );
+
+  // Probe nvim availability on mount if not yet queried
+  useEffect(() => {
+    if (nvimAvailability === null) {
+      void refreshNvimAvailability();
+    }
+  }, [nvimAvailability, refreshNvimAvailability]);
+
+  const canRunNeovim = Boolean(nvimAvailability?.available);
+  const desiredEngine = engineOverride ?? defaultTextEditor;
+  const activeEngine: 'neovim' | 'builtin' =
+    desiredEngine === 'neovim' && canRunNeovim ? 'neovim' : 'builtin';
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -110,6 +174,10 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
   const vimEnabledRef = useRef<boolean>(editorVimMode);
   const relNumRef = useRef<boolean>(editorRelativeLineNumbers);
   const vimStateRef = useRef<VimEngineState>(createInitialVimState());
+  const onSavedRef = useRef(onSaved);
+  const onExternalDiskChangeRef = useRef(onExternalDiskChange);
+  onSavedRef.current = onSaved;
+  onExternalDiskChangeRef.current = onExternalDiskChange;
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -195,6 +263,7 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
       dirtyRef.current = false;
       setIsDirty(false);
       markDirty(relPath, false);
+      onSavedRef.current?.(content);
       if (isJson && valid) {
         bumpDataVersion();
         appendConsoleLog('success', 'data', t('editor.logDataSaved', { path: relPath }));
@@ -213,14 +282,23 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
   }, [relPath, isJson, markDirty, validateContent, bumpDataVersion, appendConsoleLog, t]);
 
   useEffect(() => {
+    if (embedded) return;
     registerOpenTab(relPath);
     return () => {
       markDirty(relPath, false);
       unregisterOpenTab(relPath);
     };
-  }, [relPath, registerOpenTab, unregisterOpenTab, markDirty]);
+  }, [embedded, relPath, registerOpenTab, unregisterOpenTab, markDirty]);
 
+  // Mount CodeMirror ONLY when using the Built-in engine
   useEffect(() => {
+    if (activeEngine !== 'builtin') {
+      viewRef.current?.destroy();
+      viewRef.current = null;
+      setLoading(false);
+      return;
+    }
+
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -240,13 +318,21 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
         if (!hostRef.current) return;
         viewRef.current?.destroy();
 
-        const saveKeymap = keymap.of([
+        const editorKeymap = keymap.of([
           {
             key: 'Mod-s',
             run: () => {
               void handleSave();
               return true;
             },
+          },
+          {
+            key: 'Tab',
+            run: (view) => indentTabInEditor(view, false),
+          },
+          {
+            key: 'Shift-Tab',
+            run: (view) => indentTabInEditor(view, true),
           },
         ]);
 
@@ -311,7 +397,7 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
             getMultiLanguageExtension(relPath),
             syntaxHighlighting(studioHighlight),
             studioEditorTheme,
-            saveKeymap,
+            editorKeymap,
             vimDomHandler,
             updateListener,
             EditorView.lineWrapping,
@@ -336,11 +422,19 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
       viewRef.current?.destroy();
       viewRef.current = null;
     };
-  }, [relPath, handleSave, markDirty, validateContent, setEditorRelativeLineNumbers, updateVimState]);
+  }, [
+    activeEngine,
+    relPath,
+    handleSave,
+    markDirty,
+    validateContent,
+    setEditorRelativeLineNumbers,
+    updateVimState,
+  ]);
 
   // Reload silently when visual balance table updates the same JSON file
   useEffect(() => {
-    if (!isJson || dirtyRef.current || !viewRef.current) return;
+    if (activeEngine !== 'builtin' || !isJson || dirtyRef.current || !viewRef.current) return;
     void ipc.readMarkdownFile(relPath).then((res) => {
       const view = viewRef.current;
       if (!view || dirtyRef.current) return;
@@ -352,7 +446,7 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
       });
       validateContent(content);
     });
-  }, [dataVersion, isJson, relPath, validateContent]);
+  }, [activeEngine, dataVersion, isJson, relPath, validateContent]);
 
   const handleFormatJson = () => {
     const view = viewRef.current;
@@ -367,6 +461,20 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
       // ignore invalid JSON formatting
     }
   };
+
+  const handleSwitchEngine = useCallback(
+    async (target: 'neovim' | 'builtin') => {
+      if (target === 'neovim' && !canRunNeovim) {
+        const refreshed = await refreshNvimAvailability();
+        if (!refreshed.available) return;
+      }
+      if (target === 'neovim' && activeEngine === 'builtin' && dirtyRef.current) {
+        await handleSave();
+      }
+      setEngineOverride(target);
+    },
+    [activeEngine, canRunNeovim, handleSave, refreshNvimAvailability]
+  );
 
   const handleVimCommandSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -422,179 +530,258 @@ export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams
   const activeModeClass = editorVimMode ? vimState.mode.toLowerCase() : 'edit';
   const isVimNonInsert = editorVimMode && vimState.mode !== 'INSERT';
 
-  const handleStageMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const rect = stage.getBoundingClientRect();
-    const x = Math.max(0, Math.min(rect.width - 120, e.clientX - rect.left));
-    const y = Math.max(0, Math.min(rect.height - 32, e.clientY - rect.top));
-    pointerPosRef.current = { x, y };
-    if (pointerBadgeRef.current) {
-      pointerBadgeRef.current.style.transform = `translate3d(${x + 14}px, ${y + 14}px, 0)`;
-    }
-    if (!pointerInside) {
-      setPointerInside(true);
-    }
-  }, [pointerInside]);
+  const handleStageMouseMove = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const rect = stage.getBoundingClientRect();
+      const x = Math.max(0, Math.min(rect.width - 120, e.clientX - rect.left));
+      const y = Math.max(0, Math.min(rect.height - 32, e.clientY - rect.top));
+      pointerPosRef.current = { x, y };
+      if (pointerBadgeRef.current) {
+        pointerBadgeRef.current.style.transform = `translate3d(${x + 14}px, ${y + 14}px, 0)`;
+      }
+      if (!pointerInside) {
+        setPointerInside(true);
+      }
+    },
+    [pointerInside]
+  );
 
   const handleStageMouseLeave = useCallback(() => {
     setPointerInside(false);
   }, []);
 
+  const nvimLabel = nvimAvailability?.editor_name === 'vim' ? 'Vim' : 'Neovim';
+
   return (
-    <div className="panel-shell">
-      <div className="panel-toolbar">
+    <div
+      className={embedded ? 'panel-shell embedded-code-surface' : 'panel-shell'}
+      data-testid={embedded ? 'embedded-code-editor-surface' : 'code-editor-panel'}
+      data-editor-engine={activeEngine}
+    >
+      <div className={embedded ? 'panel-toolbar embedded-code-toolbar' : 'panel-toolbar'}>
         <div className="panel-toolbar-left">
-          <CodeIcon size={14} />
+          {activeEngine === 'neovim' ? <TerminalIcon size={14} /> : <CodeIcon size={14} />}
           <span className="file-path-label">{relPath}</span>
-          {isDirty && <span className="dirty-dot" title={t('editor.unsaved')} />}
+          {activeEngine === 'builtin' && isDirty && (
+            <span className="dirty-dot" title={t('editor.unsaved')} />
+          )}
+          {activeEngine === 'neovim' && (
+            <span className="editor-engine-meta" title={nvimAvailability?.version ?? nvimLabel}>
+              {nvimLabel} PTY
+            </span>
+          )}
         </div>
         <div className="panel-toolbar-right">
-          <button
-            type="button"
-            className={`btn-ghost-sm vim-toggle-btn ${editorVimMode ? 'active' : ''}`}
-            onClick={toggleEditorVimMode}
-            title={t('editor.vimTooltip')}
-            aria-pressed={editorVimMode}
+          <div
+            className="explorer-mode-tabs editor-engine-switch"
+            role="group"
+            aria-label={t('editor.engineSwitchAria')}
           >
-            VIM {editorVimMode ? 'ON' : 'OFF'}
-          </button>
-          <button
-            type="button"
-            className={`btn-ghost-sm vim-toggle-btn ${editorRelativeLineNumbers ? 'active' : ''}`}
-            onClick={() => setEditorRelativeLineNumbers(!editorRelativeLineNumbers)}
-            title={t('editor.relTooltip')}
-            aria-pressed={editorRelativeLineNumbers}
-          >
-            {editorRelativeLineNumbers ? 'REL' : 'ABS'}
-          </button>
-          {isJson && (
+            <button
+              type="button"
+              className={`filter-seg-btn ${activeEngine === 'neovim' ? 'active' : ''}`}
+              disabled={!canRunNeovim}
+              data-testid="editor-engine-neovim"
+              onClick={() => void handleSwitchEngine('neovim')}
+              title={
+                canRunNeovim
+                  ? t('editor.useNeovimTooltip', {
+                      version: nvimAvailability?.version ?? nvimLabel,
+                    })
+                  : t('editor.nvimUnavailableTooltip')
+              }
+            >
+              {nvimLabel}
+            </button>
+            <button
+              type="button"
+              className={`filter-seg-btn ${activeEngine === 'builtin' ? 'active' : ''}`}
+              data-testid="editor-engine-builtin"
+              onClick={() => void handleSwitchEngine('builtin')}
+              title={t('editor.useBuiltinTooltip')}
+            >
+              {t('editor.builtinLabel')}
+            </button>
+          </div>
+
+          {activeEngine === 'builtin' && (
             <>
-              <button type="button" className="btn-ghost-sm" onClick={handleFormatJson}>
-                {t('editor.format')}
+              <button
+                type="button"
+                className={`btn-ghost-sm vim-toggle-btn ${editorVimMode ? 'active' : ''}`}
+                onClick={toggleEditorVimMode}
+                title={t('editor.vimTooltip')}
+                aria-pressed={editorVimMode}
+              >
+                VIM {editorVimMode ? 'ON' : 'OFF'}
               </button>
               <button
                 type="button"
-                className="btn-ghost-sm inline-icon-btn"
-                onClick={() =>
-                  requestOpenPanel('gamedata', relPath.split('/').pop() ?? relPath, { relPath })
-                }
+                className={`btn-ghost-sm vim-toggle-btn ${editorRelativeLineNumbers ? 'active' : ''}`}
+                onClick={() => setEditorRelativeLineNumbers(!editorRelativeLineNumbers)}
+                title={t('editor.relTooltip')}
+                aria-pressed={editorRelativeLineNumbers}
               >
-                <SlidersIcon size={13} />
-                <span>{t('editor.openVisual')}</span>
+                {editorRelativeLineNumbers ? 'REL' : 'ABS'}
               </button>
+              {isJson && (
+                <button type="button" className="btn-ghost-sm" onClick={handleFormatJson}>
+                  {t('editor.format')}
+                </button>
+              )}
             </>
           )}
-          <button
-            type="button"
-            className="btn-primary-sm"
-            onClick={() => void handleSave()}
-            disabled={saving || !isDirty}
-          >
-            {saving ? t('editor.saving') : t('editor.save')}
-          </button>
-        </div>
-      </div>
 
-      {error && <div className="banner-error">{error}</div>}
-      {loading && <div className="panel-loading">{t('editor.loading')}</div>}
-
-      <div
-        ref={stageRef}
-        className="code-editor-stage"
-        onMouseMove={handleStageMouseMove}
-        onMouseLeave={handleStageMouseLeave}
-      >
-        <div
-          ref={hostRef}
-          className={`code-editor-container ${
-            editorVimMode ? `vim-mode-${activeModeClass}` : ''
-          } ${isVimNonInsert ? 'vim-non-insert vim-normal-caret' : ''}`}
-          data-vim-non-insert={isVimNonInsert ? 'true' : 'false'}
-        />
-        {isVimNonInsert && editorVimPointerIndicator && pointerInside && (
-          <div
-            ref={pointerBadgeRef}
-            className={`vim-pointer-badge mode-${activeModeClass}`}
-            style={{
-              transform: `translate3d(${pointerPosRef.current.x + 14}px, ${pointerPosRef.current.y + 14}px, 0)`,
-            }}
-            aria-hidden="true"
-            data-testid="vim-pointer-indicator"
-          >
-            <span className="vim-pointer-mode">{vimState.mode}</span>
-            <span className="vim-pointer-hint">
-              {vimState.pendingKey
-                ? vimState.pendingKey
-                : vimState.mode === 'NORMAL'
-                  ? t('editor.vimHintNormal')
-                  : vimState.mode === 'VISUAL'
-                    ? t('editor.vimHintVisual')
-                    : t('editor.vimHintCommand')}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {editorVimMode && vimState.mode === 'COMMAND' && (
-        <form className="vim-command-bar" onSubmit={handleVimCommandSubmit}>
-          <span className="vim-command-prefix">{vimState.commandPrefix}</span>
-          <input
-            ref={cmdInputRef}
-            type="text"
-            className="vim-command-input"
-            value={vimState.commandInput}
-            onChange={(e) =>
-              updateVimState({ ...vimState, commandInput: e.target.value })
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                updateVimState({ ...vimState, mode: 'NORMAL', commandInput: '' });
-                viewRef.current?.focus();
+          {!embedded && isJson && (
+            <button
+              type="button"
+              className="btn-ghost-sm inline-icon-btn"
+              onClick={() =>
+                requestOpenPanel('gamedata', relPath.split('/').pop() ?? relPath, { relPath })
               }
-            }}
-            placeholder={
-              vimState.commandPrefix === ':'
-                ? t('editor.vimCmdPlaceholder')
-                : t('editor.vimSearchPlaceholder')
-            }
-          />
-        </form>
-      )}
+            >
+              <SlidersIcon size={13} />
+              <span>{t('editor.openVisual')}</span>
+            </button>
+          )}
 
-      {/* Neovim-inspired lualine statusline */}
-      <div className="lualine-bar" data-testid="neovim-statusline">
-        <div className="lualine-left">
-          <span className={`lualine-mode mode-${activeModeClass}`}>{activeModeLabel}</span>
-          <span className="lualine-file">
-            {relPath}
-            {isDirty ? ' [+]' : ''}
-          </span>
-          {vimState.pendingKey && (
-            <span className="lualine-pending">{vimState.pendingKey}</span>
+          {activeEngine === 'builtin' && (
+            <button
+              type="button"
+              className="btn-primary-sm"
+              onClick={() => void handleSave()}
+              disabled={saving || !isDirty}
+            >
+              {saving ? t('editor.saving') : t('editor.save')}
+            </button>
           )}
-          {vimState.statusMessage && !jsonError && (
-            <span className="lualine-msg">{vimState.statusMessage}</span>
-          )}
-          {jsonError && (
-            <span className="lualine-msg error">JSON: {jsonError}</span>
-          )}
-        </div>
-        <div className="lualine-right tabular-num">
-          <span>{languageLabel}</span>
-          <span>·</span>
-          <span>UTF-8</span>
-          <span>·</span>
-          <span>{editorRelativeLineNumbers ? 'RNU' : 'NU'}</span>
-          <span>·</span>
-          <span>
-            {t('editor.statusLineCol', { line: cursorPos.line, col: cursorPos.col })}
-          </span>
-          <span>·</span>
-          <span>{scrollPct}</span>
         </div>
       </div>
+
+      {activeEngine === 'neovim' ? (
+        <EmbeddedNeovimEditor
+          relPath={relPath}
+          onFileChanged={() => {
+            onExternalDiskChangeRef.current?.();
+          }}
+          onFallbackToBuiltin={() => setEngineOverride('builtin')}
+        />
+      ) : (
+        <>
+          {error && <div className="banner-error">{error}</div>}
+          {loading && <div className="panel-loading">{t('editor.loading')}</div>}
+
+          <div
+            ref={stageRef}
+            className="code-editor-stage"
+            onMouseMove={handleStageMouseMove}
+            onMouseLeave={handleStageMouseLeave}
+          >
+            <div
+              ref={hostRef}
+              className={`code-editor-container ${
+                editorVimMode ? `vim-mode-${activeModeClass}` : ''
+              } ${isVimNonInsert ? 'vim-non-insert vim-normal-caret' : ''}`}
+              data-vim-non-insert={isVimNonInsert ? 'true' : 'false'}
+            />
+            {isVimNonInsert && editorVimPointerIndicator && pointerInside && (
+              <div
+                ref={pointerBadgeRef}
+                className={`vim-pointer-badge mode-${activeModeClass}`}
+                style={{
+                  transform: `translate3d(${pointerPosRef.current.x + 14}px, ${pointerPosRef.current.y + 14}px, 0)`,
+                }}
+                aria-hidden="true"
+                data-testid="vim-pointer-indicator"
+              >
+                <span className="vim-pointer-mode">{vimState.mode}</span>
+                <span className="vim-pointer-hint">
+                  {vimState.pendingKey
+                    ? vimState.pendingKey
+                    : vimState.mode === 'NORMAL'
+                      ? t('editor.vimHintNormal')
+                      : vimState.mode === 'VISUAL'
+                        ? t('editor.vimHintVisual')
+                        : t('editor.vimHintCommand')}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {editorVimMode && vimState.mode === 'COMMAND' && (
+            <form className="vim-command-bar" onSubmit={handleVimCommandSubmit}>
+              <span className="vim-command-prefix">{vimState.commandPrefix}</span>
+              <input
+                ref={cmdInputRef}
+                type="text"
+                className="vim-command-input"
+                value={vimState.commandInput}
+                onChange={(e) =>
+                  updateVimState({ ...vimState, commandInput: e.target.value })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    updateVimState({ ...vimState, mode: 'NORMAL', commandInput: '' });
+                    viewRef.current?.focus();
+                  }
+                }}
+                placeholder={
+                  vimState.commandPrefix === ':'
+                    ? t('editor.vimCmdPlaceholder')
+                    : t('editor.vimSearchPlaceholder')
+                }
+              />
+            </form>
+          )}
+
+          {/* Neovim-inspired lualine statusline */}
+          <div className="lualine-bar" data-testid="neovim-statusline">
+            <div className="lualine-left">
+              <span className={`lualine-mode mode-${activeModeClass}`}>{activeModeLabel}</span>
+              <span className="lualine-file">
+                {relPath}
+                {isDirty ? ' [+]' : ''}
+              </span>
+              {vimState.pendingKey && (
+                <span className="lualine-pending">{vimState.pendingKey}</span>
+              )}
+              {vimState.statusMessage && !jsonError && (
+                <span className="lualine-msg">{vimState.statusMessage}</span>
+              )}
+              {jsonError && (
+                <span className="lualine-msg error">JSON: {jsonError}</span>
+              )}
+            </div>
+            <div className="lualine-right tabular-num">
+              <span>{languageLabel}</span>
+              <span>·</span>
+              <span>UTF-8</span>
+              <span>·</span>
+              <span>{editorRelativeLineNumbers ? 'RNU' : 'NU'}</span>
+              <span>·</span>
+              <span>
+                {t('editor.statusLineCol', { line: cursorPos.line, col: cursorPos.col })}
+              </span>
+              <span>·</span>
+              <span>{scrollPct}</span>
+            </div>
+          </div>
+        </>
+      )}
     </div>
+  );
+};
+
+export const CodeEditorPanel: React.FC<IDockviewPanelProps<CodeEditorPanelParams>> = ({
+  params,
+}) => {
+  return (
+    <CodeEditorSurface
+      relPath={params.relPath}
+      initialEngine={params.initialEngine}
+    />
   );
 };
