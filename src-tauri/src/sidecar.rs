@@ -34,6 +34,10 @@ pub struct PiCancellationHandle {
 }
 
 impl PiCancellationHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn reset_for_new_turn(&self) {
         self.cancel_flag.store(false, Ordering::SeqCst);
         self.active_pgid.store(0, Ordering::SeqCst);
@@ -5845,18 +5849,21 @@ reviewer = "claude:claude-sonnet-5-5"
     #[test]
     fn pi_cancellation_handle_tracks_state_without_locks() {
         let handle = PiCancellationHandle::new();
+        let cloned = handle.clone();
         assert!(!handle.is_cancelled());
-        assert!(!handle.cancel());
+        assert!(!cloned.is_cancelled());
 
-        handle.begin_turn();
+        handle.reset_for_new_turn();
         assert!(!handle.is_cancelled());
         handle.set_active_pgid(0);
-        assert!(handle.cancel());
+        cloned.cancel();
         assert!(handle.is_cancelled());
+        assert!(handle.cancel_flag_arc().load(Ordering::SeqCst));
 
         handle.clear_active_pgid();
-        handle.begin_turn();
+        handle.reset_for_new_turn();
         assert!(!handle.is_cancelled());
+        assert!(!cloned.is_cancelled());
     }
 
     #[test]
@@ -5874,7 +5881,7 @@ reviewer = "claude:claude-sonnet-5-5"
         assert!(!session_dir.join("turn-2.jsonl").exists());
         assert!(session_dir.join("readme.txt").exists());
 
-        let archive_dir = session_dir.join("archived");
+        let archive_dir = session_dir.join("archive");
         let archived_count = fs::read_dir(&archive_dir)
             .unwrap()
             .filter_map(Result::ok)
