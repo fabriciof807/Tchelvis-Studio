@@ -4,13 +4,10 @@ import { EditorView, keymap, highlightActiveLine } from '@codemirror/view';
 import { markdown } from '@codemirror/lang-markdown';
 import { autocompletion, type CompletionContext } from '@codemirror/autocomplete';
 import type { IDockviewPanelProps } from 'dockview-react';
-import {
-  ipc,
-  listenEvent,
-  type FsChangedPayload,
-} from '../types/ipc';
+import { ipc } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
+import { useExternalFileSync } from '../hooks/useExternalFileSync';
 import {
   buildMarkdownIndex,
   getWikilinkCompletions,
@@ -76,12 +73,12 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
   const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
   const nvimAvailability = useWorkspaceStore((s) => s.nvimAvailability);
   const refreshNvimAvailability = useWorkspaceStore((s) => s.refreshNvimAvailability);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
 
   const [content, setContent] = useState<string>('');
   const [savedContent, setSavedContent] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [externalConflict, setExternalConflict] = useState<boolean>(false);
   const [collisionChoices, setCollisionChoices] = useState<string[] | null>(null);
   const [missingTarget, setMissingTarget] = useState<string | null>(null);
   const [useNeovim, setUseNeovim] = useState<boolean>(false);
@@ -133,7 +130,6 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
       currentContentRef.current = res.content;
       setSavedContent(res.content);
       setContent(res.content);
-      setExternalConflict(false);
 
       if (editorViewRef.current) {
         const view = editorViewRef.current;
@@ -151,6 +147,14 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
     }
   }, [relPath]);
 
+  const { externalConflict, clearConflict } = useExternalFileSync({
+    relPath,
+    enabled: !useNeovim,
+    isDirty,
+    savedSha256Ref,
+    onReloadFromDisk: loadFromDisk,
+  });
+
   useEffect(() => {
     void loadFromDisk();
   }, [loadFromDisk]);
@@ -162,11 +166,16 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
       savedSha256Ref.current = ack.sha256;
       savedContentRef.current = textToSave;
       setSavedContent(textToSave);
-      setExternalConflict(false);
+      clearConflict();
+      pushToast({
+        kind: 'success',
+        title: t('toast.savedFile', { path: relPath }),
+        durationMs: 2200,
+      });
     } catch (err) {
       setErrorMsg(t('md.saveError', { error: err instanceof Error ? err.message : String(err) }));
     }
-  }, [relPath, t]);
+  }, [relPath, clearConflict, pushToast, t]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -190,27 +199,6 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
 
   const handleWikilinkClickRef = useRef(handleWikilinkClick);
   handleWikilinkClickRef.current = handleWikilinkClick;
-
-  // Listen to external FS changes
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void listenEvent<FsChangedPayload>('fs://changed', (payload) => {
-      if (payload.rel_path !== relPath) return;
-      if (payload.sha256 && payload.sha256 === savedSha256Ref.current) {
-        return;
-      }
-      if (!isDirtyRef.current) {
-        void loadFromDisk();
-      } else {
-        setExternalConflict(true);
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [relPath, loadFromDisk]);
 
   // Initialize unified Obsidian-style Live Preview CodeMirror editor
   useEffect(() => {
@@ -369,16 +357,23 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
       </div>
 
       {externalConflict && (
-        <div className="banner-warning">
+        <div className="banner-warning" data-testid="external-conflict-banner">
           <span>{t('md.externalConflict')}</span>
           <div className="banner-actions">
-            <button type="button" className="btn-warn-sm" onClick={() => void loadFromDisk()}>
+            <button
+              type="button"
+              className="btn-warn-sm"
+              onClick={() => {
+                clearConflict();
+                void loadFromDisk();
+              }}
+            >
               {t('md.reloadFromDisk')}
             </button>
             <button
               type="button"
               className="btn-ghost-sm"
-              onClick={() => setExternalConflict(false)}
+              onClick={clearConflict}
             >
               {t('md.keepBuffer')}
             </button>

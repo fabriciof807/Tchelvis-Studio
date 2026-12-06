@@ -7,6 +7,7 @@ import {
   AlertCircleIcon,
   CheckCircleIcon,
   CloseIcon,
+  CodeIcon,
   FileDiffIcon,
   GamepadIcon,
   GitBranchIcon,
@@ -15,6 +16,7 @@ import {
   SquareIcon,
   TrashIcon,
 } from './Icons';
+import { resolvePanelForWorkspaceFile } from '../lib/workspaceFileRouter';
 
 interface DiffSection {
   filePath: string;
@@ -57,6 +59,7 @@ export const BranchReviewModal: React.FC = () => {
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const previewBranch = useWorkspaceStore((s) => s.previewBranch);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
   const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
 
@@ -182,7 +185,9 @@ export const BranchReviewModal: React.FC = () => {
       }
       const res = await mergeBranchIntoMain(branchReviewTarget, false);
       if (res.merged) {
-        setMergeMessage(res.message || t('git.mergeSuccess'));
+        const msg = res.message || t('git.mergeSuccess');
+        setMergeMessage(msg);
+        pushToast({ kind: 'success', title: msg });
         await loadDiff(branchReviewTarget, true);
       } else {
         setMergeError(res.message);
@@ -192,6 +197,12 @@ export const BranchReviewModal: React.FC = () => {
     } finally {
       setMergeBusy(false);
     }
+  };
+
+  const handleOpenFileInEditor = (relPath: string) => {
+    const resolved = resolvePanelForWorkspaceFile(relPath);
+    requestOpenPanel(resolved.panelType, resolved.title, resolved.params);
+    closeBranchReview();
   };
 
   const handleConfirmStashMerge = async () => {
@@ -515,22 +526,44 @@ export const BranchReviewModal: React.FC = () => {
                       >
                         <span className="branch-file-path">{t('git.allFiles')}</span>
                       </button>
-                      {diffData.files.map((file) => (
-                        <button
-                          key={`${file.status}-${file.path}`}
-                          type="button"
-                          className={`branch-file-row ${selectedFile === file.path ? 'active' : ''}`}
-                          onClick={() => setSelectedFile(file.path)}
-                          title={file.path}
-                        >
-                          <span
-                            className={`branch-file-status status-${file.status.toLowerCase()}`}
+                      {diffData.files.map((file) => {
+                        const isDeleted = file.status.trim().toUpperCase().startsWith('D');
+                        return (
+                          <div
+                            key={`${file.status}-${file.path}`}
+                            className={`branch-file-row-wrap ${selectedFile === file.path ? 'active' : ''}`}
                           >
-                            {file.status}
-                          </span>
-                          <span className="branch-file-path">{file.path}</span>
-                        </button>
-                      ))}
+                            <button
+                              type="button"
+                              className={`branch-file-row ${selectedFile === file.path ? 'active' : ''}`}
+                              onClick={() => setSelectedFile(file.path)}
+                              title={file.path}
+                            >
+                              <span
+                                className={`branch-file-status status-${file.status.toLowerCase()}`}
+                              >
+                                {file.status}
+                              </span>
+                              <span className="branch-file-path">{file.path}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-icon-xs branch-file-open-btn"
+                              data-testid={`branch-open-file-${file.path}`}
+                              disabled={isDeleted}
+                              title={
+                                isDeleted
+                                  ? t('branchReview.deletedFileDisabled')
+                                  : t('branchReview.openInEditor')
+                              }
+                              aria-label={t('branchReview.openInEditor')}
+                              onClick={() => handleOpenFileInEditor(file.path)}
+                            >
+                              <CodeIcon size={11} />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -552,6 +585,32 @@ export const BranchReviewModal: React.FC = () => {
               </aside>
 
               <div className="branch-review-diff-pane" data-testid="branch-review-diff-pane">
+                {selectedFile && (() => {
+                  const fileEntry = diffData.files.find((f) => f.path === selectedFile);
+                  const isDeleted = Boolean(
+                    fileEntry?.status.trim().toUpperCase().startsWith('D')
+                  );
+                  return (
+                    <div className="branch-diff-file-bar">
+                      <span className="branch-diff-file-name truncate-text">{selectedFile}</span>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm inline-icon-btn"
+                        data-testid="branch-diff-open-editor-btn"
+                        disabled={isDeleted}
+                        title={
+                          isDeleted
+                            ? t('branchReview.deletedFileDisabled')
+                            : t('branchReview.openInEditor')
+                        }
+                        onClick={() => handleOpenFileInEditor(selectedFile)}
+                      >
+                        <CodeIcon size={12} />
+                        <span>{t('branchReview.openInEditor')}</span>
+                      </button>
+                    </div>
+                  );
+                })()}
                 {visibleDiffLines.length === 0 || !diffData.diff.trim() ? (
                   <div className="branch-review-empty">
                     {t('git.noChanges', { base: baseBranch })}

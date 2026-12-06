@@ -1,7 +1,13 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { IDockviewPanelProps } from 'dockview-react';
-import { ipc, type KanbanCard, type KanbanColumn, type KanbanPriority } from '../types/ipc';
+import {
+  ipc,
+  type KanbanCard,
+  type KanbanColumn,
+  type KanbanPriority,
+  type LoopRunState,
+} from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
@@ -12,9 +18,11 @@ import {
   CodeIcon,
   FileTextIcon,
   ImageIcon,
+  MessageSquareIcon,
   PaperclipIcon,
   PlusIcon,
   RefreshIcon,
+  RepeatIcon,
   SlidersIcon,
   TrashIcon,
 } from '../components/Icons';
@@ -47,8 +55,13 @@ function renderFileKindIcon(relPath: string, size = 12): React.ReactNode {
   return <FileTextIcon size={size} />;
 }
 
+export interface KanbanPanelParams {
+  focusCardId?: string;
+}
+
 interface KanbanCardItemProps {
   card: KanbanCard;
+  linkedLoopRun?: LoopRunState;
   prevColId: string | null;
   nextColId: string | null;
   isKeyboardSelected: boolean;
@@ -72,6 +85,8 @@ interface KanbanCardItemProps {
   onCancelEdit: () => void;
   onDeleteCard: (cardId: string) => void;
   onSendToLoop: (card: KanbanCard) => void;
+  onDiscussInChat: (card: KanbanCard) => void;
+  onOpenLoopRun: (runId: string) => void;
   onMoveCard: (cardId: string, targetColId: string) => void;
   onDragStartCard: (cardId: string) => void;
   onDragEndCard: () => void;
@@ -79,6 +94,7 @@ interface KanbanCardItemProps {
 
 const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
   card,
+  linkedLoopRun,
   prevColId,
   nextColId,
   isKeyboardSelected,
@@ -102,6 +118,8 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
   onCancelEdit,
   onDeleteCard,
   onSendToLoop,
+  onDiscussInChat,
+  onOpenLoopRun,
   onMoveCard,
   onDragStartCard,
   onDragEndCard,
@@ -537,6 +555,73 @@ const KanbanCardItem: React.FC<KanbanCardItemProps> = memo(({
           ))}
         </div>
       )}
+
+      {card.loop_run_id && (
+        <div
+          className="kanban-card-loop-row"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className={`kanban-loop-badge status-${linkedLoopRun?.status ?? 'unavailable'}`}
+            data-testid={`kanban-card-loop-badge-${card.id}`}
+            title={
+              linkedLoopRun
+                ? t('kanban.linkedLoopOpen', {
+                    runId: card.loop_run_id,
+                    status: linkedLoopRun.raw_status ?? linkedLoopRun.status,
+                  })
+                : t('kanban.linkedLoopMissing', { runId: card.loop_run_id })
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              if (card.loop_run_id) {
+                onOpenLoopRun(card.loop_run_id);
+              }
+            }}
+          >
+            <RepeatIcon size={11} />
+            <span className="kanban-loop-status-label">
+              {linkedLoopRun ? (linkedLoopRun.raw_status ?? linkedLoopRun.status) : 'unavailable'}
+            </span>
+            <span className="kanban-loop-run-id tabular-num">
+              {card.loop_run_id.slice(0, 14)}
+            </span>
+          </button>
+        </div>
+      )}
+
+      <div
+        className="kanban-card-quick-actions"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          className="kanban-quick-btn"
+          data-testid={`kanban-discuss-chat-${card.id}`}
+          title={t('kanban.discussInChat')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDiscussInChat(card);
+          }}
+        >
+          <MessageSquareIcon size={11} />
+          <span>{t('kanban.discussInChat')}</span>
+        </button>
+        <button
+          type="button"
+          className="kanban-quick-btn"
+          data-testid={`kanban-send-loop-${card.id}`}
+          title={t('kanban.sendToLoop')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSendToLoop(card);
+          }}
+        >
+          <RepeatIcon size={11} />
+          <span>{t('kanban.sendToLoopShort')}</span>
+        </button>
+      </div>
     </div>
   );
 });
@@ -546,6 +631,7 @@ KanbanCardItem.displayName = 'KanbanCardItem';
 interface KanbanColumnViewProps {
   col: KanbanColumn;
   colCards: KanbanCard[];
+  loopRunsById: Map<string, LoopRunState>;
   prevColId: string | null;
   nextColId: string | null;
   isDropTarget: boolean;
@@ -576,6 +662,8 @@ interface KanbanColumnViewProps {
   onCancelEdit: () => void;
   onDeleteCard: (cardId: string) => void;
   onSendToLoop: (card: KanbanCard) => void;
+  onDiscussInChat: (card: KanbanCard) => void;
+  onOpenLoopRun: (runId: string) => void;
   onMoveCard: (cardId: string, targetColId: string) => void;
   onDragStartCard: (cardId: string) => void;
   onDragEndCard: () => void;
@@ -584,6 +672,7 @@ interface KanbanColumnViewProps {
 const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   col,
   colCards,
+  loopRunsById,
   prevColId,
   nextColId,
   isDropTarget,
@@ -614,6 +703,8 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
   onCancelEdit,
   onDeleteCard,
   onSendToLoop,
+  onDiscussInChat,
+  onOpenLoopRun,
   onMoveCard,
   onDragStartCard,
   onDragEndCard,
@@ -701,6 +792,7 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
               <KanbanCardItem
                 key={card.id}
                 card={card}
+                linkedLoopRun={card.loop_run_id ? loopRunsById.get(card.loop_run_id) : undefined}
                 prevColId={prevColId}
                 nextColId={nextColId}
                 isKeyboardSelected={selectedCardId === card.id}
@@ -724,6 +816,8 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
                 onCancelEdit={onCancelEdit}
                 onDeleteCard={onDeleteCard}
                 onSendToLoop={onSendToLoop}
+                onDiscussInChat={onDiscussInChat}
+                onOpenLoopRun={onOpenLoopRun}
                 onMoveCard={onMoveCard}
                 onDragStartCard={onDragStartCard}
                 onDragEndCard={onDragEndCard}
@@ -738,26 +832,51 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
 
 KanbanColumnView.displayName = 'KanbanColumnView';
 
-export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
+export const KanbanPanel: React.FC<IDockviewPanelProps<KanbanPanelParams>> = ({ params }) => {
   const { t } = useI18n();
   const kanbanBoard = useWorkspaceStore((s) => s.kanbanBoard);
+  const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const openChatWithDraft = useWorkspaceStore((s) => s.openChatWithDraft);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
+  const persistedPriority = useWorkspaceStore((s) => s.workspaceFilters.kanbanPriority);
+  const updateWorkspaceFilters = useWorkspaceStore((s) => s.updateWorkspaceFilters);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [priorityFilter, setPriorityFilter] = useState<string>('all');
+  const priorityFilter = persistedPriority || 'all';
+  const setPriorityFilter = useCallback(
+    (next: string) => {
+      updateWorkspaceFilters({ kanbanPriority: next });
+    },
+    [updateWorkspaceFilters]
+  );
   const dragCardIdRef = useRef<string | null>(null);
   const [dropTargetColId, setDropTargetColId] = useState<string | null>(null);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(params?.focusCardId ?? null);
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editPriority, setEditPriority] = useState<string>('medium');
   const [editLabels, setEditLabels] = useState('');
   const [editLinkedFiles, setEditLinkedFiles] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+
+  const loopRunsById = useMemo(() => {
+    const map = new Map<string, LoopRunState>();
+    for (const run of loopRuns) {
+      map.set(run.run_id, run);
+    }
+    return map;
+  }, [loopRuns]);
+
+  useEffect(() => {
+    if (params?.focusCardId) {
+      setSelectedCardId(params.focusCardId);
+    }
+  }, [params?.focusCardId]);
   const [error, setError] = useState<string | null>(null);
   const [addingColumn, setAddingColumn] = useState(false);
   const [newColumnTitle, setNewColumnTitle] = useState('');
@@ -862,6 +981,10 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
         linked_files: mentionedInTitle,
       });
       await refreshKanbanBoard();
+      pushToast({
+        kind: 'success',
+        title: t('kanban.cardCreatedToast', { title: raw }),
+      });
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -869,7 +992,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     } finally {
       setBusy(false);
     }
-  }, [busy, validProjectPaths, refreshKanbanBoard]);
+  }, [busy, validProjectPaths, refreshKanbanBoard, pushToast, t]);
 
   const handleMoveCard = useCallback(async (cardId: string, targetColumnId: string) => {
     setError(null);
@@ -1015,8 +1138,45 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
     requestOpenPanel('loops', 'Loops', {
       draftTitle: card.title,
       draftSpec: spec,
+      draftCardId: card.id,
     });
   }, [requestOpenPanel, validProjectPaths]);
+
+  const handleDiscussInChat = useCallback(
+    (card: KanbanCard) => {
+      const descTrimmed = card.description.trim();
+      const linked = Array.from(
+        new Set([
+          ...(card.linked_files ?? []),
+          ...extractValidAtMentions(descTrimmed, validProjectPaths),
+        ])
+      );
+      const attachments = linked.map((relPath) => ({
+        type: 'project_file' as const,
+        image_path: relPath,
+        user_note: card.title,
+      }));
+      const refsLine =
+        linked.length > 0 ? `\n${linked.map((p) => `@${p}`).join(' ')}` : '';
+      const draft = descTrimmed
+        ? `Kanban [${card.priority}] "${card.title}":\n${descTrimmed}${refsLine}`
+        : `Kanban [${card.priority}] "${card.title}"${refsLine}`;
+      openChatWithDraft({
+        draft,
+        mode: 'replace',
+        attachments,
+        focus: true,
+      });
+    },
+    [openChatWithDraft, validProjectPaths]
+  );
+
+  const handleOpenLoopRun = useCallback(
+    (runId: string) => {
+      requestOpenPanel('loops', 'Loops', { runId });
+    },
+    [requestOpenPanel]
+  );
 
   const handleDragStartCard = useCallback((cardId: string) => {
     dragCardIdRef.current = cardId;
@@ -1161,6 +1321,7 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
               key={col.id}
               col={col}
               colCards={colCards}
+              loopRunsById={loopRunsById}
               prevColId={prevColId}
               nextColId={nextColId}
               isDropTarget={dropTargetColId === col.id}
@@ -1191,6 +1352,8 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
               onCancelEdit={handleCancelEdit}
               onDeleteCard={handleDeleteCard}
               onSendToLoop={handleSendToLoop}
+              onDiscussInChat={handleDiscussInChat}
+              onOpenLoopRun={handleOpenLoopRun}
               onMoveCard={handleMoveCard}
               onDragStartCard={handleDragStartCard}
               onDragEndCard={handleDragEndCard}

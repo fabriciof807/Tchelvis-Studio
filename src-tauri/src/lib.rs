@@ -22,10 +22,10 @@ use kanban::KanbanBoardCache;
 use preview::PreviewManager;
 use pty::{detect_nvim_availability, NvimAvailability, PtyManager};
 use sidecar::{
-    create_pi_adapter,
+    create_pi_adapter_with_cancel,
     discover_provider_models_with_workspace as sidecar_discover_provider_models, list_lenses,
-    publish_lens, read_lens_html, ControlSocket, DefaultTchelvisAdapter, PiSidecarAdapter,
-    TchelvisAdapter,
+    publish_lens, read_lens_html, reset_pi_session, ControlSocket, DefaultTchelvisAdapter,
+    PiCancellationHandle, PiSidecarAdapter, TchelvisAdapter,
 };
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -145,6 +145,8 @@ pub struct AppStateInner {
     pub loop_state_cache: Mutex<LoopStateCache>,
     pub pty_manager: PtyManager,
     pub pi_adapter: Arc<Mutex<Box<dyn PiSidecarAdapter>>>,
+    pub pi_cancel: PiCancellationHandle,
+    pub local_llm_cancel_notify: Arc<tokio::sync::Notify>,
     pub tchelvis: Box<dyn TchelvisAdapter>,
     pub preview_manager: Arc<Mutex<PreviewManager>>,
     pub compositor: Arc<dyn CompositorAdapter>,
@@ -171,7 +173,11 @@ impl Deref for AppState {
 
 impl AppState {
     pub fn new(global_config: GlobalConfig) -> Self {
-        let pi_adapter = create_pi_adapter(&global_config.sidecar.dpi_backend_bin);
+        let pi_cancel = PiCancellationHandle::default();
+        let pi_adapter = create_pi_adapter_with_cancel(
+            &global_config.sidecar.dpi_backend_bin,
+            pi_cancel.clone(),
+        );
         let tchelvis = Box::new(DefaultTchelvisAdapter {
             bin_name: global_config.sidecar.tchelvis_bin.clone(),
         });
@@ -190,6 +196,8 @@ impl AppState {
                 loop_state_cache: Mutex::new(LoopStateCache::default()),
                 pty_manager: PtyManager::new(),
                 pi_adapter: Arc::new(Mutex::new(pi_adapter)),
+                pi_cancel,
+                local_llm_cancel_notify: Arc::new(tokio::sync::Notify::new()),
                 tchelvis,
                 preview_manager: Arc::new(Mutex::new(PreviewManager::new())),
                 compositor,
@@ -576,11 +584,23 @@ pub fn cmd_pi_send_message(
     envelope: AmbientEnvelope,
 ) -> Result<PiTurnAck, String> {
     let root = state.active_root()?;
+    state.pi_cancel.reset_for_new_turn();
     let mut pi = state
         .pi_adapter
         .lock()
         .map_err(|_| "pi_adapter mutex poisoned".to_string())?;
     pi.send_message(&root, &envelope)
+}
+
+pub fn cmd_pi_cancel_turn(state: &AppStateInner) {
+    state.pi_cancel.cancel();
+    state.local_llm_cancel_notify.notify_waiters();
+}
+
+pub fn cmd_pi_reset_session(state: &AppStateInner) -> Result<usize, String> {
+    cmd_pi_cancel_turn(state);
+    let root = state.active_root()?;
+    reset_pi_session(&root)
 }
 
 fn configured_pi_bin_name(state: &AppStateInner) -> String {
@@ -610,7 +630,7 @@ pub fn cmd_pi_configure_provider(
     if status.pi_available {
         if let Ok(mut pi) = state.pi_adapter.lock() {
             if pi.mode() == "offline" {
-                *pi = create_pi_adapter(&bin_name);
+                *pi = create_pi_adapter_with_cancel(&bin_name, state.pi_cancel.clone());
             }
         }
     }
@@ -1514,6 +1534,7 @@ mod desktop_ipc {
         envelope: AmbientEnvelope,
     ) -> Result<PiTurnAck, String> {
         let root = state.active_root()?;
+        state.pi_cancel.reset_for_new_turn();
         let pi_adapter = Arc::clone(&state.pi_adapter);
         tokio::task::spawn_blocking(move || {
             let mut pi = pi_adapter
@@ -1523,6 +1544,17 @@ mod desktop_ipc {
         })
         .await
         .map_err(|e| format!("pi_send_message task failed: {e}"))?
+    }
+
+    #[tauri::command]
+    pub fn pi_cancel_turn(state: State<'_, AppState>) {
+        cmd_pi_cancel_turn(&state);
+    }
+
+    #[tauri::command]
+    pub async fn pi_reset_session(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+        let archived = run_blocking(&state, cmd_pi_reset_session).await?;
+        Ok(serde_json::json!({ "archived_files": archived }))
     }
 
     #[tauri::command]
@@ -2186,9 +2218,13 @@ mod desktop_ipc {
 
     #[tauri::command]
     pub async fn local_llm_chat(
+        state: State<'_, AppState>,
         req: LocalLlmChatRequest,
     ) -> Result<LocalLlmChatResponse, String> {
-        local_llm::send_local_llm_chat(req).await
+        state.pi_cancel.reset_for_new_turn();
+        let cancel_flag = state.pi_cancel.cancel_flag_arc();
+        let cancel_notify = Arc::clone(&state.local_llm_cancel_notify);
+        local_llm::send_local_llm_chat_cancellable(req, cancel_flag, cancel_notify).await
     }
 
     #[tauri::command]
@@ -2370,6 +2406,8 @@ mod desktop_ipc {
                 pty_resize,
                 pty_kill,
                 pi_send_message,
+                pi_cancel_turn,
+                pi_reset_session,
                 pi_get_setup_status,
                 pi_check_provider,
                 pi_configure_provider,

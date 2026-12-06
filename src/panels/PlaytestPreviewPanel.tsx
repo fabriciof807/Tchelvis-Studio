@@ -97,7 +97,10 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
-  const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
+  const openChatWithDraft = useWorkspaceStore((s) => s.openChatWithDraft);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
+  const workspaceFilters = useWorkspaceStore((s) => s.workspaceFilters);
+  const updateWorkspaceFilters = useWorkspaceStore((s) => s.updateWorkspaceFilters);
   const setPreviewLightboxOpen = useWorkspaceStore((s) => s.setPreviewLightboxOpen);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
   const startBranchPreview = useWorkspaceStore((s) => s.startBranchPreview);
@@ -124,20 +127,22 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
     return 'main';
   }, [localBranches]);
   const [selectedBranch, setSelectedBranch] = useState<string>(
-    gitBranches?.current_branch ?? ''
+    workspaceFilters.playtestBranch || gitBranches?.current_branch || ''
   );
 
   useEffect(() => {
     const names = localBranches.map((b) => b.name);
     if (selectedBranch && names.includes(selectedBranch)) return;
-    if (gitBranches?.current_branch) {
+    if (workspaceFilters.playtestBranch && names.includes(workspaceFilters.playtestBranch)) {
+      setSelectedBranch(workspaceFilters.playtestBranch);
+    } else if (gitBranches?.current_branch) {
       setSelectedBranch(gitBranches.current_branch);
     } else if (names.length > 0) {
       setSelectedBranch(names[0]);
     } else {
       setSelectedBranch('');
     }
-  }, [gitBranches?.current_branch, localBranches, selectedBranch]);
+  }, [gitBranches?.current_branch, localBranches, selectedBranch, workspaceFilters.playtestBranch]);
 
   const engineId = workspace?.project_config?.engine ?? 'web';
   const engineProfile = getEngineProfile(engineId);
@@ -155,7 +160,7 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   );
 
   const [viewMode, setViewMode] = useState<'canvas' | 'runner'>(
-    shouldDefaultToCanvas ? 'canvas' : 'runner'
+    workspaceFilters.playtestViewMode || (shouldDefaultToCanvas ? 'canvas' : 'runner')
   );
   const [detectingStack, setDetectingStack] = useState(false);
   const [runCmdDraft, setRunCmdDraft] = useState(
@@ -166,7 +171,9 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   );
 
   useEffect(() => {
-    setViewMode(shouldDefaultToCanvas ? 'canvas' : 'runner');
+    setViewMode(
+      workspaceFilters.playtestViewMode || (shouldDefaultToCanvas ? 'canvas' : 'runner')
+    );
     setRunCmdDraft(workspace?.project_config?.run_command || engineProfile.defaultRunCommand);
     setBuildCmdDraft(
       workspace?.project_config?.build_command || engineProfile.defaultBuildCommand || ''
@@ -177,6 +184,7 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
     workspace?.root_path,
     workspace?.project_config?.run_command,
     workspace?.project_config?.build_command,
+    workspaceFilters.playtestViewMode,
     engineProfile.defaultRunCommand,
     engineProfile.defaultBuildCommand,
   ]);
@@ -673,10 +681,21 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
       const base64 = dataUrl.split(',')[1] ?? '';
       const filename = `playtest-${Date.now()}.png`;
       const saved = await ipc.saveCapture(filename, base64);
-      addOneShotAttachment({
-        type: 'staging_capture',
-        image_path: saved.rel_path,
-        user_note: t('playtest.captureNote'),
+      openChatWithDraft({
+        attachments: [
+          {
+            type: 'staging_capture',
+            image_path: saved.rel_path,
+            user_note: t('playtest.captureNote'),
+          },
+        ],
+        focus: true,
+      });
+      pushToast({
+        kind: 'success',
+        title: t('toast.attachedToChat', {
+          label: saved.rel_path.split('/').pop() ?? saved.rel_path,
+        }),
       });
       appendConsoleLog('success', 'preview', t('playtest.logFrameCaptured', { path: saved.rel_path }));
     } catch (err) {
@@ -761,14 +780,20 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
             <button
               type="button"
               className={`filter-seg-btn ${viewMode === 'canvas' ? 'active' : ''}`}
-              onClick={() => setViewMode('canvas')}
+              onClick={() => {
+                setViewMode('canvas');
+                updateWorkspaceFilters({ playtestViewMode: 'canvas' });
+              }}
             >
               {t('playtest.webArena')}
             </button>
             <button
               type="button"
               className={`filter-seg-btn ${viewMode === 'runner' ? 'active' : ''}`}
-              onClick={() => setViewMode('runner')}
+              onClick={() => {
+                setViewMode('runner');
+                updateWorkspaceFilters({ playtestViewMode: 'runner' });
+              }}
             >
               {t('playtest.nativeRunner')}
             </button>
@@ -879,7 +904,11 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
               className="loop-input-sm playtest-branch-select"
               data-testid="playtest-branch-select"
               value={selectedBranch}
-              onChange={(e) => setSelectedBranch(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setSelectedBranch(next);
+                updateWorkspaceFilters({ playtestBranch: next });
+              }}
             >
               {localBranches.map((b) => (
                 <option key={b.name} value={b.name}>

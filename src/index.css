@@ -8385,6 +8385,502 @@ button:disabled {
   background: color-mix(in srgb, var(--hub-accent) 14%, transparent);
 }
 
+/* ============================================================================
+   Bloco B — Integration Workflows (Kanban ↔ Chat ↔ Loops, MCP Args,
+   Branch Open-in-Editor, Chat Ambient Context & Actions, Toast Viewport)
+   ============================================================================ */
+
+/* Kanban Live Loop Badge & Hover/Focus Quick Actions */
+.kanban-card-loop-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.kanban-loop-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-surface-2);
+  color: var(--hub-text);
+  font-family: var(--hub-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.kanban-loop-badge:hover,
+.kanban-loop-badge:focus-visible {
+  border-color: var(--hub-accent);
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
+.kanban-loop-badge.status-running {
+  border-color: color-mix(in srgb, var(--hub-accent) 55%, var(--hub-border));
+  color: var(--hub-accent);
+}
+
+.kanban-loop-badge.status-done {
+  border-color: color-mix(in srgb, var(--hub-success) 50%, var(--hub-border));
+  color: var(--hub-success);
+}
+
+.kanban-loop-badge.status-error {
+  border-color: color-mix(in srgb, var(--hub-danger) 50%, var(--hub-border));
+  color: var(--hub-danger);
+}
+
+.kanban-loop-badge.status-paused {
+  border-color: color-mix(in srgb, var(--hub-warn) 50%, var(--hub-border));
+  color: var(--hub-warn);
+}
+
+.kanban-card-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hub-border-subtle);
+  opacity: 0.78;
+  transition: opacity 140ms ease;
+}
+
+.kanban-card:hover .kanban-card-quick-actions,
+.kanban-card:focus-within .kanban-card-quick-actions,
+.kanban-card.selected .kanban-card-quick-actions {
+  opacity: 1;
+}
+
+.kanban-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  color: var(--hub-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.kanban-quick-btn:hover,
+.kanban-quick-btn:focus-visible {
+  border-color: var(--hub-accent);
+  background: var(--hub-surface-2);
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
+/* Chat Markdown Code Header Copy Button & Clickable Workspace File Links */
+.chat-md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--hub-border-subtle);
+  background: var(--hub-surface);
+}
+
+.chat-md-code-header .chat-md-code-lang {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.chat-md-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  color: var(--hub-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.chat-md-copy-btn:hover,
+.chat-md-copy-btn:focus-visible {
+  border-color: var(--hub-accent);
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
+.chat-md-copy-btn.copied {
+  border-color: color-mix(in srgb, var(--hub-success) 55%, var(--hub-border));
+  color: var(--hub-success);
+}
+
+.chat-md-file-link {
+  display: inline;
+  padding: 1px 5px;
+  margin: 0 1px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--hub-accent) 34%, var(--hub-border));
+  background: color-mix(in srgb, var(--hub-accent) 10%, var(--hub-surface));
+  color: var(--hub-accent);
+  font-family: var(--hub-font-mono);
+  font-size: 0.92em;
+  line-height: 1.35;
+  cursor: pointer;
+  text-decoration: none;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.chat-md-file-link:hover,
+.chat-md-file-link:focus-visible {
+  border-color: var(--hub-accent);
+  background: color-mix(in srgb, var(--hub-accent) 18%, var(--hub-surface));
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
+/* Chat Assistant Message Quick Actions, Cancelled Label & Ambient Context Bar */
+.chat-msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hub-border-subtle);
+  opacity: 0.68;
+  transition: opacity 140ms ease;
+}
+
+.chat-bubble:hover .chat-msg-actions,
+.chat-bubble:focus-within .chat-msg-actions {
+  opacity: 1;
+}
+
+.chat-msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-bg);
+  color: var(--hub-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.chat-msg-action-btn:hover,
+.chat-msg-action-btn:focus-visible {
+  border-color: var(--hub-accent);
+  background: var(--hub-surface-2);
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
+.chat-msg-cancelled {
+  margin-top: 6px;
+  font-size: 11px;
+  font-family: var(--hub-font-mono);
+  color: var(--hub-warn);
+}
+
+.chat-ambient-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-top: 1px solid var(--hub-border-subtle);
+  background: var(--hub-bg);
+  color: var(--hub-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.chat-ambient-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-ambient-branch {
+  font-family: var(--hub-font-mono);
+  color: var(--hub-text);
+}
+
+.chat-ambient-dirty {
+  color: var(--hub-warn);
+}
+
+.chat-ambient-sep {
+  opacity: 0.45;
+  user-select: none;
+}
+
+/* MCP Bridges Per-Tool JSON Args Editor */
+.mcp-tool-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: 7px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-surface);
+  overflow: hidden;
+}
+
+.mcp-tool-card > .mcp-tool-row {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.mcp-tool-args-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--hub-border-subtle);
+  background: var(--hub-bg);
+}
+
+.mcp-tool-args-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--hub-muted);
+}
+
+.mcp-tool-args-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-surface);
+  color: var(--hub-text-bright);
+  font-family: var(--hub-font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.mcp-tool-args-input:focus {
+  outline: none;
+  border-color: var(--hub-accent);
+}
+
+.mcp-tool-args-input.invalid {
+  border-color: var(--hub-danger);
+}
+
+.mcp-tool-args-error {
+  font-size: 11px;
+  color: var(--hub-danger);
+}
+
+/* Branch Review Open in Editor Controls */
+.branch-file-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.branch-file-row-wrap > .branch-file-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.branch-file-open-btn {
+  flex-shrink: 0;
+  color: var(--hub-muted);
+}
+
+.branch-file-open-btn:hover:not(:disabled) {
+  color: var(--hub-accent);
+}
+
+.branch-diff-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--hub-border-subtle);
+  background: var(--hub-surface);
+}
+
+.branch-diff-file-name {
+  font-family: var(--hub-font-mono);
+  font-size: 11.5px;
+  color: var(--hub-text-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Toast Viewport Overlay (Non-Blocking Bottom-Right) */
+.toast-viewport {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 9800;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-surface);
+  color: var(--hub-text);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36);
+  animation: toast-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.toast-icon {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.toast-kind-success .toast-icon {
+  color: var(--hub-success);
+}
+
+.toast-kind-info .toast-icon {
+  color: var(--hub-accent);
+}
+
+.toast-kind-warn .toast-icon {
+  color: var(--hub-warn);
+}
+
+.toast-kind-error .toast-icon {
+  color: var(--hub-danger);
+}
+
+.toast-kind-success {
+  border-color: color-mix(in srgb, var(--hub-success) 38%, var(--hub-border));
+}
+
+.toast-kind-warn {
+  border-color: color-mix(in srgb, var(--hub-warn) 42%, var(--hub-border));
+}
+
+.toast-kind-error {
+  border-color: color-mix(in srgb, var(--hub-danger) 45%, var(--hub-border));
+}
+
+.toast-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toast-title {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--hub-text-bright);
+  word-break: break-word;
+}
+
+.toast-detail {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--hub-muted);
+  word-break: break-word;
+}
+
+.toast-action-btn {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--hub-accent) 45%, var(--hub-border));
+  background: color-mix(in srgb, var(--hub-accent) 12%, var(--hub-bg));
+  color: var(--hub-accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.toast-action-btn:hover,
+.toast-action-btn:focus-visible {
+  border-color: var(--hub-accent);
+  background: color-mix(in srgb, var(--hub-accent) 20%, var(--hub-bg));
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
+.toast-close-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--hub-muted);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.toast-close-btn:hover,
+.toast-close-btn:focus-visible {
+  background: var(--hub-surface-2);
+  color: var(--hub-text-bright);
+  outline: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

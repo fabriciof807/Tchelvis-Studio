@@ -17,9 +17,89 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const PI_TURN_CANCELLED_ERR: &str = "PI_TURN_CANCELLED";
+
+/// Lock-free cancellation handle shared between `AppState` and `ProcessPiAdapter`.
+/// Allows `pi_cancel_turn` to immediately signal cancellation and terminate the active
+/// sidecar process group without waiting on `pi_adapter`'s mutex.
+#[derive(Clone, Default)]
+pub struct PiCancellationHandle {
+    cancel_flag: Arc<AtomicBool>,
+    active_pgid: Arc<AtomicI32>,
+}
+
+impl PiCancellationHandle {
+    pub fn reset_for_new_turn(&self) {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.active_pgid.store(0, Ordering::SeqCst);
+    }
+
+    pub fn set_active_pgid(&self, pgid: libc::pid_t) {
+        self.active_pgid.store(pgid, Ordering::SeqCst);
+    }
+
+    pub fn clear_active_pgid(&self) {
+        self.active_pgid.store(0, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_flag_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        let pgid = self.active_pgid.load(Ordering::SeqCst);
+        if pgid > 0 {
+            // SAFETY: send SIGTERM to the isolated process group created via setsid().
+            unsafe {
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+/// Archives (or removes) active `.hub/pi-session/*.jsonl` files so the next `pi` turn
+/// begins a clean session without `--continue`.
+pub fn reset_pi_session(workspace_root: &Path) -> Result<usize, String> {
+    let session_dir = workspace_root.join(".hub/pi-session");
+    if !session_dir.exists() {
+        return Ok(0);
+    }
+    let archive_dir = session_dir.join("archive");
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut archived = 0usize;
+    let entries = fs::read_dir(&session_dir)
+        .map_err(|e| format!("failed to read pi-session dir: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+            let _ = fs::create_dir_all(&archive_dir);
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("session.jsonl");
+            let dest = archive_dir.join(format!("{stamp}-{archived}-{file_name}"));
+            if fs::rename(&path, &dest).is_err() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("failed to clear pi session file: {e}"))?;
+            }
+            archived += 1;
+        }
+    }
+    Ok(archived)
+}
 
 static TURN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1880,6 +1960,7 @@ pub struct ProcessPiAdapter {
     bin_path: PathBuf,
     pi_agent_dir_override: Option<PathBuf>,
     child: Option<Child>,
+    cancel_handle: PiCancellationHandle,
 }
 
 const MAX_TOOL_PAYLOAD_BYTES: usize = 16_384;
@@ -1901,6 +1982,7 @@ impl ProcessPiAdapter {
             bin_path,
             pi_agent_dir_override: None,
             child: None,
+            cancel_handle: PiCancellationHandle::default(),
         }
     }
 
@@ -1909,7 +1991,13 @@ impl ProcessPiAdapter {
             bin_path,
             pi_agent_dir_override: Some(pi_agent_dir),
             child: None,
+            cancel_handle: PiCancellationHandle::default(),
         }
+    }
+
+    pub fn with_cancellation(mut self, cancel_handle: PiCancellationHandle) -> Self {
+        self.cancel_handle = cancel_handle;
+        self
     }
 
     fn build_contextualized_prompt(envelope: &AmbientEnvelope) -> String {
@@ -2338,9 +2426,14 @@ impl PiSidecarAdapter for ProcessPiAdapter {
             });
         }
 
+        if self.cancel_handle.is_cancelled() {
+            return Err(PI_TURN_CANCELLED_ERR.to_string());
+        }
+
         let mut child = spawn_command_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("failed to spawn pi: {e}"))?;
         let pid = child.id() as libc::pid_t;
+        self.cancel_handle.set_active_pgid(pid);
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -2379,12 +2472,21 @@ impl PiSidecarAdapter for ProcessPiAdapter {
         let deadline = Instant::now() + timeout;
         let mut poll_ms = 1u64;
         let status = loop {
+            if self.cancel_handle.is_cancelled() {
+                self.shutdown();
+                self.cancel_handle.clear_active_pgid();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(PI_TURN_CANCELLED_ERR.to_string());
+            }
             let Some(ref mut c) = self.child else {
+                self.cancel_handle.clear_active_pgid();
                 return Err("pi process was terminated".to_string());
             };
             match c.try_wait() {
                 Ok(Some(st)) => {
                     self.child = None;
+                    self.cancel_handle.clear_active_pgid();
                     break st;
                 }
                 Ok(None) => {
@@ -2394,6 +2496,7 @@ impl PiSidecarAdapter for ProcessPiAdapter {
                             libc::killpg(pid, libc::SIGTERM);
                         }
                         self.shutdown();
+                        self.cancel_handle.clear_active_pgid();
                         return Err("pi timed out after 180s".to_string());
                     }
                     let sleep_dur = Duration::from_millis(poll_ms).min(deadline - now);
@@ -2406,10 +2509,17 @@ impl PiSidecarAdapter for ProcessPiAdapter {
                 }
                 Err(e) => {
                     self.child = None;
+                    self.cancel_handle.clear_active_pgid();
                     return Err(format!("failed waiting for pi: {e}"));
                 }
             }
         };
+
+        if self.cancel_handle.is_cancelled() {
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(PI_TURN_CANCELLED_ERR.to_string());
+        }
 
         let (reply_text, tool_calls) = stdout_handle
             .join()
@@ -2435,6 +2545,7 @@ impl PiSidecarAdapter for ProcessPiAdapter {
     }
 
     fn shutdown(&mut self) {
+        self.cancel_handle.clear_active_pgid();
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as libc::pid_t;
             // SAFETY: terminate the sidecar's process group cleanly.
@@ -2464,8 +2575,16 @@ impl Drop for ProcessPiAdapter {
 
 /// Creates the appropriate `PiSidecarAdapter` depending on `$PATH`.
 pub fn create_pi_adapter(bin_name: &str) -> Box<dyn PiSidecarAdapter> {
+    create_pi_adapter_with_cancel(bin_name, PiCancellationHandle::default())
+}
+
+/// Creates a `PiSidecarAdapter` wired to a shared lock-free cancellation handle.
+pub fn create_pi_adapter_with_cancel(
+    bin_name: &str,
+    cancel_handle: PiCancellationHandle,
+) -> Box<dyn PiSidecarAdapter> {
     if let Some(path) = resolve_pi_binary(bin_name) {
-        Box::new(ProcessPiAdapter::new(path))
+        Box::new(ProcessPiAdapter::new(path).with_cancellation(cancel_handle))
     } else {
         Box::new(OfflinePiAdapter)
     }
@@ -5721,5 +5840,48 @@ reviewer = "claude:claude-sonnet-5-5"
         assert_eq!(resumed.workflow, "fast-worker-reviewer");
         assert_eq!(resumed.title, "Fix dash collision");
         assert_eq!(resumed.resumed_from.as_deref(), Some("run-esc-1"));
+    }
+
+    #[test]
+    fn pi_cancellation_handle_tracks_state_without_locks() {
+        let handle = PiCancellationHandle::new();
+        assert!(!handle.is_cancelled());
+        assert!(!handle.cancel());
+
+        handle.begin_turn();
+        assert!(!handle.is_cancelled());
+        handle.set_active_pgid(0);
+        assert!(handle.cancel());
+        assert!(handle.is_cancelled());
+
+        handle.clear_active_pgid();
+        handle.begin_turn();
+        assert!(!handle.is_cancelled());
+    }
+
+    #[test]
+    fn reset_pi_session_archives_jsonl_files_for_fresh_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join(".hub/pi-session");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("turn-1.jsonl"), "{\"role\":\"user\"}\n").unwrap();
+        fs::write(session_dir.join("turn-2.jsonl"), "{\"role\":\"assistant\"}\n").unwrap();
+        fs::write(session_dir.join("readme.txt"), "keep").unwrap();
+
+        let archived = reset_pi_session(dir.path()).unwrap();
+        assert_eq!(archived, 2);
+        assert!(!session_dir.join("turn-1.jsonl").exists());
+        assert!(!session_dir.join("turn-2.jsonl").exists());
+        assert!(session_dir.join("readme.txt").exists());
+
+        let archive_dir = session_dir.join("archived");
+        let archived_count = fs::read_dir(&archive_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(archived_count, 2);
+
+        // Calling reset again when already empty is idempotent
+        assert_eq!(reset_pi_session(dir.path()).unwrap(), 0);
     }
 }

@@ -50,7 +50,7 @@
 
 ## Próximos Passos — Coesão, Integração & Polimento de UX
 
-Plano consolidado a partir da auditoria de produto e UX do Studio. O **Bloco A (Quick Wins)** já foi implementado nesta iteração; os **Blocos B e C** ficam registrados abaixo para execução em lotes pequenos e isolados.
+Plano consolidado a partir da auditoria de produto e UX do Studio. Os **Blocos A (Quick Wins)** e **B (Ganhos de Integração)** já foram implementados; o **Bloco C** fica registrado abaixo para execução futura.
 
 ### Bloco A — Quick Wins (Concluído)
 - [x] **A1:** Corrigida abertura de arquivos alterados no `LoopsPanel` (`relPath` + roteamento unificado) e abertura direta do modal `+ New Loop` em 1 clique a partir do drawer esquerdo.
@@ -60,22 +60,17 @@ Plano consolidado a partir da auditoria de produto e UX do Studio. O **Bloco A (
 - [x] **A5:** Removido botão duplicado de Settings na topbar, CTA principal alinhado à engine (`Run Godot` / `Playtest`), versão dinâmica em `SettingsModal` e eliminação de strings PT-BR hardcoded em `McpBridgesPanel`, `MarkdownPanel`, `LoopsPanel`, `GameDataPanel` e slash commands.
 - [x] **A6:** Colunas do Kanban mais compactas com empty state e barra de atalhos (`j`/`k`, `[`/`]`, `Enter`), status real de conexão MCP no Chat (`connected/total`), banners dispensáveis no `LoopsPanel` e tema dinâmico no `TerminalPanel`.
 
-### Bloco B — Ganhos de Integração (Alto Impacto, Médio Esforço)
-- [ ] **B1 — Sincronização bidirecional de arquivos externos (`CodeEditorPanel` & `GameDataPanel`):**
-  - *Onde:* `src/panels/CodeEditorPanel.tsx`, `src/panels/GameDataPanel.tsx`, `src/panels/MarkdownPanel.tsx`.
-  - *Objetivo:* Extrair hook compartilhado `useExternalFileSync` (escutando `fs://changed` com verificação de hash SHA-256) para recarregar automaticamente abas limpas após edições de agentes/Loops/Git e exibir banner de conflito ("Recarregar do disco / Manter buffer") quando houver alterações locais não salvas.
-- [ ] **B2 — Fechar o ciclo Kanban ↔ Chat ↔ Loops:**
-  - *Onde:* `src/panels/KanbanPanel.tsx`, `src/components/LoopCreateModal.tsx`, `src/panels/LoopsPanel.tsx`, `src/store/workspaceStore.ts`.
-  - *Objetivo:* Expor ações rápidas no card (**Discuss in Chat** e **Send to Loop** sem entrar em edição) e manter vínculo opcional `cardId` ↔ `run_id` exibindo badge de status do Loop no card e navegação em 1 clique entre ambos.
-- [ ] **B3 — Saídas acionáveis no Chat, MCP Bridges e Branch Review:**
-  - *Onde:* `src/components/ChatMarkdown.tsx`, `src/panels/ChatPanel.tsx`, `src/panels/McpBridgesPanel.tsx`, `src/panels/AssetGalleryPanel.tsx`, `src/panels/PlaytestPreviewPanel.tsx`, `src/components/BranchReviewModal.tsx`.
-  - *Objetivo:* Helper `openChatWithDraft(...)` garantindo abertura do drawer direito e foco no composer ao anexar/enviar de outros painéis; *pre-fill* de argumentos em tools MCP; botão **Copy** em blocos de código e links clicáveis para arquivos reais do projeto em `ChatMarkdown`; ações no hover da mensagem (Copiar, Criar Card, Enviar ao Loop) e botão "Open in Editor" no `BranchReviewModal`.
-- [ ] **B4 — Transparência de contexto e controle de execução do agente no Chat:**
-  - *Onde:* `src/panels/ChatPanel.tsx`, `src/store/workspaceStore.ts`, `src-tauri/src/sidecar.rs`.
-  - *Objetivo:* Barra compacta de contexto ambiente acima do composer (branch, aba focada, arquivos abertos), expansão automática de *tool calls* enquanto houver ferramenta em `running`, botões **New Chat** e **Stop/Cancel** para turnos longos, e correção de fechamento de stream para priorizar `finalReplyText`.
-- [ ] **B5 — Notificações toast leves e persistência de estado da interface:**
-  - *Onde:* `src/store/workspaceStore.ts`, `src/App.tsx`, `src/docking/DockManager.tsx`, `src/panels/KanbanPanel.tsx`, `src/panels/PlaytestPreviewPanel.tsx`.
-  - *Objetivo:* Fila discreta de toasts para ações do usuário (que hoje ficam invisíveis quando o Console está recolhido) e persistência em `localStorage` do estado dos drawers, seção ativa, modo Árvore/Grid, toggle de pastas ocultas e filtros.
+### Bloco B — Ganhos de Integração (Concluído)
+- [x] **B1 — Sincronização bidirecional de arquivos externos (`CodeEditorPanel`, `GameDataPanel` & `MarkdownPanel`):**
+  - *Implementado:* Hook compartilhado `useExternalFileSync` (`src/hooks/useExternalFileSync.ts`) escutando `fs://changed` com supressão de eco via SHA-256, recarga automática de buffers limpos e banner de conflito ("Recarregar do disco / Manter buffer") em `MarkdownPanel`, `CodeEditorPanel` e `GameDataPanel`.
+- [x] **B2 — Ciclo integrado Kanban ↔ Chat ↔ Loops:**
+  - *Implementado:* Ações rápidas no card (**Discutir no Chat** e **Enviar ao Loop**), persistência do vínculo `loop_run_id` no card ao disparar um Loop, badge clicável com status ao vivo do Loop no card e navegação reversa do `LoopsPanel` de volta ao card com foco (`focusCardId`), mantendo a movimentação de colunas manual.
+- [x] **B3 — Saídas acionáveis no Chat, MCP Bridges, Assets/Playtest e Branch Review:**
+  - *Implementado:* Helper `openChatWithDraft(...)` abrindo o drawer direito e focando o composer; editor de argumentos JSON por tool com defaults do schema e validação no `McpBridgesPanel`; botão **Copiar** em blocos de código e links clicáveis para arquivos validados do workspace em `ChatMarkdown` (`src/lib/workspaceFileRouter.ts`); ações rápidas no hover da resposta do assistente (Copiar, Criar Card, Enviar ao Loop) e botão **Abrir no Editor** no `BranchReviewModal`.
+- [x] **B4 — Transparência de contexto e controle de execução do agente no Chat:**
+  - *Implementado:* Barra compacta de contexto ambiente acima do composer (branch, painel focado, abas abertas e anexos), expansão automática de *tool calls* enquanto houver ferramenta em `running`, cancelamento lock-free no backend (`PiCancellationHandle` + `pi_cancel_turn`) preservando texto parcial, botão **Novo Chat** arquivando `.hub/pi-session/*.jsonl` (`pi_reset_session`) e priorização de `finalReplyText` no fechamento de stream.
+- [x] **B5 — Notificações toast leves e persistência híbrida da interface:**
+  - *Implementado:* Fila discreta de toasts (`ToastViewport`) com ação opcional e `src/lib/uiPersistence.ts` persistindo em `localStorage` preferências globais de layout (drawers, seção ativa, Árvore/Grid, pastas ocultas) e filtros por workspace (Explorer, Kanban, Assets, Playtest).
 
 ### Bloco C — Polimento Estrutural (Médio Prazo)
 - [ ] **C1 — Roteamento único de arquivos, ícones e utilitários de árvore:**

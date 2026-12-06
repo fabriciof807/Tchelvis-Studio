@@ -43,6 +43,13 @@ import {
   slugifyJsonFilePath,
   type JsonValue,
 } from '../utils/gameDataHelpers';
+import {
+  loadLayoutPrefs,
+  loadWorkspaceFilters,
+  saveLayoutPrefs,
+  saveWorkspaceFilters,
+  type PersistedWorkspaceFilters,
+} from '../lib/uiPersistence';
 import { isTicketFilePath } from '../utils/workspaceMentions';
 import {
   DEFAULT_LOCAL_LLM_URLS,
@@ -147,6 +154,27 @@ export interface ChatMessage {
   mode?: string;
   tool_calls?: PiToolCall[];
   attachments?: OneShotAttachment[];
+  cancelled?: boolean;
+}
+
+export type ToastKind = 'success' | 'info' | 'warn' | 'error';
+
+export interface ToastItem {
+  id: string;
+  kind: ToastKind;
+  title: string;
+  detail?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs: number;
+}
+
+export interface ChatDraftIntent {
+  text?: string;
+  mode: 'replace' | 'append';
+  attachments?: OneShotAttachment[];
+  focus: boolean;
+  nonce: number;
 }
 
 export interface PanelOpenRequest {
@@ -196,9 +224,14 @@ interface WorkspaceState {
   zenMode: boolean;
   activeLeftSection: LeftSection;
   explorerViewMode: ExplorerViewMode;
+  showHiddenDirs: boolean;
+  workspaceFilters: PersistedWorkspaceFilters;
   selectedExplorerPath: string | null;
   inspectorOpen: boolean;
   commandPaletteOpen: boolean;
+
+  // Lightweight Toast Queue (Bloco B5)
+  toasts: ToastItem[];
 
   // Allusion Asset Tags, Visual Console & Live Data Sync
   assetTags: Record<string, AssetTagMetadata>;
@@ -271,9 +304,11 @@ interface WorkspaceState {
   subagentStatuses: Record<string, { status: string; detail?: string }>;
   compactionNotice: string | null;
   isSendingChat: boolean;
+  isCancellingChat: boolean;
   chatThinkingStage: string | null;
   chatThinkingStartedAt: number | null;
   activeTurnId: string | null;
+  pendingChatDraft: ChatDraftIntent | null;
 
   // Neovim Hybrid Editor Preferences
   defaultTextEditor: 'neovim' | 'builtin';
@@ -362,6 +397,8 @@ interface WorkspaceState {
 
   setActiveLeftSection: (section: LeftSection) => void;
   setExplorerViewMode: (mode: ExplorerViewMode) => void;
+  setShowHiddenDirs: (show: boolean) => void;
+  updateWorkspaceFilters: (patch: Partial<PersistedWorkspaceFilters>) => void;
   setSelectedExplorerPath: (relPath: string | null) => void;
   setInspectorOpen: (open: boolean) => void;
   setBottomTab: (tab: BottomDrawerTab) => void;
@@ -371,6 +408,17 @@ interface WorkspaceState {
   toggleRight: () => void;
   toggleBottom: () => void;
   toggleZenMode: () => void;
+
+  pushToast: (toast: {
+    kind?: ToastKind;
+    title: string;
+    detail?: string;
+    actionLabel?: string;
+    onAction?: () => void;
+    durationMs?: number;
+  }) => string;
+  dismissToast: (id: string) => void;
+  clearToasts: () => void;
 
   loadAssetTags: () => Promise<void>;
   updateAssetTags: (relPath: string, tags: string[], notes?: string) => Promise<void>;
@@ -390,7 +438,16 @@ interface WorkspaceState {
   ) => void;
   clearPendingPanelRequest: () => void;
 
+  openChatWithDraft: (options?: {
+    draft?: string;
+    mode?: 'replace' | 'append';
+    attachments?: OneShotAttachment[];
+    focus?: boolean;
+  }) => void;
+  clearPendingChatDraft: () => void;
   sendChatMessage: (userMessage: string) => Promise<void>;
+  cancelActiveChatTurn: () => Promise<void>;
+  startNewChatSession: () => Promise<void>;
   handlePiEvent: (event: PiEventPayload) => void;
 
   startPreview: (mode: 'main' | 'staging', worktreePath?: string) => Promise<void>;
@@ -727,6 +784,9 @@ const pendingSubagentStatuses = new Map<string, { status: string; detail?: strin
 let piEventRafId: number | null = null;
 let piBatchScheduled = false;
 let piBatchEpoch = 0;
+let activeChatSendSeq = 0;
+let toastSeq = 0;
+const initialLayoutPrefs = loadLayoutPrefs();
 
 function cancelScheduledPiBatch(): void {
   if (
@@ -924,16 +984,23 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   capturesQuotaExceeded: false,
 
   activeModalCount: 0,
-  leftCollapsed: false,
-  rightCollapsed: false,
-  bottomCollapsed: true,
-  bottomTab: 'console',
-  zenMode: false,
-  activeLeftSection: 'explorer',
-  explorerViewMode: 'tree',
+  leftCollapsed: initialLayoutPrefs.leftCollapsed,
+  rightCollapsed: initialLayoutPrefs.rightCollapsed,
+  bottomCollapsed: initialLayoutPrefs.bottomCollapsed,
+  bottomTab: initialLayoutPrefs.bottomTab,
+  zenMode: computeZenMode(
+    initialLayoutPrefs.leftCollapsed,
+    initialLayoutPrefs.rightCollapsed,
+    initialLayoutPrefs.bottomCollapsed
+  ),
+  activeLeftSection: initialLayoutPrefs.activeLeftSection,
+  explorerViewMode: initialLayoutPrefs.explorerViewMode,
+  showHiddenDirs: initialLayoutPrefs.showHiddenDirs,
+  workspaceFilters: loadWorkspaceFilters(null),
   selectedExplorerPath: null,
   inspectorOpen: true,
   commandPaletteOpen: false,
+  toasts: [],
 
   assetTags: {},
   consoleLogs: [],
@@ -1251,9 +1318,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   subagentStatuses: {},
   compactionNotice: null,
   isSendingChat: false,
+  isCancellingChat: false,
   chatThinkingStage: null,
   chatThinkingStartedAt: null,
   activeTurnId: null,
+  pendingChatDraft: null,
 
   defaultTextEditor: getInitialDefaultTextEditor(),
   openMarkdownInNeovim: getInitialBoolPref(OPEN_MARKDOWN_IN_NEOVIM_KEY, false),
@@ -1468,6 +1537,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       lenses,
       loopRuns: runs,
       archivedLoopRunIds: loadArchivedLoopRunIds(effectiveWorkspace.root_path),
+      workspaceFilters: loadWorkspaceFilters(effectiveWorkspace.root_path),
       loopWorkflows: workflows,
       kanbanBoard,
       gitBranches,
@@ -2004,29 +2074,52 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   decrementModalCount: () =>
     set((state) => ({ activeModalCount: Math.max(0, state.activeModalCount - 1) })),
 
-  setActiveLeftSection: (section) =>
-    set({ activeLeftSection: section, leftCollapsed: false, zenMode: false }),
+  setActiveLeftSection: (section) => {
+    saveLayoutPrefs({ activeLeftSection: section, leftCollapsed: false });
+    set({ activeLeftSection: section, leftCollapsed: false, zenMode: false });
+  },
 
-  setExplorerViewMode: (explorerViewMode) => set({ explorerViewMode }),
+  setExplorerViewMode: (explorerViewMode) => {
+    saveLayoutPrefs({ explorerViewMode });
+    set({ explorerViewMode });
+  },
+
+  setShowHiddenDirs: (showHiddenDirs) => {
+    saveLayoutPrefs({ showHiddenDirs });
+    set({ showHiddenDirs });
+  },
+
+  updateWorkspaceFilters: (patch) =>
+    set((state) => {
+      const next = saveWorkspaceFilters(state.workspace?.root_path, patch);
+      return { workspaceFilters: next };
+    }),
 
   setSelectedExplorerPath: (selectedExplorerPath) => set({ selectedExplorerPath }),
 
   setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
 
-  setBottomTab: (bottomTab) => set({ bottomTab }),
+  setBottomTab: (bottomTab) => {
+    saveLayoutPrefs({ bottomTab });
+    set({ bottomTab });
+  },
 
   openBottomTab: (bottomTab) =>
-    set((state) => ({
-      bottomTab,
-      bottomCollapsed: false,
-      zenMode: computeZenMode(state.leftCollapsed, state.rightCollapsed, false),
-    })),
+    set((state) => {
+      saveLayoutPrefs({ bottomTab, bottomCollapsed: false });
+      return {
+        bottomTab,
+        bottomCollapsed: false,
+        zenMode: computeZenMode(state.leftCollapsed, state.rightCollapsed, false),
+      };
+    }),
 
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
 
   toggleLeft: () =>
     set((state) => {
       const leftCollapsed = !state.leftCollapsed;
+      saveLayoutPrefs({ leftCollapsed });
       return {
         leftCollapsed,
         zenMode: computeZenMode(leftCollapsed, state.rightCollapsed, state.bottomCollapsed),
@@ -2036,6 +2129,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   toggleRight: () =>
     set((state) => {
       const rightCollapsed = !state.rightCollapsed;
+      saveLayoutPrefs({ rightCollapsed });
       return {
         rightCollapsed,
         zenMode: computeZenMode(state.leftCollapsed, rightCollapsed, state.bottomCollapsed),
@@ -2047,6 +2141,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   toggleBottom: () =>
     set((state) => {
       const bottomCollapsed = !state.bottomCollapsed;
+      saveLayoutPrefs({ bottomCollapsed });
       return {
         bottomCollapsed,
         zenMode: computeZenMode(state.leftCollapsed, state.rightCollapsed, bottomCollapsed),
@@ -2056,6 +2151,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   toggleZenMode: () =>
     set((state) => {
       const nextZen = !state.zenMode;
+      saveLayoutPrefs({
+        leftCollapsed: nextZen,
+        rightCollapsed: nextZen,
+        bottomCollapsed: nextZen,
+      });
       return {
         zenMode: nextZen,
         leftCollapsed: nextZen,
@@ -2063,6 +2163,39 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         bottomCollapsed: nextZen,
       };
     }),
+
+  pushToast: ({ kind = 'info', title, detail, actionLabel, onAction, durationMs }) => {
+    const id = `toast-${Date.now()}-${++toastSeq}`;
+    const effectiveDuration =
+      durationMs ?? (kind === 'error' ? 5000 : kind === 'warn' ? 4500 : 3600);
+    set((state) => {
+      // Deduplicate identical active toast titles in rapid succession
+      const filtered = state.toasts.filter(
+        (existing) => !(existing.title === title && existing.kind === kind)
+      );
+      const next: ToastItem[] = [
+        ...filtered,
+        {
+          id,
+          kind,
+          title,
+          detail,
+          actionLabel,
+          onAction,
+          durationMs: effectiveDuration,
+        },
+      ].slice(-4);
+      return { toasts: next };
+    });
+    return id;
+  },
+
+  dismissToast: (id) =>
+    set((state) => ({
+      toasts: state.toasts.filter((item) => item.id !== id),
+    })),
+
+  clearToasts: () => set({ toasts: [] }),
 
   loadAssetTags: async () => {
     const assetTags = await ipc.listAssetTags().catch(() => ({}));
@@ -2121,9 +2254,36 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
   clearPendingPanelRequest: () => set({ pendingPanelRequest: null }),
 
+  openChatWithDraft: (options) =>
+    set((state) => {
+      const nextAttachments =
+        options?.attachments && options.attachments.length > 0
+          ? [...state.oneShotAttachments, ...options.attachments]
+          : state.oneShotAttachments;
+      if (state.rightCollapsed) {
+        saveLayoutPrefs({ rightCollapsed: false });
+      }
+      return {
+        rightCollapsed: false,
+        zenMode: computeZenMode(state.leftCollapsed, false, state.bottomCollapsed),
+        oneShotAttachments: nextAttachments,
+        pendingChatDraft: {
+          text: options?.draft,
+          mode: options?.mode ?? 'append',
+          attachments: options?.attachments,
+          focus: options?.focus ?? true,
+          nonce: Date.now() + Math.random(),
+        },
+      };
+    }),
+
+  clearPendingChatDraft: () => set({ pendingChatDraft: null }),
+
   sendChatMessage: async (userMessage: string) => {
     const trimmed = userMessage.trim();
     if (!trimmed && get().oneShotAttachments.length === 0) return;
+
+    const sendSeq = ++activeChatSendSeq;
 
     // Atomically consume one_shot_attachments before async IPC call
     const state = get();
@@ -3496,7 +3656,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           system_prompt: studioManualPrompt,
           messages: recentHistory,
         });
+        if (sendSeq !== activeChatSendSeq) return;
         const extraToolCalls = await executeHubActionsFromReply(res.reply_text);
+        if (sendSeq !== activeChatSendSeq) return;
         const assistantMsg: ChatMessage = {
           id: `local-${Date.now()}`,
           role: 'assistant',
@@ -3508,22 +3670,35 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         set((s) => ({
           chatMessages: [...s.chatMessages, assistantMsg],
           isSendingChat: false,
+          isCancellingChat: false,
           chatThinkingStage: null,
           chatThinkingStartedAt: null,
           activeTurnId: null,
         }));
       } catch (err) {
+        const rawErr = err instanceof Error ? err.message : String(err);
+        if (sendSeq !== activeChatSendSeq || rawErr.includes('PI_TURN_CANCELLED')) {
+          set({
+            isSendingChat: false,
+            isCancellingChat: false,
+            chatThinkingStage: null,
+            chatThinkingStartedAt: null,
+            activeTurnId: null,
+          });
+          return;
+        }
         const errorMsg: ChatMessage = {
           id: `err-${Date.now()}`,
           role: 'system',
           text: translate(get().locale, 'chat.sendError', {
-            error: err instanceof Error ? err.message : String(err),
+            error: rawErr,
           }),
           timestamp: new Date().toISOString(),
         };
         set((s) => ({
           chatMessages: [...s.chatMessages, errorMsg],
           isSendingChat: false,
+          isCancellingChat: false,
           chatThinkingStage: null,
           chatThinkingStartedAt: null,
           activeTurnId: null,
@@ -3554,7 +3729,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
     try {
       const ack = await ipc.piSendMessage(envelope);
+      if (sendSeq !== activeChatSendSeq) return;
       const extraToolCalls = await executeHubActionsFromReply(ack.reply_text || '');
+      if (sendSeq !== activeChatSendSeq) return;
       let finalReplyText = ack.reply_text;
 
       // Offline / web-preview fallback: execute explicit Chat -> Kanban (@ticket) or explicit Chat -> Balance JSON intents
@@ -3649,6 +3826,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         }
       }
 
+      if (sendSeq !== activeChatSendSeq) return;
       const combinedToolCalls = [...(ack.tool_calls ?? []), ...extraToolCalls];
       const assistantMsg: ChatMessage = {
         id: ack.turn_id,
@@ -3667,7 +3845,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           const existingTools = updated[existingIdx].tool_calls ?? [];
           updated[existingIdx] = {
             ...updated[existingIdx],
-            text: ack.reply_text || updated[existingIdx].text,
+            text: finalReplyText || updated[existingIdx].text,
             mode: ack.mode,
             tool_calls:
               combinedToolCalls.length > 0 ? combinedToolCalls : existingTools,
@@ -3675,6 +3853,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           return {
             chatMessages: updated,
             isSendingChat: false,
+            isCancellingChat: false,
             chatThinkingStage: null,
             chatThinkingStartedAt: null,
             activeTurnId: null,
@@ -3683,6 +3862,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
         return {
           chatMessages: [...s.chatMessages, assistantMsg],
           isSendingChat: false,
+          isCancellingChat: false,
           chatThinkingStage: null,
           chatThinkingStartedAt: null,
           activeTurnId: null,
@@ -3690,22 +3870,108 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       });
     } catch (err) {
       flushPendingPiEvents();
+      const rawErr = err instanceof Error ? err.message : String(err);
+      if (sendSeq !== activeChatSendSeq || rawErr.includes('PI_TURN_CANCELLED')) {
+        set({
+          isSendingChat: false,
+          isCancellingChat: false,
+          chatThinkingStage: null,
+          chatThinkingStartedAt: null,
+          activeTurnId: null,
+        });
+        return;
+      }
       const errorMsg: ChatMessage = {
         id: `err-${Date.now()}`,
         role: 'system',
         text: translate(get().locale, 'chat.sendError', {
-          error: err instanceof Error ? err.message : String(err),
+          error: rawErr,
         }),
         timestamp: new Date().toISOString(),
       };
       set((s) => ({
         chatMessages: [...s.chatMessages, errorMsg],
         isSendingChat: false,
+        isCancellingChat: false,
         chatThinkingStage: null,
         chatThinkingStartedAt: null,
         activeTurnId: null,
       }));
     }
+  },
+
+  cancelActiveChatTurn: async () => {
+    if (!get().isSendingChat) return;
+    activeChatSendSeq += 1;
+    set({ isCancellingChat: true });
+    flushPendingPiEvents();
+    const { activeTurnId, locale } = get();
+    try {
+      await ipc.piCancelTurn();
+    } catch {
+      // Never leave the composer stuck even if cancel IPC fails
+    }
+    set((state) => {
+      const updated = [...state.chatMessages];
+      let targetIdx = activeTurnId
+        ? updated.findIndex((m) => m.id === activeTurnId)
+        : -1;
+      if (targetIdx < 0 && updated.length > 0 && updated[updated.length - 1].role === 'assistant') {
+        targetIdx = updated.length - 1;
+      }
+      if (targetIdx >= 0) {
+        updated[targetIdx] = {
+          ...updated[targetIdx],
+          cancelled: true,
+        };
+      } else {
+        updated.push({
+          id: `cancelled-${Date.now()}`,
+          role: 'assistant',
+          text: '',
+          timestamp: new Date().toISOString(),
+          cancelled: true,
+        });
+      }
+      return {
+        chatMessages: updated,
+        isSendingChat: false,
+        isCancellingChat: false,
+        chatThinkingStage: null,
+        chatThinkingStartedAt: null,
+        activeTurnId: null,
+      };
+    });
+    get().pushToast({
+      kind: 'info',
+      title: translate(locale, 'chat.turnCancelledToast'),
+    });
+  },
+
+  startNewChatSession: async () => {
+    activeChatSendSeq += 1;
+    clearPendingPiEvents();
+    const locale = get().locale;
+    set({
+      chatMessages: [],
+      subagentStatuses: {},
+      compactionNotice: null,
+      oneShotAttachments: [],
+      isSendingChat: false,
+      isCancellingChat: false,
+      chatThinkingStage: null,
+      chatThinkingStartedAt: null,
+      activeTurnId: null,
+    });
+    try {
+      await ipc.piResetSession();
+    } catch {
+      // Ignore reset error when no workspace is open or in web fallback
+    }
+    get().pushToast({
+      kind: 'success',
+      title: translate(locale, 'chat.newChatToast'),
+    });
   },
 
   handlePiEvent: (event: PiEventPayload) => {

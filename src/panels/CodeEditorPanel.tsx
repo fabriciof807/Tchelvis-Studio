@@ -26,6 +26,7 @@ import {
 } from './vimEngine';
 import { CodeIcon, SlidersIcon, TerminalIcon } from '../components/Icons';
 import { EmbeddedNeovimEditor } from '../components/EmbeddedNeovimEditor';
+import { useExternalFileSync } from '../hooks/useExternalFileSync';
 
 export interface CodeEditorPanelParams {
   relPath: string;
@@ -132,6 +133,7 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
   const markDirty = useWorkspaceStore((s) => s.markDirty);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
 
@@ -169,6 +171,7 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
   const cmdInputRef = useRef<HTMLInputElement | null>(null);
   const gutterCompartmentRef = useRef(new Compartment());
   const savedContentRef = useRef<string>('');
+  const savedSha256Ref = useRef<string>('');
   const dirtyRef = useRef<boolean>(false);
   const activeLineRef = useRef<number>(1);
   const vimEnabledRef = useRef<boolean>(editorVimMode);
@@ -250,6 +253,39 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
     [isJson, t]
   );
 
+  const reloadFromDisk = useCallback(async () => {
+    if (activeEngine !== 'builtin') return;
+    setError(null);
+    try {
+      const res = await ipc.readMarkdownFile(relPath);
+      const nextContent = res.content;
+      savedSha256Ref.current = res.sha256;
+      savedContentRef.current = nextContent;
+      dirtyRef.current = false;
+      setIsDirty(false);
+      markDirty(relPath, false);
+      setLineCount(nextContent.split('\n').length);
+      validateContent(nextContent);
+      const view = viewRef.current;
+      if (view && view.state.doc.toString() !== nextContent) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: nextContent },
+        });
+      }
+      onExternalDiskChangeRef.current?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [activeEngine, relPath, markDirty, validateContent]);
+
+  const { externalConflict, clearConflict } = useExternalFileSync({
+    relPath,
+    enabled: activeEngine === 'builtin',
+    isDirty,
+    savedSha256Ref,
+    onReloadFromDisk: reloadFromDisk,
+  });
+
   const handleSave = useCallback(async () => {
     const view = viewRef.current;
     if (!view) return;
@@ -258,11 +294,13 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
     setSaving(true);
     setError(null);
     try {
-      await ipc.writeMarkdownFile(relPath, content);
+      const ack = await ipc.writeMarkdownFile(relPath, content);
+      savedSha256Ref.current = ack.sha256;
       savedContentRef.current = content;
       dirtyRef.current = false;
       setIsDirty(false);
       markDirty(relPath, false);
+      clearConflict();
       onSavedRef.current?.(content);
       if (isJson && valid) {
         bumpDataVersion();
@@ -272,6 +310,11 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
       } else {
         appendConsoleLog('success', 'editor', t('editor.logCodeSaved', { path: relPath }));
       }
+      pushToast({
+        kind: isJson && !valid ? 'warn' : 'success',
+        title: t('toast.savedFile', { path: relPath }),
+        durationMs: 2200,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
@@ -279,7 +322,7 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
     } finally {
       setSaving(false);
     }
-  }, [relPath, isJson, markDirty, validateContent, bumpDataVersion, appendConsoleLog, t]);
+  }, [relPath, isJson, markDirty, clearConflict, validateContent, bumpDataVersion, appendConsoleLog, pushToast, t]);
 
   useEffect(() => {
     if (embedded) return;
@@ -308,6 +351,7 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
       .then((res) => {
         if (cancelled) return;
         const content = res.content;
+        savedSha256Ref.current = res.sha256;
         savedContentRef.current = content;
         dirtyRef.current = false;
         activeLineRef.current = 1;
@@ -439,6 +483,7 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
       const view = viewRef.current;
       if (!view || dirtyRef.current) return;
       const content = res.content;
+      savedSha256Ref.current = res.sha256;
       if (content === view.state.doc.toString()) return;
       savedContentRef.current = content;
       view.dispatch({
@@ -670,6 +715,30 @@ export const CodeEditorSurface: React.FC<CodeEditorSurfaceProps> = ({
         />
       ) : (
         <>
+          {externalConflict && (
+            <div className="banner-warning" data-testid="external-conflict-banner">
+              <span>{t('md.externalConflict')}</span>
+              <div className="banner-actions">
+                <button
+                  type="button"
+                  className="btn-warn-sm"
+                  onClick={() => {
+                    clearConflict();
+                    void reloadFromDisk();
+                  }}
+                >
+                  {t('md.reloadFromDisk')}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={clearConflict}
+                >
+                  {t('md.keepBuffer')}
+                </button>
+              </div>
+            </div>
+          )}
           {error && <div className="banner-error">{error}</div>}
           {loading && <div className="panel-loading">{t('editor.loading')}</div>}
 

@@ -1,8 +1,12 @@
+use crate::sidecar::PI_TURN_CANCELLED_ERR;
 use crate::types::{LocalLlmChatRequest, LocalLlmChatResponse, LocalLlmProviderStatus};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LocalProviderMeta {
@@ -402,6 +406,22 @@ fn extract_chat_reply(raw: &str) -> Result<String, String> {
 pub async fn send_local_llm_chat(
     req: LocalLlmChatRequest,
 ) -> Result<LocalLlmChatResponse, String> {
+    send_local_llm_chat_cancellable(
+        req,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+    )
+    .await
+}
+
+pub async fn send_local_llm_chat_cancellable(
+    req: LocalLlmChatRequest,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+) -> Result<LocalLlmChatResponse, String> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PI_TURN_CANCELLED_ERR.to_string());
+    }
     let meta = lookup_provider_meta(&req.provider);
     let base_url = if req.base_url.trim().is_empty() {
         meta.default_url
@@ -437,14 +457,14 @@ pub async fn send_local_llm_chat(
     .to_string();
 
     let chat_timeout = Duration::from_secs(180);
-    let (status, body) = http_request(
-        &parsed,
-        "POST",
-        "/v1/chat/completions",
-        Some(&payload),
-        chat_timeout,
-    )
-    .await?;
+    let (status, body) = tokio::select! {
+        res = http_request(&parsed, "POST", "/v1/chat/completions", Some(&payload), chat_timeout) => res?,
+        _ = cancel_notify.notified() => return Err(PI_TURN_CANCELLED_ERR.to_string()),
+    };
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(PI_TURN_CANCELLED_ERR.to_string());
+    }
 
     if (200..300).contains(&status) {
         let reply_text = extract_chat_reply(&body)?;
@@ -457,8 +477,10 @@ pub async fn send_local_llm_chat(
 
     // Fallback to Ollama native `/api/chat` if `/v1/chat/completions` returned 404
     if meta.id == "ollama" && status == 404 {
-        let (st2, body2) =
-            http_request(&parsed, "POST", "/api/chat", Some(&payload), chat_timeout).await?;
+        let (st2, body2) = tokio::select! {
+            res = http_request(&parsed, "POST", "/api/chat", Some(&payload), chat_timeout) => res?,
+            _ = cancel_notify.notified() => return Err(PI_TURN_CANCELLED_ERR.to_string()),
+        };
         if (200..300).contains(&st2) {
             let reply_text = extract_chat_reply(&body2)?;
             return Ok(LocalLlmChatResponse {

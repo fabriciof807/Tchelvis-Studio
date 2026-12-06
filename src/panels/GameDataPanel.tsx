@@ -15,6 +15,7 @@ import {
   TrashIcon,
 } from '../components/Icons';
 import { CodeEditorSurface } from './CodeEditorPanel';
+import { useExternalFileSync } from '../hooks/useExternalFileSync';
 import {
   createNewEntryFromSchema,
   deleteKeyAtPath,
@@ -559,6 +560,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
   const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
   const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const markDirty = useWorkspaceStore((s) => s.markDirty);
 
@@ -582,6 +584,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const savedSha256Ref = useRef<string>('');
 
   // Dynamic table state
   const [search, setSearch] = useState('');
@@ -613,6 +616,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
       try {
         const res = await ipc.readMarkdownFile(path);
         const content = res.content;
+        savedSha256Ref.current = res.sha256;
         setRawText(content);
         const parsed = JSON.parse(content) as JsonValue;
         setParsedData(parsed);
@@ -628,6 +632,14 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     },
     [markDirty]
   );
+
+  const { externalConflict, clearConflict } = useExternalFileSync({
+    relPath: activePath,
+    enabled: viewMode === 'visual',
+    isDirty: dirty,
+    savedSha256Ref,
+    onReloadFromDisk: () => loadFile(activePath),
+  });
 
   useEffect(() => {
     void loadFile(activePath);
@@ -657,12 +669,19 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
         textToSave = JSON.stringify(parsedData, null, 2);
         setRawText(textToSave);
       }
-      await ipc.writeMarkdownFile(activePath, textToSave);
+      const ack = await ipc.writeMarkdownFile(activePath, textToSave);
+      savedSha256Ref.current = ack.sha256;
       setDirty(false);
       setParseError(null);
       markDirty(activePath, false);
+      clearConflict();
       bumpDataVersion();
       appendConsoleLog('success', 'data', t('gamedata.logSaved', { path: activePath }));
+      pushToast({
+        kind: 'success',
+        title: t('toast.savedFile', { path: activePath }),
+        durationMs: 2200,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setParseError(msg);
@@ -670,7 +689,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     } finally {
       setSaving(false);
     }
-  }, [activePath, rawText, parsedData, viewMode, markDirty, bumpDataVersion, appendConsoleLog, t]);
+  }, [activePath, rawText, parsedData, viewMode, markDirty, clearConflict, bumpDataVersion, appendConsoleLog, pushToast, t]);
 
   const handleSwitchViewMode = useCallback(
     async (nextMode: 'visual' | 'raw') => {
@@ -1079,6 +1098,31 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
             {t('kanban.cancel')}
           </button>
         </form>
+      )}
+
+      {externalConflict && viewMode === 'visual' && (
+        <div className="banner-warning" data-testid="external-conflict-banner">
+          <span>{t('md.externalConflict')}</span>
+          <div className="banner-actions">
+            <button
+              type="button"
+              className="btn-warn-sm"
+              onClick={() => {
+                clearConflict();
+                void loadFile(activePath);
+              }}
+            >
+              {t('md.reloadFromDisk')}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              onClick={clearConflict}
+            >
+              {t('md.keepBuffer')}
+            </button>
+          </div>
+        </div>
       )}
 
       {parseError && <div className="banner-error">{parseError}</div>}

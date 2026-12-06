@@ -576,6 +576,8 @@ export const DockManager: React.FC = () => {
   const bottomTab = useWorkspaceStore((s) => s.bottomTab);
   const activeLeftSection = useWorkspaceStore((s) => s.activeLeftSection);
   const explorerViewMode = useWorkspaceStore((s) => s.explorerViewMode);
+  const showHiddenDirs = useWorkspaceStore((s) => s.showHiddenDirs);
+  const workspaceFilters = useWorkspaceStore((s) => s.workspaceFilters);
   const selectedExplorerPath = useWorkspaceStore((s) => s.selectedExplorerPath);
   const assetTags = useWorkspaceStore((s) => s.assetTags);
   const consoleLogs = useWorkspaceStore((s) => s.consoleLogs);
@@ -584,6 +586,8 @@ export const DockManager: React.FC = () => {
 
   const setActiveLeftSection = useWorkspaceStore((s) => s.setActiveLeftSection);
   const setExplorerViewMode = useWorkspaceStore((s) => s.setExplorerViewMode);
+  const setShowHiddenDirs = useWorkspaceStore((s) => s.setShowHiddenDirs);
+  const updateWorkspaceFilters = useWorkspaceStore((s) => s.updateWorkspaceFilters);
   const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
   const setBottomTab = useWorkspaceStore((s) => s.setBottomTab);
   const toggleLeft = useWorkspaceStore((s) => s.toggleLeft);
@@ -604,8 +608,9 @@ export const DockManager: React.FC = () => {
 
   // Explorer Allusion filters & inline file creation
   const [explorerQuery, setExplorerQuery] = useState('');
-  const [explorerFormat, setExplorerFormat] = useState<ExplorerFormatFilter>('all');
-  const [showHiddenDirs, setShowHiddenDirs] = useState(false);
+  const explorerFormat: ExplorerFormatFilter = workspaceFilters.explorerFormat;
+  const setExplorerFormat = (next: ExplorerFormatFilter) =>
+    updateWorkspaceFilters({ explorerFormat: next });
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [showNewFileForm, setShowNewFileForm] = useState(false);
   const [newFileTargetDir, setNewFileTargetDir] = useState<string | null>(null);
@@ -922,7 +927,12 @@ export const DockManager: React.FC = () => {
       existing.api.setActive();
       if (
         (panelType === 'loops' &&
-          (params.runId || params.draftTitle || params.draftSpec || params.openCreateModal)) ||
+          (params.runId ||
+            params.draftTitle ||
+            params.draftSpec ||
+            params.draftCardId ||
+            params.openCreateModal)) ||
+        (panelType === 'kanban' && params.focusCardId) ||
         (panelType === 'gamedata' && params.relPath)
       ) {
         existing.api.updateParameters(params);
@@ -1219,7 +1229,7 @@ export const DockManager: React.FC = () => {
                     type="button"
                     className={`btn-icon-xs ${showHiddenDirs ? 'active' : ''}`}
                     data-testid="explorer-toggle-hidden"
-                    onClick={() => setShowHiddenDirs((prev) => !prev)}
+                    onClick={() => setShowHiddenDirs(!showHiddenDirs)}
                     title={showHiddenDirs ? t('explorer.hideHidden') : t('explorer.showHidden')}
                     aria-label={showHiddenDirs ? t('explorer.hideHidden') : t('explorer.showHidden')}
                     aria-pressed={showHiddenDirs}

@@ -1,7 +1,13 @@
-import React, { memo, useMemo } from 'react';
+import React, { memo, useCallback, useMemo, useState } from 'react';
+import { isSafeWorkspacePath, normalizeWorkspacePath } from '../lib/workspaceFileRouter';
 
 export interface ChatMarkdownProps {
   content: string;
+  validFilePaths?: ReadonlySet<string>;
+  onOpenFile?: (relPath: string) => void;
+  copyLabel?: string;
+  copiedLabel?: string;
+  openFileTooltip?: (path: string) => string;
 }
 
 const UNSAFE_URL_RE = /[\s\x00-\x1f\x7f]/;
@@ -14,6 +20,15 @@ const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/;
 const BLOCKQUOTE_RE = /^\s*>\s?/;
 const UL_RE = /^\s*[-*]\s+/;
 const OL_RE = /^\s*\d+\.\s+/;
+const AT_PATH_RE = /@([^\s@,;!?()[\]{}"'`]+)/;
+
+interface InlineParseContext {
+  validFilePaths?: ReadonlySet<string>;
+  onOpenFile?: (relPath: string) => void;
+  copyLabel: string;
+  copiedLabel: string;
+  openFileTooltip?: (path: string) => string;
+}
 
 function isSafeHttpUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -28,11 +43,95 @@ function isWordChar(ch: string | undefined): boolean {
   return ch !== undefined && WORD_CHAR_RE.test(ch);
 }
 
+function matchWorkspaceFile(
+  rawCandidate: string,
+  validFilePaths?: ReadonlySet<string>
+): string | null {
+  if (!validFilePaths || validFilePaths.size === 0) return null;
+  const cleaned = rawCandidate.trim().replace(/^@+/, '').replace(/[.:,;!?]+$/, '');
+  if (!isSafeWorkspacePath(cleaned)) return null;
+  const normalized = normalizeWorkspacePath(cleaned);
+  return validFilePaths.has(normalized) ? normalized : null;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    }
+  } catch {
+    // Ignore clipboard failure
+  }
+  return false;
+}
+
+interface ChatCodeBlockProps {
+  lang: string;
+  code: string;
+  copyLabel: string;
+  copiedLabel: string;
+}
+
+const ChatCodeBlock: React.FC<ChatCodeBlockProps> = memo(
+  ({ lang, code, copyLabel, copiedLabel }) => {
+    const [copied, setCopied] = useState(false);
+
+    const handleCopy = useCallback(async () => {
+      const ok = await copyTextToClipboard(code);
+      if (ok) {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      }
+    }, [code]);
+
+    return (
+      <div className="chat-md-codeblock">
+        <div className="chat-md-code-header">
+          <span className="chat-md-code-lang">{lang || 'code'}</span>
+          <button
+            type="button"
+            className={`chat-md-copy-btn ${copied ? 'copied' : ''}`}
+            data-testid="chat-code-copy-btn"
+            onClick={() => void handleCopy()}
+          >
+            {copied ? copiedLabel : copyLabel}
+          </button>
+        </div>
+        <pre>
+          <code>{code}</code>
+        </pre>
+      </div>
+    );
+  }
+);
+
+ChatCodeBlock.displayName = 'ChatCodeBlock';
+
 /**
- * Parses inline markdown tokens (code, links, bold, strikethrough, italic)
+ * Parses inline markdown tokens (code, links, @workspace paths, bold, strikethrough, italic)
  * without dangerouslySetInnerHTML.
  */
-function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
+function parseInline(
+  text: string,
+  keyPrefix: string,
+  ctx: InlineParseContext
+): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   let i = 0;
   let lastFlushedIdx = 0;
@@ -55,7 +154,8 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
       ch !== '[' &&
       ch !== '*' &&
       ch !== '_' &&
-      ch !== '~'
+      ch !== '~' &&
+      ch !== '@'
     ) {
       i += 1;
       continue;
@@ -70,16 +170,61 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
       continue;
     }
 
+    // Plain @path/to/file mention matching an existing workspace file
+    if (ch === '@' && ctx.onOpenFile && ctx.validFilePaths && !isWordChar(text[i - 1])) {
+      const slice = text.slice(i);
+      const match = AT_PATH_RE.exec(slice);
+      if (match && match.index === 0) {
+        const matchedFile = matchWorkspaceFile(match[1], ctx.validFilePaths);
+        if (matchedFile) {
+          flushUntil(i);
+          const displayToken = `@${matchedFile}`;
+          nodes.push(
+            <button
+              key={`${keyPrefix}-file-${tokenIdx++}`}
+              type="button"
+              className="chat-md-file-link"
+              data-testid="chat-md-file-link"
+              title={ctx.openFileTooltip ? ctx.openFileTooltip(matchedFile) : matchedFile}
+              onClick={() => ctx.onOpenFile?.(matchedFile)}
+            >
+              {displayToken}
+            </button>
+          );
+          i += displayToken.length;
+          lastFlushedIdx = i;
+          continue;
+        }
+      }
+    }
+
     // Inline code: `...`
     if (ch === '`') {
       const end = text.indexOf('`', i + 1);
       if (end !== -1) {
+        const rawCode = text.slice(i + 1, end);
         flushUntil(i);
-        nodes.push(
-          <code key={`${keyPrefix}-code-${tokenIdx++}`}>
-            {text.slice(i + 1, end)}
-          </code>
-        );
+        const matchedFile = ctx.onOpenFile
+          ? matchWorkspaceFile(rawCode, ctx.validFilePaths)
+          : null;
+        if (matchedFile && ctx.onOpenFile) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-codefile-${tokenIdx++}`}
+              type="button"
+              className="chat-md-file-link"
+              data-testid="chat-md-file-link"
+              title={ctx.openFileTooltip ? ctx.openFileTooltip(matchedFile) : matchedFile}
+              onClick={() => ctx.onOpenFile?.(matchedFile)}
+            >
+              <code>{rawCode}</code>
+            </button>
+          );
+        } else {
+          nodes.push(
+            <code key={`${keyPrefix}-code-${tokenIdx++}`}>{rawCode}</code>
+          );
+        }
         i = end + 1;
         lastFlushedIdx = i;
         continue;
@@ -103,12 +248,30 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                {parseInline(label, `${keyPrefix}-a-${tokenIdx}`)}
+                {parseInline(label, `${keyPrefix}-a-${tokenIdx}`, ctx)}
               </a>
             );
           } else {
-            // Unsafe URL scheme (e.g. javascript:, data:): render as plain text
-            nodes.push(`${label} (${url})`);
+            const matchedFile = ctx.onOpenFile
+              ? matchWorkspaceFile(url, ctx.validFilePaths)
+              : null;
+            if (matchedFile && ctx.onOpenFile) {
+              nodes.push(
+                <button
+                  key={`${keyPrefix}-linkfile-${tokenIdx++}`}
+                  type="button"
+                  className="chat-md-file-link"
+                  data-testid="chat-md-file-link"
+                  title={ctx.openFileTooltip ? ctx.openFileTooltip(matchedFile) : matchedFile}
+                  onClick={() => ctx.onOpenFile?.(matchedFile)}
+                >
+                  {parseInline(label, `${keyPrefix}-lf-${tokenIdx}`, ctx)}
+                </button>
+              );
+            } else {
+              // Unsafe URL scheme (e.g. javascript:, data:) or unknown path: render as plain text
+              nodes.push(`${label} (${url})`);
+            }
           }
           i = closeParen + 1;
           lastFlushedIdx = i;
@@ -130,7 +293,7 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
           const inner = text.slice(i + 2, end);
           nodes.push(
             <strong key={`${keyPrefix}-b-${tokenIdx++}`}>
-              {parseInline(inner, `${keyPrefix}-b-${tokenIdx}`)}
+              {parseInline(inner, `${keyPrefix}-b-${tokenIdx}`, ctx)}
             </strong>
           );
           i = end + 2;
@@ -148,7 +311,7 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
         const inner = text.slice(i + 2, end);
         nodes.push(
           <del key={`${keyPrefix}-del-${tokenIdx++}`}>
-            {parseInline(inner, `${keyPrefix}-del-${tokenIdx}`)}
+            {parseInline(inner, `${keyPrefix}-del-${tokenIdx}`, ctx)}
           </del>
         );
         i = end + 2;
@@ -168,7 +331,7 @@ function parseInline(text: string, keyPrefix: string): React.ReactNode[] {
             const inner = text.slice(i + 1, end);
             nodes.push(
               <em key={`${keyPrefix}-em-${tokenIdx++}`}>
-                {parseInline(inner, `${keyPrefix}-em-${tokenIdx}`)}
+                {parseInline(inner, `${keyPrefix}-em-${tokenIdx}`, ctx)}
               </em>
             );
             i = end + 1;
@@ -216,7 +379,6 @@ function isBlockStart(lines: string[], idx: number): boolean {
   const line = lines[idx];
   const firstCode = firstNonSpaceCharCode(line);
   if (firstCode === -1) return true; // blank line
-  // 96 = '`', 35 = '#', 62 = '>', 45 = '-', 42 = '*', 95 = '_', 48..57 = '0'..'9'
   if (firstCode === 96 && FENCE_OPEN_RE.test(line)) return true;
   if (firstCode === 35 && line.charCodeAt(0) === 35 && HEADING_RE.test(line)) return true;
   if (firstCode === 62 && BLOCKQUOTE_RE.test(line)) return true;
@@ -238,8 +400,13 @@ function isBlockStart(lines: string[], idx: number): boolean {
   return false;
 }
 
-function renderHeading(level: number, text: string, key: string): React.ReactNode {
-  const children = parseInline(text, key);
+function renderHeading(
+  level: number,
+  text: string,
+  key: string,
+  ctx: InlineParseContext
+): React.ReactNode {
+  const children = parseInline(text, key, ctx);
   switch (level) {
     case 1:
       return <h1 key={key}>{children}</h1>;
@@ -256,7 +423,11 @@ function renderHeading(level: number, text: string, key: string): React.ReactNod
   }
 }
 
-function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
+function parseBlocks(
+  content: string,
+  ctx: InlineParseContext,
+  keyPrefix = 'b'
+): React.ReactNode[] {
   const lines = content.replace(/\r\n?/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
@@ -288,12 +459,13 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
         }
         const key = `${keyPrefix}-code-${blockIdx++}`;
         blocks.push(
-          <div key={key} className="chat-md-codeblock">
-            {lang && <div className="chat-md-code-lang">{lang}</div>}
-            <pre>
-              <code>{codeLines.join('\n')}</code>
-            </pre>
-          </div>
+          <ChatCodeBlock
+            key={key}
+            lang={lang}
+            code={codeLines.join('\n')}
+            copyLabel={ctx.copyLabel}
+            copiedLabel={ctx.copiedLabel}
+          />
         );
         continue;
       }
@@ -315,7 +487,7 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
       if (headingMatch) {
         const level = headingMatch[1].length;
         blocks.push(
-          renderHeading(level, headingMatch[2], `${keyPrefix}-h-${blockIdx++}`)
+          renderHeading(level, headingMatch[2], `${keyPrefix}-h-${blockIdx++}`, ctx)
         );
         i += 1;
         continue;
@@ -343,7 +515,7 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
               <tr>
                 {headers.map((h, colIdx) => (
                   <th key={`${key}-th-${colIdx}`}>
-                    {parseInline(h, `${key}-th-${colIdx}`)}
+                    {parseInline(h, `${key}-th-${colIdx}`, ctx)}
                   </th>
                 ))}
               </tr>
@@ -354,7 +526,7 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
                   <tr key={`${key}-tr-${rowIdx}`}>
                     {headers.map((_, colIdx) => (
                       <td key={`${key}-td-${rowIdx}-${colIdx}`}>
-                        {parseInline(row[colIdx] ?? '', `${key}-td-${rowIdx}-${colIdx}`)}
+                        {parseInline(row[colIdx] ?? '', `${key}-td-${rowIdx}-${colIdx}`, ctx)}
                       </td>
                     ))}
                   </tr>
@@ -377,7 +549,7 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
       const key = `${keyPrefix}-bq-${blockIdx++}`;
       blocks.push(
         <blockquote key={key}>
-          {parseBlocks(quoteLines.join('\n'), key)}
+          {parseBlocks(quoteLines.join('\n'), ctx, key)}
         </blockquote>
       );
       continue;
@@ -395,7 +567,7 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
         <ul key={key}>
           {items.map((item, idx) => (
             <li key={`${key}-li-${idx}`}>
-              {parseInline(item, `${key}-li-${idx}`)}
+              {parseInline(item, `${key}-li-${idx}`, ctx)}
             </li>
           ))}
         </ul>
@@ -415,7 +587,7 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
         <ol key={key}>
           {items.map((item, idx) => (
             <li key={`${key}-li-${idx}`}>
-              {parseInline(item, `${key}-li-${idx}`)}
+              {parseInline(item, `${key}-li-${idx}`, ctx)}
             </li>
           ))}
         </ol>
@@ -431,40 +603,35 @@ function parseBlocks(content: string, keyPrefix = 'b'): React.ReactNode[] {
       i += 1;
     }
     const key = `${keyPrefix}-p-${blockIdx++}`;
-    blocks.push(<p key={key}>{parseInline(paraLines.join('\n'), key)}</p>);
+    blocks.push(<p key={key}>{parseInline(paraLines.join('\n'), key, ctx)}</p>);
   }
 
   return blocks;
 }
 
-const MAX_MARKDOWN_CACHE_ENTRIES = 128;
-const markdownBlockCache = new Map<string, React.ReactNode[]>();
+export const ChatMarkdown: React.FC<ChatMarkdownProps> = memo(
+  ({
+    content,
+    validFilePaths,
+    onOpenFile,
+    copyLabel = 'Copy',
+    copiedLabel = 'Copied',
+    openFileTooltip,
+  }) => {
+    const rendered = useMemo(() => {
+      if (!content) return null;
+      return parseBlocks(content, {
+        validFilePaths,
+        onOpenFile,
+        copyLabel,
+        copiedLabel,
+        openFileTooltip,
+      });
+    }, [content, validFilePaths, onOpenFile, copyLabel, copiedLabel, openFileTooltip]);
 
-function parseBlocksCached(content: string): React.ReactNode[] {
-  const cached = markdownBlockCache.get(content);
-  if (cached !== undefined) {
-    markdownBlockCache.delete(content);
-    markdownBlockCache.set(content, cached);
-    return cached;
+    if (!rendered) return null;
+    return <div className="chat-markdown">{rendered}</div>;
   }
-  const parsed = parseBlocks(content);
-  if (markdownBlockCache.size >= MAX_MARKDOWN_CACHE_ENTRIES) {
-    const oldestKey = markdownBlockCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      markdownBlockCache.delete(oldestKey);
-    }
-  }
-  markdownBlockCache.set(content, parsed);
-  return parsed;
-}
-
-export const ChatMarkdown: React.FC<ChatMarkdownProps> = memo(({ content }) => {
-  const rendered = useMemo(
-    () => (content ? parseBlocksCached(content) : null),
-    [content]
-  );
-  if (!rendered) return null;
-  return <div className="chat-markdown">{rendered}</div>;
-});
+);
 
 ChatMarkdown.displayName = 'ChatMarkdown';

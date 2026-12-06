@@ -1906,6 +1906,19 @@ export const ipc = {
     };
   },
 
+  async piCancelTurn(): Promise<void> {
+    if (isTauriEnv()) {
+      return invoke<void>('pi_cancel_turn');
+    }
+  },
+
+  async piResetSession(): Promise<{ archived_files: number }> {
+    if (isTauriEnv()) {
+      return invoke<{ archived_files: number }>('pi_reset_session');
+    }
+    return { archived_files: 0 };
+  },
+
   async saveCapture(filename: string, bytesBase64: string): Promise<SaveCaptureResult> {
     if (isTauriEnv()) {
       return invoke<SaveCaptureResult>('save_capture', { filename, bytesBase64 });

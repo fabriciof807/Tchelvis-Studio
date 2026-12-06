@@ -255,11 +255,16 @@ export async function sendAnnotatedCaptureToChat({
 
   const store = useWorkspaceStore.getState();
   store.setCaptureQuotaStatus(saved.total_captures_bytes, saved.quota_exceeded);
-  store.addOneShotAttachment({
-    type: 'annotated_capture',
-    source_url: sourceUrl,
-    image_path: saved.rel_path,
-    user_note: userNote.trim() || `${defaultNotePrefix} (${sourceUrl})`,
+  store.openChatWithDraft({
+    attachments: [
+      {
+        type: 'annotated_capture',
+        source_url: sourceUrl,
+        image_path: saved.rel_path,
+        user_note: userNote.trim() || `${defaultNotePrefix} (${sourceUrl})`,
+      },
+    ],
+    focus: true,
   });
 
   useWorkspaceStore.setState({ rightCollapsed: false, zenMode: false });

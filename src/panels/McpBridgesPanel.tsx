@@ -91,7 +91,8 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
   const importMcpJson = useWorkspaceStore((s) => s.importMcpJson);
   const testMcpServer = useWorkspaceStore((s) => s.testMcpServer);
   const invokeMcpTool = useWorkspaceStore((s) => s.invokeMcpTool);
-  const sendChatMessage = useWorkspaceStore((s) => s.sendChatMessage);
+  const openChatWithDraft = useWorkspaceStore((s) => s.openChatWithDraft);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
 
   const [selectedId, setSelectedId] = useState<string | null>(mcpServers[0]?.id ?? null);
@@ -101,6 +102,8 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
   const [jsonSuccess, setJsonSuccess] = useState<string | null>(null);
   const [lastToolOutput, setLastToolOutput] = useState<McpToolInvocationResult | null>(null);
   const [invokingTool, setInvokingTool] = useState<string | null>(null);
+  const [toolArgsByKey, setToolArgsByKey] = useState<Record<string, string>>({});
+  const [expandedToolKey, setExpandedToolKey] = useState<string | null>(null);
 
   // Selected server editable draft fields
   const selectedServer = useMemo(
@@ -186,18 +189,82 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
     }
   };
 
-  const handleRunTool = async (serverId: string, toolName: string) => {
+  const getToolArgsDraft = (
+    serverId: string,
+    toolName: string,
+    inputSchema?: string | Record<string, unknown>
+  ): string => {
+    const key = `${serverId}.${toolName}`;
+    if (toolArgsByKey[key] !== undefined) return toolArgsByKey[key];
+    if (inputSchema) {
+      try {
+        const parsed = (
+          typeof inputSchema === 'string' ? JSON.parse(inputSchema) : inputSchema
+        ) as {
+          properties?: Record<string, { type?: string; default?: unknown }>;
+        };
+        if (parsed.properties && typeof parsed.properties === 'object') {
+          const sample: Record<string, unknown> = {};
+          for (const [prop, spec] of Object.entries(parsed.properties)) {
+            if (spec?.default !== undefined) {
+              sample[prop] = spec.default;
+            } else if (spec?.type === 'number' || spec?.type === 'integer') {
+              sample[prop] = 0;
+            } else if (spec?.type === 'boolean') {
+              sample[prop] = false;
+            } else if (spec?.type === 'array') {
+              sample[prop] = [];
+            } else if (spec?.type === 'object') {
+              sample[prop] = {};
+            } else {
+              sample[prop] = '';
+            }
+          }
+          if (Object.keys(sample).length > 0) {
+            return JSON.stringify(sample, null, 2);
+          }
+        }
+      } catch {
+        // Fallback to empty object
+      }
+    }
+    return '{}';
+  };
+
+  const parseValidArgsJson = (raw: string): { ok: true; compact: string } | { ok: false } => {
+    try {
+      const parsed = JSON.parse(raw.trim() || '{}');
+      return { ok: true, compact: JSON.stringify(parsed) };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  const handleRunTool = async (serverId: string, toolName: string, rawArgs: string) => {
+    const validated = parseValidArgsJson(rawArgs);
+    if (!validated.ok) return;
     setInvokingTool(`${serverId}.${toolName}`);
     try {
-      const res = await invokeMcpTool(serverId, toolName, '{}');
+      const res = await invokeMcpTool(serverId, toolName, validated.compact);
       setLastToolOutput(res);
+      pushToast({
+        kind: res.ok ? 'success' : 'error',
+        title: `${serverId}.${toolName}: ${res.ok ? t('mcp.ok') : t('mcp.err')}`,
+      });
     } finally {
       setInvokingTool(null);
     }
   };
 
-  const handleSendToolToChat = (serverId: string, toolName: string) => {
-    void sendChatMessage(`/mcp ${serverId}.${toolName}`);
+  const handleSendToolToChat = (serverId: string, toolName: string, rawArgs: string) => {
+    const validated = parseValidArgsJson(rawArgs);
+    const argsSuffix = validated.ok && validated.compact !== '{}' ? ` ${validated.compact}` : '';
+    openChatWithDraft({
+      draft: `/mcp ${serverId}.${toolName}${argsSuffix}`,
+      mode: 'replace',
+      focus: true,
+    });
+    pushToast({ kind: 'info', title: t('mcp.sentToChatToast') });
   };
 
   const activeCount = mcpServers.filter((s) => s.enabled).length;
@@ -524,43 +591,88 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                 </div>
                 <div className="mcp-tools-list">
                   {selectedServer.tools.map((tool) => {
-                    const busy = invokingTool === `${selectedServer.id}.${tool.name}`;
+                    const toolKey = `${selectedServer.id}.${tool.name}`;
+                    const busy = invokingTool === toolKey;
+                    const argsValue = getToolArgsDraft(
+                      selectedServer.id,
+                      tool.name,
+                      tool.input_schema
+                    );
+                    const argsCheck = parseValidArgsJson(argsValue);
+                    const isArgsExpanded = expandedToolKey === toolKey;
                     return (
-                      <div key={tool.name} className="mcp-tool-row">
-                        <div className="mcp-tool-info">
-                          <div className="mcp-tool-name">
-                            {selectedServer.id}.{tool.name}
+                      <div key={tool.name} className="mcp-tool-card">
+                        <div className="mcp-tool-row">
+                          <div className="mcp-tool-info">
+                            <div className="mcp-tool-name">{toolKey}</div>
+                            <div className="mcp-tool-desc">
+                              {(() => {
+                                const descKey = PRESET_TOOL_DESC_KEYS[toolKey];
+                                return descKey ? t(descKey) : tool.description;
+                              })()}
+                            </div>
                           </div>
-                          <div className="mcp-tool-desc">
-                            {(() => {
-                              const descKey =
-                                PRESET_TOOL_DESC_KEYS[`${selectedServer.id}.${tool.name}`];
-                              return descKey ? t(descKey) : tool.description;
-                            })()}
+                          <div className="mcp-tool-actions">
+                            <button
+                              type="button"
+                              className={`btn-ghost-sm ${isArgsExpanded ? 'active' : ''}`}
+                              data-testid={`mcp-tool-args-toggle-${tool.name}`}
+                              onClick={() =>
+                                setExpandedToolKey((prev) => (prev === toolKey ? null : toolKey))
+                              }
+                            >
+                              {'{ }'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost-sm inline-icon-btn"
+                              disabled={busy || !selectedServer.enabled || !argsCheck.ok}
+                              onClick={() =>
+                                void handleRunTool(selectedServer.id, tool.name, argsValue)
+                              }
+                              title={t('mcp.testToolTooltip')}
+                            >
+                              <PlayIcon size={11} />
+                              <span>{busy ? '...' : t('mcp.testTool')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost-sm inline-icon-btn"
+                              disabled={!selectedServer.enabled || !argsCheck.ok}
+                              onClick={() =>
+                                handleSendToolToChat(selectedServer.id, tool.name, argsValue)
+                              }
+                              title={t('mcp.sendChatTooltip')}
+                            >
+                              <SendIcon size={11} />
+                              <span>{t('chat.title')}</span>
+                            </button>
                           </div>
                         </div>
-                        <div className="mcp-tool-actions">
-                          <button
-                            type="button"
-                            className="btn-ghost-sm inline-icon-btn"
-                            disabled={busy || !selectedServer.enabled}
-                            onClick={() => void handleRunTool(selectedServer.id, tool.name)}
-                            title={t('mcp.testToolTooltip')}
-                          >
-                            <PlayIcon size={11} />
-                            <span>{busy ? '...' : t('mcp.testTool')}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost-sm inline-icon-btn"
-                            disabled={!selectedServer.enabled}
-                            onClick={() => handleSendToolToChat(selectedServer.id, tool.name)}
-                            title={t('mcp.sendChatTooltip')}
-                          >
-                            <SendIcon size={11} />
-                            <span>{t('chat.title')}</span>
-                          </button>
-                        </div>
+                        {isArgsExpanded && (
+                          <div className="mcp-tool-args-editor">
+                            <label className="mcp-tool-args-label">
+                              <span>{t('mcp.argsLabel')}</span>
+                              <textarea
+                                className="mcp-tool-args-input"
+                                data-testid={`mcp-tool-args-input-${tool.name}`}
+                                rows={3}
+                                value={argsValue}
+                                onChange={(e) =>
+                                  setToolArgsByKey((prev) => ({
+                                    ...prev,
+                                    [toolKey]: e.target.value,
+                                  }))
+                                }
+                              />
+                            </label>
+                            {!argsCheck.ok && (
+                              <div className="mcp-tool-args-error">
+                                {t('mcp.argsInvalidJson')}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

@@ -37,12 +37,17 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
   const updateAssetTags = useWorkspaceStore((s) => s.updateAssetTags);
   const deleteWorkspaceFile = useWorkspaceStore((s) => s.deleteWorkspaceFile);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
-  const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
+  const openChatWithDraft = useWorkspaceStore((s) => s.openChatWithDraft);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
+  const workspaceFilters = useWorkspaceStore((s) => s.workspaceFilters);
+  const updateWorkspaceFilters = useWorkspaceStore((s) => s.updateWorkspaceFilters);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
 
   const [query, setQuery] = useState('');
-  const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
-  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const formatFilter: FormatFilter = workspaceFilters.assetFormat;
+  const tagFilter = workspaceFilters.assetTag;
+  const setFormatFilter = (next: FormatFilter) => updateWorkspaceFilters({ assetFormat: next });
+  const setTagFilter = (next: string | null) => updateWorkspaceFilters({ assetTag: next });
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [newTagInput, setNewTagInput] = useState('');
@@ -130,10 +135,19 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
   };
 
   const handleAttachToChat = (file: FileTreeNode) => {
-    addOneShotAttachment({
-      type: 'file_image',
-      image_path: file.rel_path,
-      user_note: file.name,
+    openChatWithDraft({
+      attachments: [
+        {
+          type: 'file_image',
+          image_path: file.rel_path,
+          user_note: file.name,
+        },
+      ],
+      focus: true,
+    });
+    pushToast({
+      kind: 'success',
+      title: t('toast.attachedToChat', { label: file.name }),
     });
     appendConsoleLog('info', 'workspace', t('assets.logAttached', { path: file.rel_path }));
   };
@@ -209,7 +223,7 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
                     key={tag}
                     type="button"
                     className={`filter-seg-btn ${tagFilter === tag ? 'active' : ''}`}
-                    onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
+                    onClick={() => setTagFilter(tagFilter === tag ? null : tag)}
                   >
                     #{tag}
                   </button>

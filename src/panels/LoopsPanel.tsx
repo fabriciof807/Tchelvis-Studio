@@ -21,6 +21,7 @@ export interface LoopsPanelParams {
   runId?: string;
   draftTitle?: string;
   draftSpec?: string;
+  draftCardId?: string;
   openCreateModal?: boolean;
   openCreateModalNonce?: number;
 }
@@ -65,16 +66,19 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   const { t } = useI18n();
   const loopRuns = useWorkspaceStore((s) => s.loopRuns);
   const loopWorkflows = useWorkspaceStore((s) => s.loopWorkflows);
+  const kanbanBoard = useWorkspaceStore((s) => s.kanbanBoard);
   const tchelvisSyncStatus = useWorkspaceStore((s) => s.tchelvisSyncStatus);
   const syncingTchelvis = useWorkspaceStore((s) => s.syncingTchelvis);
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const rightCollapsed = useWorkspaceStore((s) => s.rightCollapsed);
   const refreshLoopRuns = useWorkspaceStore((s) => s.refreshLoopRuns);
+  const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const syncTchelvisLoops = useWorkspaceStore((s) => s.syncTchelvisLoops);
   const startPreview = useWorkspaceStore((s) => s.startPreview);
   const stopPreview = useWorkspaceStore((s) => s.stopPreview);
   const capturePreviewFrame = useWorkspaceStore((s) => s.capturePreviewFrame);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
   const sendChatMessage = useWorkspaceStore((s) => s.sendChatMessage);
   const toggleRight = useWorkspaceStore((s) => s.toggleRight);
@@ -106,7 +110,12 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     title?: string;
     spec?: string;
     fromRef?: string;
-  }>({});
+    cardId?: string;
+  }>(() => ({
+    title: params?.draftTitle,
+    spec: params?.draftSpec,
+    cardId: params?.draftCardId,
+  }));
   const [loopModalOpen, setLoopModalOpen] = useState<boolean>(
     () => Boolean(params?.draftTitle || params?.draftSpec || params?.openCreateModal)
   );
@@ -153,15 +162,19 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   }, [params?.runId, loopRuns, selectedRunId]);
 
   useEffect(() => {
-    if (params?.draftTitle || params?.draftSpec) {
-      const draftKey = `${params.draftTitle ?? ''}::${params.draftSpec ?? ''}`;
+    if (params?.draftTitle || params?.draftSpec || params?.draftCardId) {
+      const draftKey = `${params.draftCardId ?? ''}::${params.draftTitle ?? ''}::${params.draftSpec ?? ''}`;
       if (draftKey !== appliedDraftKeyRef.current) {
         appliedDraftKeyRef.current = draftKey;
-        setDraftData({ title: params.draftTitle, spec: params.draftSpec });
+        setDraftData({
+          title: params.draftTitle,
+          spec: params.draftSpec,
+          cardId: params.draftCardId,
+        });
         setLoopModalOpen(true);
       }
     }
-  }, [params?.draftTitle, params?.draftSpec]);
+  }, [params?.draftTitle, params?.draftSpec, params?.draftCardId]);
 
   useEffect(() => {
     if (
@@ -954,6 +967,27 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
               <div className="loop-meta">
                 <span>Workflow: {activeRun.workflow}</span>
                 {activeRun.branch && <span className="loop-branch-badge">{activeRun.branch}</span>}
+                {(() => {
+                  const linkedCard = kanbanBoard?.cards.find(
+                    (c) => c.loop_run_id === activeRun.run_id
+                  );
+                  if (!linkedCard) return null;
+                  return (
+                    <button
+                      type="button"
+                      className="loop-lineage-badge"
+                      data-testid="loop-linked-kanban-card"
+                      title={t('loops.openLinkedCardTooltip')}
+                      onClick={() =>
+                        requestOpenPanel('kanban', 'Kanban', {
+                          focusCardId: linkedCard.id,
+                        })
+                      }
+                    >
+                      {t('loops.linkedCard', { title: linkedCard.title })}
+                    </button>
+                  );
+                })()}
                 {(activeRun.resumed_from || activeInspect?.resumed_from) && (
                   <button
                     type="button"
@@ -1266,10 +1300,27 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
         onClose={handleCloseLoopModal}
         onOpenCreateWorkflow={() => setWorkflowModalOpen(true)}
         onCreated={(run) => {
+          const sourceCardId = draftData.cardId;
           setSelectedRunId(run.run_id);
           setDraftData({});
           setActionError(null);
-          setActionMessage(t('loops.startedMsg', { runId: run.run_id, status: run.status }));
+          const startedText = t('loops.startedMsg', { runId: run.run_id, status: run.status });
+          setActionMessage(startedText);
+          pushToast({ kind: 'success', title: startedText });
+          if (sourceCardId) {
+            void ipc
+              .kanbanUpdateCard({ id: sourceCardId, loop_run_id: run.run_id })
+              .then(async (updatedCard) => {
+                await refreshKanbanBoard();
+                pushToast({
+                  kind: 'info',
+                  title: t('kanban.loopLinkedToast', { title: updatedCard.title }),
+                });
+              })
+              .catch(() => {
+                // Keep loop created even if linking card fails
+              });
+          }
         }}
       />
 

@@ -9,16 +9,22 @@ import {
   ChevronRightIcon,
   CloseIcon,
   CodeIcon,
+  CopyIcon,
   FileTextIcon,
   ImageIcon,
+  KanbanIcon,
   PaperclipIcon,
   PlugIcon,
+  PlusIcon,
+  RepeatIcon,
   SlidersIcon,
+  SquareIcon,
 } from '../components/Icons';
 import { PiSetupWizard } from '../components/PiSetupWizard';
 import { StudioManualModal } from '../components/StudioManualModal';
 import { ChatMarkdown } from '../components/ChatMarkdown';
 import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+import { collectWorkspaceFilePaths } from '../lib/workspaceFileRouter';
 import {
   collectMentionCandidates,
   findActiveAtMention,
@@ -159,90 +165,162 @@ function buildToolsSummaryLabel(toolCalls: PiToolCall[], t: TranslateFn): string
 interface ChatMessageItemProps {
   msg: ChatMessage;
   t: TranslateFn;
+  validFilePaths: ReadonlySet<string>;
   onOpenProjectFile: (relPath: string) => void;
+  onCopyMessage: (text: string) => void;
+  onCreateCardFromMessage: (msg: ChatMessage) => void;
+  onSendMessageToLoop: (msg: ChatMessage) => void;
 }
 
-const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(({ msg, t, onOpenProjectFile }) => {
-  const [isGroupOpen, setIsGroupOpen] = useState(false);
-  const toolCalls = msg.tool_calls ?? [];
-  const summaryLabel = useMemo(
-    () => (toolCalls.length > 0 ? buildToolsSummaryLabel(toolCalls, t) : ''),
-    [toolCalls, t]
-  );
+const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(
+  ({
+    msg,
+    t,
+    validFilePaths,
+    onOpenProjectFile,
+    onCopyMessage,
+    onCreateCardFromMessage,
+    onSendMessageToLoop,
+  }) => {
+    const toolCalls = msg.tool_calls ?? [];
+    const hasRunningToolCall = toolCalls.some((tc) => tc.status === 'running');
+    const [manualOpenState, setManualOpenState] = useState<boolean | null>(null);
+    const isGroupOpen = manualOpenState !== null ? manualOpenState : hasRunningToolCall;
 
-  return (
-    <div className={`chat-msg role-${msg.role}`}>
-      <div className="chat-msg-meta">
-        <span className="chat-msg-author">
-          {msg.role === 'user'
-            ? t('chat.roleUser')
-            : msg.role === 'assistant'
-              ? t('chat.roleAssistant')
-              : t('chat.roleSystem')}
-        </span>
-        {msg.mode === 'offline_fallback' && (
-          <span className="mode-pill">{t('chat.offlineMode')}</span>
-        )}
-        {msg.mode === 'manual' && (
-          <span className="mode-pill">{t('manual.badge')}</span>
-        )}
-        {msg.mode?.startsWith('local:') && (
-          <span className="mode-pill">{msg.mode}</span>
-        )}
-      </div>
-      {msg.attachments && msg.attachments.length > 0 && (
-        <div className="msg-attachments">
-          {msg.attachments.map((att, i) =>
-            att.type === 'project_file' ? (
-              <button
-                key={`${att.image_path}-${i}`}
-                type="button"
-                className="attachment-chip-sent attachment-file-link"
-                onClick={() => onOpenProjectFile(att.image_path)}
-                title={t('chat.openFileTooltip', { path: att.image_path })}
-              >
-                {renderProjectFileIcon(att.image_path, 12)}
-                <span>@{att.image_path}</span>
-              </button>
-            ) : (
-              <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
-                <PaperclipIcon size={12} />
-                <span>{att.image_path}</span>
-              </span>
-            )
+    const summaryLabel = useMemo(
+      () => (toolCalls.length > 0 ? buildToolsSummaryLabel(toolCalls, t) : ''),
+      [toolCalls, t]
+    );
+
+    const openFileTooltip = useCallback(
+      (path: string) => t('chat.openFileTooltip', { path }),
+      [t]
+    );
+
+    const showAssistantActions = msg.role === 'assistant' && msg.text.trim().length > 0;
+
+    return (
+      <div className={`chat-msg role-${msg.role}`}>
+        <div className="chat-msg-meta">
+          <span className="chat-msg-author">
+            {msg.role === 'user'
+              ? t('chat.roleUser')
+              : msg.role === 'assistant'
+                ? t('chat.roleAssistant')
+                : t('chat.roleSystem')}
+          </span>
+          {msg.mode === 'offline_fallback' && (
+            <span className="mode-pill">{t('chat.offlineMode')}</span>
           )}
-        </div>
-      )}
-      {toolCalls.length > 0 && (
-        <div className="tool-calls-group">
-          <button
-            type="button"
-            className="tool-calls-summary"
-            onClick={() => setIsGroupOpen((prev) => !prev)}
-            aria-expanded={isGroupOpen}
-          >
-            <span className="inline-icon-text">
-              {isGroupOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-              <span>{summaryLabel}</span>
-            </span>
-          </button>
-          {isGroupOpen && (
-            <div className="tool-calls-items">
-              {toolCalls.map((tc, tcIdx) => (
-                <ToolCallBlock key={`${msg.id}-${tc.id}-${tcIdx}`} tc={tc} />
-              ))}
+          {msg.mode === 'manual' && (
+            <span className="mode-pill">{t('manual.badge')}</span>
+          )}
+          {msg.mode?.startsWith('local:') && (
+            <span className="mode-pill">{msg.mode}</span>
+          )}
+          {showAssistantActions && (
+            <div className="chat-msg-actions" data-testid="chat-msg-actions">
+              <button
+                type="button"
+                className="chat-msg-action-btn"
+                data-testid="chat-msg-copy-btn"
+                title={t('chat.copyMessage')}
+                onClick={() => onCopyMessage(msg.text)}
+              >
+                <CopyIcon size={11} />
+                <span>{t('chat.copyMessage')}</span>
+              </button>
+              <button
+                type="button"
+                className="chat-msg-action-btn"
+                data-testid="chat-msg-create-card-btn"
+                title={t('chat.createCardFromMsg')}
+                onClick={() => onCreateCardFromMessage(msg)}
+              >
+                <KanbanIcon size={11} />
+                <span>{t('chat.createCardFromMsg')}</span>
+              </button>
+              <button
+                type="button"
+                className="chat-msg-action-btn"
+                data-testid="chat-msg-send-loop-btn"
+                title={t('chat.sendMsgToLoop')}
+                onClick={() => onSendMessageToLoop(msg)}
+              >
+                <RepeatIcon size={11} />
+                <span>{t('chat.sendMsgToLoop')}</span>
+              </button>
             </div>
           )}
         </div>
-      )}
-      {msg.role === 'user' ? (
-        <div className="chat-msg-text">{msg.text}</div>
-      ) : (
-        <ChatMarkdown content={msg.text} />
-      )}
-    </div>
-  );
-});
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div className="msg-attachments">
+            {msg.attachments.map((att, i) =>
+              att.type === 'project_file' ? (
+                <button
+                  key={`${att.image_path}-${i}`}
+                  type="button"
+                  className="attachment-chip-sent attachment-file-link"
+                  onClick={() => onOpenProjectFile(att.image_path)}
+                  title={t('chat.openFileTooltip', { path: att.image_path })}
+                >
+                  {renderProjectFileIcon(att.image_path, 12)}
+                  <span>@{att.image_path}</span>
+                </button>
+              ) : (
+                <span key={`${att.image_path}-${i}`} className="attachment-chip-sent">
+                  <PaperclipIcon size={12} />
+                  <span>{att.image_path}</span>
+                </span>
+              )
+            )}
+          </div>
+        )}
+        {toolCalls.length > 0 && (
+          <div className="tool-calls-group">
+            <button
+              type="button"
+              className="tool-calls-summary"
+              onClick={() => setManualOpenState(!isGroupOpen)}
+              aria-expanded={isGroupOpen}
+            >
+              <span className="inline-icon-text">
+                {isGroupOpen ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                <span>{summaryLabel}</span>
+              </span>
+            </button>
+            {isGroupOpen && (
+              <div className="tool-calls-items">
+                {toolCalls.map((tc, tcIdx) => (
+                  <ToolCallBlock key={`${msg.id}-${tc.id}-${tcIdx}`} tc={tc} />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {msg.role === 'user' ? (
+          <div className="chat-msg-text">{msg.text}</div>
+        ) : (
+          msg.text && (
+            <ChatMarkdown
+              content={msg.text}
+              validFilePaths={validFilePaths}
+              onOpenFile={onOpenProjectFile}
+              copyLabel={t('chat.copyCode')}
+              copiedLabel={t('chat.copiedCode')}
+              openFileTooltip={openFileTooltip}
+            />
+          )
+        )}
+        {msg.cancelled && (
+          <div className="chat-msg-cancelled" data-testid="chat-msg-cancelled">
+            {t('chat.turnCancelled')}
+          </div>
+        )}
+      </div>
+    );
+  }
+);
 
 ChatMessageItem.displayName = 'ChatMessageItem';
 
@@ -290,10 +368,16 @@ export const ChatPanel: React.FC = memo(() => {
   const subagentStatuses = useWorkspaceStore((s) => s.subagentStatuses);
   const compactionNotice = useWorkspaceStore((s) => s.compactionNotice);
   const dirtyFiles = useWorkspaceStore((s) => s.dirtyFiles);
+  const openTabs = useWorkspaceStore((s) => s.openTabs);
+  const focusedPanel = useWorkspaceStore((s) => s.focusedPanel);
+  const gitBranches = useWorkspaceStore((s) => s.gitBranches);
+  const kanbanBoard = useWorkspaceStore((s) => s.kanbanBoard);
   const oneShotAttachments = useWorkspaceStore((s) => s.oneShotAttachments);
   const isSendingChat = useWorkspaceStore((s) => s.isSendingChat);
+  const isCancellingChat = useWorkspaceStore((s) => s.isCancellingChat);
   const chatThinkingStage = useWorkspaceStore((s) => s.chatThinkingStage);
   const chatThinkingStartedAt = useWorkspaceStore((s) => s.chatThinkingStartedAt);
+  const pendingChatDraft = useWorkspaceStore((s) => s.pendingChatDraft);
   const capturesQuotaExceeded = useWorkspaceStore((s) => s.capturesQuotaExceeded);
   const piSetupStatus = useWorkspaceStore((s) => s.piSetupStatus);
   const piSetupOpen = useWorkspaceStore((s) => s.piSetupOpen);
@@ -305,12 +389,17 @@ export const ChatPanel: React.FC = memo(() => {
   const workspace = useWorkspaceStore((s) => s.workspace);
 
   const sendChatMessage = useWorkspaceStore((s) => s.sendChatMessage);
+  const cancelActiveChatTurn = useWorkspaceStore((s) => s.cancelActiveChatTurn);
+  const startNewChatSession = useWorkspaceStore((s) => s.startNewChatSession);
+  const clearPendingChatDraft = useWorkspaceStore((s) => s.clearPendingChatDraft);
   const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
   const removeOneShotAttachment = useWorkspaceStore((s) => s.removeOneShotAttachment);
   const setCaptureQuotaStatus = useWorkspaceStore((s) => s.setCaptureQuotaStatus);
   const setPiSetupOpen = useWorkspaceStore((s) => s.setPiSetupOpen);
   const setStudioManualOpen = useWorkspaceStore((s) => s.setStudioManualOpen);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
   const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
 
   const [draft, setDraft] = useState('');
@@ -324,6 +413,32 @@ export const ChatPanel: React.FC = memo(() => {
   const scrollRafRef = useRef<number | null>(null);
 
   const mentionCandidates = useMemo(() => collectMentionCandidates(fileTree), [fileTree]);
+  const validFilePaths = useMemo(() => collectWorkspaceFilePaths(fileTree), [fileTree]);
+
+  // Consume external draft intents (Kanban -> Chat, MCP -> Chat, Asset/Playtest -> Chat)
+  useEffect(() => {
+    if (!pendingChatDraft) return;
+    if (pendingChatDraft.text !== undefined) {
+      setDraft((prev) => {
+        if (pendingChatDraft.mode === 'replace' || !prev.trim()) {
+          return pendingChatDraft.text ?? '';
+        }
+        return `${prev.trimEnd()}\n${pendingChatDraft.text ?? ''}`;
+      });
+    }
+    const shouldFocus = pendingChatDraft.focus;
+    clearPendingChatDraft();
+    if (shouldFocus) {
+      window.setTimeout(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      }, 0);
+    }
+  }, [pendingChatDraft, clearPendingChatDraft]);
 
   const activeMention = useMemo(() => {
     const found = findActiveAtMention(draft, cursorPos);
@@ -572,13 +687,87 @@ export const ChatPanel: React.FC = memo(() => {
     }, 0);
   }, []);
 
+  const handleCopyMessage = useCallback(
+    (text: string) => {
+      void navigator.clipboard?.writeText(text).catch(() => {});
+      pushToast({ kind: 'success', title: t('toast.copied') });
+    },
+    [pushToast, t]
+  );
+
+  const handleCreateCardFromMessage = useCallback(
+    async (msg: ChatMessage) => {
+      const lines = msg.text
+        .split('\n')
+        .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').trim())
+        .filter(Boolean);
+      const rawTitle = lines[0] ?? 'Chat Note';
+      const title = rawTitle.length > 88 ? `${rawTitle.slice(0, 85)}...` : rawTitle;
+      const defaultCol =
+        kanbanBoard?.columns.find((c) => c.id === 'todo')?.id ??
+        kanbanBoard?.columns[0]?.id ??
+        'todo';
+      try {
+        const created = await ipc.kanbanCreateCard({
+          title,
+          description: msg.text,
+          column_id: defaultCol,
+          priority: 'medium',
+          labels: ['chat'],
+          linked_files: [],
+        });
+        await refreshKanbanBoard().catch(() => {});
+        pushToast({
+          kind: 'success',
+          title: t('chat.cardCreatedFromChat', { title: created.title }),
+          actionLabel: t('chat.openKanbanAction'),
+          onAction: () => requestOpenPanel('kanban', 'Kanban', { focusCardId: created.id }),
+        });
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [kanbanBoard, refreshKanbanBoard, pushToast, requestOpenPanel, t]
+  );
+
+  const handleSendMessageToLoop = useCallback(
+    (msg: ChatMessage) => {
+      const lines = msg.text
+        .split('\n')
+        .map((l) => l.replace(/^#+\s*/, '').trim())
+        .filter(Boolean);
+      const rawTitle = lines[0] ?? 'Loop Spec';
+      const draftTitle = rawTitle.length > 72 ? `${rawTitle.slice(0, 69)}...` : rawTitle;
+      requestOpenPanel('loops', 'Loops', {
+        draftTitle,
+        draftSpec: msg.text,
+      });
+    },
+    [requestOpenPanel]
+  );
+
+  const activeBranchName = gitBranches?.current_branch ?? null;
+  const focusedLabel = focusedPanel ? focusedPanel.split('/').pop() ?? focusedPanel : null;
+
   return (
     <div className="chat-panel">
       <div className="chat-header">
         <div className="chat-title-row">
           <span className="chat-title">{t('chat.title')}</span>
-          <span className="chat-subtitle">{t('chat.subtitle')}</span>
           <div className="chat-header-controls">
+            <button
+              type="button"
+              className="btn-ghost-xs inline-icon-btn"
+              data-testid="chat-new-session-btn"
+              onClick={() => void startNewChatSession()}
+              title={t('chat.newChatTooltip')}
+            >
+              <PlusIcon size={11} />
+              <span>{t('chat.newChat')}</span>
+            </button>
             <button
               type="button"
               className="btn-ghost-xs inline-icon-btn chat-manual-btn"
@@ -690,7 +879,11 @@ export const ChatPanel: React.FC = memo(() => {
             key={msg.id}
             msg={msg}
             t={t}
+            validFilePaths={validFilePaths}
             onOpenProjectFile={handleOpenProjectFile}
+            onCopyMessage={handleCopyMessage}
+            onCreateCardFromMessage={(m) => void handleCreateCardFromMessage(m)}
+            onSendMessageToLoop={handleSendMessageToLoop}
           />
         ))}
         {isSendingChat && (
@@ -744,6 +937,42 @@ export const ChatPanel: React.FC = memo(() => {
             </div>
           );
         })()}
+
+      {/* Ambient Context Bar (Bloco B4 — clean unboxed metadata with · separators) */}
+      <div
+        className="chat-ambient-context tabular-num"
+        data-testid="chat-ambient-context"
+        title={[
+          activeBranchName ? `Branch: ${activeBranchName}` : null,
+          focusedPanel ? `Focused: ${focusedPanel}` : null,
+          openTabs.length > 0 ? `Tabs: ${openTabs.join(', ')}` : null,
+          dirtyFiles.length > 0 ? `Dirty: ${dirtyFiles.join(', ')}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n')}
+      >
+        {activeBranchName && (
+          <>
+            <span className="chat-ambient-item chat-ambient-branch">{activeBranchName}</span>
+            <span className="chat-ambient-sep" aria-hidden="true">·</span>
+          </>
+        )}
+        <span className="chat-ambient-item truncate-text">
+          {focusedLabel ?? t('chat.contextNoFocus')}
+        </span>
+        <span className="chat-ambient-sep" aria-hidden="true">·</span>
+        <span className="chat-ambient-item">
+          {t('chat.contextTabs', { count: openTabs.length })}
+        </span>
+        {dirtyFiles.length > 0 && (
+          <>
+            <span className="chat-ambient-sep" aria-hidden="true">·</span>
+            <span className="chat-ambient-item chat-ambient-dirty">
+              {t('chat.contextDirty', { count: dirtyFiles.length })}
+            </span>
+          </>
+        )}
+      </div>
 
       <form className="chat-composer" onSubmit={handleSubmit}>
         {activeMention && (
@@ -900,13 +1129,28 @@ export const ChatPanel: React.FC = memo(() => {
               {t('chat.addImage')}
             </button>
           </div>
-          <button
-            type="submit"
-            className="btn-primary-sm"
-            disabled={isSendingChat || (!draft.trim() && oneShotAttachments.length === 0)}
-          >
-            {isSendingChat ? t('chat.sending') : t('chat.send')}
-          </button>
+          {isSendingChat ? (
+            <button
+              type="button"
+              className="btn-danger-sm inline-icon-btn"
+              data-testid="chat-stop-btn"
+              disabled={isCancellingChat}
+              onClick={() => void cancelActiveChatTurn()}
+            >
+              <SquareIcon size={10} />
+              <span>
+                {isCancellingChat ? t('chat.stoppingGeneration') : t('chat.stopGeneration')}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="btn-primary-sm"
+              disabled={!draft.trim() && oneShotAttachments.length === 0}
+            >
+              {t('chat.send')}
+            </button>
+          )}
         </div>
       </form>
     </div>

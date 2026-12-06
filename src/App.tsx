@@ -12,6 +12,7 @@ import { useWorkspaceStore } from './store/workspaceStore';
 import { useI18n } from './i18n/useI18n';
 import { DockManager } from './docking/DockManager';
 import { SettingsModal } from './components/SettingsModal';
+import { ToastViewport } from './components/ToastViewport';
 import { getFileKind, getMediaKind } from './panels/mediaUtils';
 import {
   clearMediaBlobCache,
@@ -565,11 +566,17 @@ export const App: React.FC = () => {
           </div>
         </div>
         <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+        <ToastViewport />
       </div>
     );
   }
 
-  return <DockManager />;
+  return (
+    <>
+      <DockManager />
+      <ToastViewport />
+    </>
+  );
 };
 
 export default App;
