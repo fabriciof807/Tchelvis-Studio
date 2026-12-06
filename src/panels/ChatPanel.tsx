@@ -39,7 +39,7 @@ function renderProjectFileIcon(relPath: string, size = 12): React.ReactNode {
   return <FileTextIcon size={size} />;
 }
 
-function fileToBase64(file: File): Promise<string> {
+function fileToBase64(file: File, fallbackError = 'Failed to read image'): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -47,7 +47,7 @@ function fileToBase64(file: File): Promise<string> {
       const commaIdx = result.indexOf(',');
       resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
     };
-    reader.onerror = () => reject(reader.error ?? new Error('Falha ao ler imagem'));
+    reader.onerror = () => reject(reader.error ?? new Error(fallbackError));
     reader.readAsDataURL(file);
   });
 }
@@ -302,6 +302,7 @@ export const ChatPanel: React.FC = memo(() => {
   const localLlmConfig = useWorkspaceStore((s) => s.localLlmConfig);
   const mcpServers = useWorkspaceStore((s) => s.mcpServers);
   const fileTree = useWorkspaceStore((s) => s.fileTree);
+  const workspace = useWorkspaceStore((s) => s.workspace);
 
   const sendChatMessage = useWorkspaceStore((s) => s.sendChatMessage);
   const addOneShotAttachment = useWorkspaceStore((s) => s.addOneShotAttachment);
@@ -456,7 +457,7 @@ export const ChatPanel: React.FC = memo(() => {
   const handleAttachImageFile = async (file: File, type: 'clipboard_image' | 'file_image') => {
     setUploadError(null);
     try {
-      const b64 = await fileToBase64(file);
+      const b64 = await fileToBase64(file, t('chat.imageReadError'));
       const ext = file.name.split('.').pop() || 'png';
       const filename = `capture-${Date.now()}.${ext}`;
       const saved = await ipc.saveCapture(filename, b64);
@@ -638,21 +639,49 @@ export const ChatPanel: React.FC = memo(() => {
           <div className="chat-empty">
             <div>{t('chat.empty')}</div>
             <div className="chat-starter-list">
-              {[
-                '/help',
-                t('chat.promptBalance'),
-                '/mcp blender.get_scene_info',
-                t('chat.promptKanban'),
-              ].map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  className="btn-ghost-sm chat-starter-btn"
-                  onClick={() => setDraft(prompt)}
-                >
-                  {prompt}
-                </button>
-              ))}
+              {(() => {
+                const projectName = workspace?.name ?? 'project';
+                const engine = workspace?.project_config?.engine ?? 'web';
+                const nonHiddenFiles = mentionCandidates
+                  .map((c) => c.rel_path)
+                  .filter((p) => !p.startsWith('.') && !p.includes('/.'));
+                const hasEntitiesJson = nonHiddenFiles.includes('data/entities.json');
+                const firstCodeOrDoc = nonHiddenFiles.find((p) => {
+                  const k = getFileKind(p);
+                  return k === 'code' || k === 'markdown' || k === 'data';
+                });
+                const connectedMcp = mcpServers.find((s) => s.enabled && s.status === 'connected');
+                const prompts: string[] = ['/help'];
+
+                if (hasEntitiesJson) {
+                  prompts.push(t('chat.promptBalance'));
+                } else if (engine === 'godot') {
+                  prompts.push(t('chat.starterGodotScene', { project: projectName }));
+                } else if (firstCodeOrDoc) {
+                  prompts.push(t('chat.starterInspectFile', { file: firstCodeOrDoc }));
+                } else {
+                  prompts.push(t('chat.starterInspectProject', { project: projectName }));
+                }
+
+                if (connectedMcp && connectedMcp.tools.length > 0) {
+                  prompts.push(`/mcp ${connectedMcp.id}.${connectedMcp.tools[0].name}`);
+                } else if (firstCodeOrDoc && !prompts.some((p) => p.includes(`@${firstCodeOrDoc}`))) {
+                  prompts.push(t('chat.starterInspectFile', { file: firstCodeOrDoc }));
+                }
+
+                prompts.push(t('chat.promptKanban'));
+
+                return Array.from(new Set(prompts)).map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="btn-ghost-sm chat-starter-btn"
+                    onClick={() => setDraft(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ));
+              })()}
             </div>
           </div>
         )}
@@ -674,28 +703,47 @@ export const ChatPanel: React.FC = memo(() => {
         )}
       </div>
 
-      {mcpServers.some((s) => s.enabled) && (
-        <div className="chat-mcp-strip">
-          <span className="inline-icon-text muted-text" style={{ fontSize: 11, minWidth: 0 }}>
-            <PlugIcon size={12} />
-            <span className="truncate-text">
-              MCP:{' '}
-              {mcpServers
-                .filter((s) => s.enabled)
-                .map((s) => s.id)
-                .join(', ')}
-            </span>
-          </span>
-          <button
-            type="button"
-            className="btn-ghost-sm"
-            style={{ padding: '2px 7px', fontSize: 11 }}
-            onClick={() => requestOpenPanel('mcp', t('mcp.tabTitle'), {})}
-          >
-            {t('chat.mcpManage')}
-          </button>
-        </div>
-      )}
+      {mcpServers.some((s) => s.enabled) &&
+        (() => {
+          const enabledServers = mcpServers.filter((s) => s.enabled);
+          const connectedServers = enabledServers.filter((s) => s.status === 'connected');
+          const hasConnected = connectedServers.length > 0;
+          const statusSummary = hasConnected
+            ? t('chat.mcpStatusConnected', {
+                connected: connectedServers.length,
+                total: enabledServers.length,
+              })
+            : t('chat.mcpStatusDisconnected', { total: enabledServers.length });
+          const serverNames = (hasConnected ? connectedServers : enabledServers)
+            .map((s) => s.id)
+            .join(', ');
+          return (
+            <div className="chat-mcp-strip" data-testid="chat-mcp-strip">
+              <span
+                className="inline-icon-text muted-text"
+                style={{ fontSize: 11, minWidth: 0 }}
+                title={`MCP (${statusSummary}): ${enabledServers.map((s) => `${s.id} [${s.status}]`).join(', ')}`}
+              >
+                <span
+                  className={`chat-mcp-dot ${hasConnected ? 'connected' : 'disconnected'}`}
+                  aria-hidden="true"
+                />
+                <PlugIcon size={12} />
+                <span className="truncate-text">
+                  MCP ({statusSummary}): {serverNames}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn-ghost-sm"
+                style={{ padding: '2px 7px', fontSize: 11 }}
+                onClick={() => requestOpenPanel('mcp', t('mcp.tabTitle'), {})}
+              >
+                {t('chat.mcpManage')}
+              </button>
+            </div>
+          );
+        })()}
 
       <form className="chat-composer" onSubmit={handleSubmit}>
         {activeMention && (

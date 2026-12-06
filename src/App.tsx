@@ -109,17 +109,24 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [workspace, settingsOpen, showCreateProject, recentWorkspaces, selectedRecentIdx]);
 
-  // Window-scoped keyboard shortcuts (Ctrl+K, Ctrl+B, Ctrl+L, Ctrl+J, F5)
+  // Window-scoped keyboard shortcuts (Ctrl/Cmd+K, Ctrl/Cmd+B, Ctrl/Cmd+L, Ctrl/Cmd+J, F5)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const store = useWorkspaceStore.getState();
       if (!store.workspace) return;
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      const isMod = e.ctrlKey || e.metaKey;
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const insideNeovim = Boolean(targetEl?.closest('.nvim-editor-shell'));
+
+      if (isMod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        if (store.activeModalCount > 0 && !store.commandPaletteOpen) return;
         e.preventDefault();
         setCommandPaletteOpen(!store.commandPaletteOpen);
         return;
       }
+
+      if (store.activeModalCount > 0) return;
 
       if (e.key === 'F5') {
         e.preventDefault();
@@ -127,7 +134,9 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (e.ctrlKey && !e.altKey && !e.shiftKey) {
+      if (insideNeovim) return;
+
+      if (isMod && !e.altKey && !e.shiftKey) {
         const key = e.key.toLowerCase();
         if (key === 'b') {
           e.preventDefault();

@@ -10,6 +10,7 @@ import {
 } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
+import type { TranslationKey } from '../i18n';
 import {
   AlertCircleIcon,
   CheckCircleIcon,
@@ -43,6 +44,26 @@ function linesToEnv(text: string): Record<string, string> {
   }
   return out;
 }
+
+const PRESET_NOTE_KEYS: Record<string, TranslationKey> = {
+  'blender-mcp': 'mcp.presetNote.blender-mcp',
+  'godot-bridge': 'mcp.presetNote.godot-bridge',
+  custom: 'mcp.presetNote.custom',
+};
+
+const PRESET_TOOL_DESC_KEYS: Record<string, TranslationKey> = {
+  'blender.get_scene_info': 'mcp.toolDesc.blender.get_scene_info',
+  'blender.create_object': 'mcp.toolDesc.blender.create_object',
+  'blender.set_material': 'mcp.toolDesc.blender.set_material',
+  'blender.export_glb': 'mcp.toolDesc.blender.export_glb',
+  'blender.execute_blender_code': 'mcp.toolDesc.blender.execute_blender_code',
+  'godot-bridge.get_scene_tree': 'mcp.toolDesc.godot-bridge.get_scene_tree',
+  'godot-bridge.inspect_node': 'mcp.toolDesc.godot-bridge.inspect_node',
+  'godot-bridge.list_gdscript_errors': 'mcp.toolDesc.godot-bridge.list_gdscript_errors',
+  'godot-bridge.run_current_scene': 'mcp.toolDesc.godot-bridge.run_current_scene',
+  'godot-bridge.capture_viewport': 'mcp.toolDesc.godot-bridge.capture_viewport',
+  'custom-mcp.ping': 'mcp.toolDesc.custom.ping',
+};
 
 function statusLabel(
   status: McpServerState['status'],
@@ -345,7 +366,9 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                   <div className="mcp-detail-title">{selectedServer.name}</div>
                   <div className="muted-text" style={{ fontSize: 12 }}>
                     ID: <code>{selectedServer.id}</code> ·{' '}
-                    {selectedServer.notes ?? t('mcp.serverFallbackNote')}
+                    {selectedServer.preset && PRESET_NOTE_KEYS[selectedServer.preset]
+                      ? t(PRESET_NOTE_KEYS[selectedServer.preset])
+                      : (selectedServer.notes ?? t('mcp.serverFallbackNote'))}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
@@ -399,7 +422,7 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                     <ol className="mcp-checklist-steps">
                       <li>{t('mcp.blenderStep1')}</li>
                       <li>{t('mcp.blenderStep2')}</li>
-                      <li>{selectedServer.addon_hint}</li>
+                      <li>{t('mcp.blenderStep3')}</li>
                     </ol>
                   ) : selectedServer.preset === 'godot-bridge' ? (
                     <ol className="mcp-checklist-steps">
@@ -508,7 +531,13 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                           <div className="mcp-tool-name">
                             {selectedServer.id}.{tool.name}
                           </div>
-                          <div className="mcp-tool-desc">{tool.description}</div>
+                          <div className="mcp-tool-desc">
+                            {(() => {
+                              const descKey =
+                                PRESET_TOOL_DESC_KEYS[`${selectedServer.id}.${tool.name}`];
+                              return descKey ? t(descKey) : tool.description;
+                            })()}
+                          </div>
                         </div>
                         <div className="mcp-tool-actions">
                           <button

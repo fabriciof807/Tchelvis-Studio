@@ -164,9 +164,9 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
       setSavedContent(textToSave);
       setExternalConflict(false);
     } catch (err) {
-      setErrorMsg(`Falha ao salvar: ${err instanceof Error ? err.message : String(err)}`);
+      setErrorMsg(t('md.saveError', { error: err instanceof Error ? err.message : String(err) }));
     }
-  }, [relPath]);
+  }, [relPath, t]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -316,7 +316,7 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
           <span className="file-badge" title={relPath}>
             {relPath}
           </span>
-          {!useNeovim && isDirty && <span className="dirty-pill">Modificado</span>}
+          {!useNeovim && isDirty && <span className="dirty-pill">{t('md.modified')}</span>}
           {useNeovim && (
             <span className="editor-engine-meta">
               {nvimAvailability?.editor_name === 'vim' ? 'Vim' : 'Neovim'} PTY
@@ -418,16 +418,14 @@ export const MarkdownPanel: React.FC<IDockviewPanelProps<MarkdownPanelParams>> =
 
       {missingTarget && (
         <div className="banner-info">
-          <span>
-            Nota <code>{missingTarget}</code> ainda não existe.
-          </span>
+          <span>{t('md.missingNote', { target: missingTarget })}</span>
           <div className="banner-actions">
             <button
               type="button"
               className="btn-primary-sm"
               onClick={() => void handleCreateMissingNote()}
             >
-              Criar nota
+              {t('md.createNote')}
             </button>
             <button
               type="button"

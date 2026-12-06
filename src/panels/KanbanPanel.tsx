@@ -692,41 +692,45 @@ const KanbanColumnView: React.FC<KanbanColumnViewProps> = memo(({
       </div>
 
       <div className="kanban-cards-list">
-        {colCards.map((card) => {
-          const isEditing = editingCardId === card.id;
-          return (
-            <KanbanCardItem
-              key={card.id}
-              card={card}
-              prevColId={prevColId}
-              nextColId={nextColId}
-              isKeyboardSelected={selectedCardId === card.id}
-              isEditing={isEditing}
-              editTitle={isEditing ? editTitle : ''}
-              editDescription={isEditing ? editDescription : ''}
-              editPriority={isEditing ? editPriority : 'medium'}
-              editLabels={isEditing ? editLabels : ''}
-              editLinkedFiles={isEditing ? editLinkedFiles : []}
-              mentionCandidates={mentionCandidates}
-              busy={busy}
-              t={t}
-              onEditTitleChange={onEditTitleChange}
-              onEditDescriptionChange={onEditDescriptionChange}
-              onEditPriorityChange={onEditPriorityChange}
-              onEditLabelsChange={onEditLabelsChange}
-              onEditLinkedFilesChange={onEditLinkedFilesChange}
-              onOpenProjectFile={onOpenProjectFile}
-              onStartEdit={onStartEdit}
-              onSaveEdit={onSaveEdit}
-              onCancelEdit={onCancelEdit}
-              onDeleteCard={onDeleteCard}
-              onSendToLoop={onSendToLoop}
-              onMoveCard={onMoveCard}
-              onDragStartCard={onDragStartCard}
-              onDragEndCard={onDragEndCard}
-            />
-          );
-        })}
+        {colCards.length === 0 ? (
+          <div className="kanban-empty-col">{t('kanban.emptyColumnHint')}</div>
+        ) : (
+          colCards.map((card) => {
+            const isEditing = editingCardId === card.id;
+            return (
+              <KanbanCardItem
+                key={card.id}
+                card={card}
+                prevColId={prevColId}
+                nextColId={nextColId}
+                isKeyboardSelected={selectedCardId === card.id}
+                isEditing={isEditing}
+                editTitle={isEditing ? editTitle : ''}
+                editDescription={isEditing ? editDescription : ''}
+                editPriority={isEditing ? editPriority : 'medium'}
+                editLabels={isEditing ? editLabels : ''}
+                editLinkedFiles={isEditing ? editLinkedFiles : []}
+                mentionCandidates={mentionCandidates}
+                busy={busy}
+                t={t}
+                onEditTitleChange={onEditTitleChange}
+                onEditDescriptionChange={onEditDescriptionChange}
+                onEditPriorityChange={onEditPriorityChange}
+                onEditLabelsChange={onEditLabelsChange}
+                onEditLinkedFilesChange={onEditLinkedFilesChange}
+                onOpenProjectFile={onOpenProjectFile}
+                onStartEdit={onStartEdit}
+                onSaveEdit={onSaveEdit}
+                onCancelEdit={onCancelEdit}
+                onDeleteCard={onDeleteCard}
+                onSendToLoop={onSendToLoop}
+                onMoveCard={onMoveCard}
+                onDragStartCard={onDragStartCard}
+                onDragEndCard={onDragEndCard}
+              />
+            );
+          })
+        )}
       </div>
     </div>
   );
@@ -1257,6 +1261,8 @@ export const KanbanPanel: React.FC<IDockviewPanelProps> = () => {
           )}
         </div>
       </div>
+
+      <div className="kanban-shortcuts-bar">{t('kanban.shortcutsHint')}</div>
 
       {columnToDelete &&
         (() => {

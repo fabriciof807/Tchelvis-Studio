@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import pkg from '../../package.json';
 import {
   ipc,
   type UpdateApplyResult,
@@ -274,7 +275,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
           <div className="lightbox-title-group">
             <SettingsIcon size={16} />
             <span className="lightbox-title">{t('settings.title')}</span>
-            <span className="settings-version-meta">v0.4.0</span>
+            <span className="settings-version-meta">v{pkg.version}</span>
           </div>
           <button
             type="button"

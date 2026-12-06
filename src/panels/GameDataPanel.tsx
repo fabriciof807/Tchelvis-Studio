@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ipc, type FileTreeNode } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
@@ -97,6 +97,7 @@ const AddFieldInlineForm: React.FC<AddFieldInlineFormProps> = ({
   submitLabel,
   cancelLabel,
 }) => {
+  const { t } = useI18n();
   const [name, setName] = useState('');
   const [type, setType] = useState<FieldValueType>('number');
   const [rawDefault, setRawDefault] = useState('0');
@@ -133,14 +134,14 @@ const AddFieldInlineForm: React.FC<AddFieldInlineFormProps> = ({
         className="select-sm"
         value={type}
         onChange={(e) => handleTypeChange(e.target.value as FieldValueType)}
-        aria-label="Field type"
+        aria-label={t('gamedata.fieldTypeAria')}
       >
-        <option value="number">Number</option>
-        <option value="string">Text</option>
-        <option value="boolean">Boolean</option>
-        <option value="string_array">Tags / List</option>
-        <option value="object">Object {'{ }'}</option>
-        <option value="array">Array [ ]</option>
+        <option value="number">{t('gamedata.typeNumber')}</option>
+        <option value="string">{t('gamedata.typeString')}</option>
+        <option value="boolean">{t('gamedata.typeBoolean')}</option>
+        <option value="string_array">{t('gamedata.typeTags')}</option>
+        <option value="object">{t('gamedata.typeObject')}</option>
+        <option value="array">{t('gamedata.typeArray')}</option>
       </select>
       {type === 'number' && (
         <input
@@ -159,7 +160,7 @@ const AddFieldInlineForm: React.FC<AddFieldInlineFormProps> = ({
           style={{ width: 120 }}
           value={rawDefault}
           onChange={(e) => setRawDefault(e.target.value)}
-          placeholder="valor padrão"
+          placeholder={t('gamedata.defaultValuePlaceholder')}
         />
       )}
       {type === 'boolean' && (
@@ -547,8 +548,12 @@ const NestedJsonEditor: React.FC<NestedJsonEditorProps> = ({
   );
 };
 
-export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> = ({ params }) => {
+export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> = ({
+  params,
+  api,
+}) => {
   const { t } = useI18n();
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
   const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
@@ -683,14 +688,23 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && dirty) {
-        e.preventDefault();
-        void handleSave();
-      }
+      if (!((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && dirty)) return;
+      const root = panelRootRef.current;
+      const targetNode = e.target instanceof Node ? e.target : null;
+      const insidePanel = Boolean(
+        root && ((targetNode && root.contains(targetNode)) || root.contains(document.activeElement))
+      );
+      const isDockActive = Boolean(api?.isActive);
+      const insideOtherEditor = Boolean(
+        document.activeElement?.closest('.cm-editor, .nvim-editor-shell, .chat-composer')
+      );
+      if (!insidePanel && (!isDockActive || insideOtherEditor)) return;
+      e.preventDefault();
+      void handleSave();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [dirty, handleSave]);
+  }, [dirty, handleSave, api]);
 
   const handleCreateNewFile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -948,7 +962,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
   };
 
   return (
-    <div className="panel-shell">
+    <div ref={panelRootRef} className="panel-shell">
       <div className="panel-toolbar">
         <div className="panel-toolbar-left">
           <SlidersIcon size={14} />

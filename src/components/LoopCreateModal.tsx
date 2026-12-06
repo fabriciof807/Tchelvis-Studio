@@ -20,7 +20,7 @@ import {
   STAGE_PROVIDER_IDS,
   type CatalogModelSource,
 } from '../utils/loopModelCatalog';
-import { ArrowLeftIcon, CloseIcon, RefreshIcon, SlidersIcon } from './Icons';
+import { ArrowLeftIcon, CloseIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons';
 import { ThemedSelect, type ThemedSelectOption } from './ThemedSelect';
 import { LoopModelsManager } from './LoopModelsManager';
 
@@ -607,6 +607,19 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                 searchable={workflowSelectOptions.length > 6}
                 searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
                 emptyLabel={t('loops.dropdownNoMatches')}
+                footerAction={
+                  onOpenCreateWorkflow
+                    ? {
+                        label: t('loops.newLoop'),
+                        icon: <PlusIcon size={12} />,
+                        testId: 'workflow-select-create-btn',
+                        onClick: () => {
+                          onClose();
+                          onOpenCreateWorkflow();
+                        },
+                      }
+                    : undefined
+                }
               />
             </div>
 

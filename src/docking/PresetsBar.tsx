@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ipc } from '../types/ipc';
+import { getEngineProfile, ipc } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
@@ -7,7 +7,6 @@ import {
   MaximizeIcon,
   MinimizeIcon,
   SearchIcon,
-  SettingsIcon,
   StudioLogoIcon,
 } from '../components/Icons';
 import { BranchSelector } from '../components/BranchSelector';
@@ -15,13 +14,12 @@ import { BranchSelector } from '../components/BranchSelector';
 interface PresetsBarProps {
   onApplyPresetLayout: (layoutJson: string) => void;
   onResetDefaultLayout: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
 }
 
 export const PresetsBar: React.FC<PresetsBarProps> = ({
   onApplyPresetLayout,
   onResetDefaultLayout,
-  onOpenSettings,
 }) => {
   const { t } = useI18n();
   const workspace = useWorkspaceStore((s) => s.workspace);
@@ -55,8 +53,18 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
     e.target.value = '';
   };
 
+  const engineId = workspace?.project_config?.engine ?? 'web';
+  const engineProfile = getEngineProfile(engineId);
+  const runCtaLabel = previewStatus?.running
+    ? t('bar.previewActive')
+    : engineId === 'web'
+      ? t('bar.playtest')
+      : t('bar.runEngine', { engine: engineProfile.label });
+
   const handlePlaytestClick = () => {
-    requestOpenPanel('preview', t('playtest.tabTitle'), {});
+    const tabTitle =
+      engineId === 'web' ? t('playtest.tabTitle') : `Runner (${engineProfile.label})`;
+    requestOpenPanel('preview', tabTitle, {});
   };
 
   return (
@@ -139,7 +147,7 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
           title={t('activity.playtest')}
         >
           <GamepadIcon size={13} />
-          <span>{previewStatus?.running ? t('bar.previewActive') : t('bar.playtest')}</span>
+          <span>{runCtaLabel}</span>
         </button>
 
         <button
@@ -150,16 +158,6 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
         >
           {zenMode ? <MinimizeIcon size={13} /> : <MaximizeIcon size={13} />}
           <span>{zenMode ? t('bar.exitZen') : t('bar.zenMode')}</span>
-        </button>
-
-        <button
-          type="button"
-          className="btn-icon-xs"
-          onClick={onOpenSettings}
-          title={t('app.settingsTooltip')}
-          aria-label={t('app.settings')}
-        >
-          <SettingsIcon size={14} />
         </button>
 
         <button type="button" className="btn-ghost-sm" onClick={closeWorkspace}>

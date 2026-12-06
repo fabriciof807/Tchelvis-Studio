@@ -41,6 +41,8 @@ import {
   CloseIcon,
   CodeIcon,
   CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
   FilePlusIcon,
   FileTextIcon,
   FolderIcon,
@@ -157,16 +159,36 @@ function flattenFiles(nodes: FileTreeNode[]): FileTreeNode[] {
   return out;
 }
 
+const HIDDEN_EXPLORER_DIRS = new Set([
+  '.godot',
+  '.hub',
+  '.git',
+  '.loops',
+  'node_modules',
+  'target',
+  '__pycache__',
+  '.vscode',
+  '.idea',
+]);
+
 function filterTreeNodes(
   nodes: FileTreeNode[],
   query: string,
   format: ExplorerFormatFilter,
-  assetTags: Record<string, { tags: string[]; notes?: string }>
+  assetTags: Record<string, { tags: string[]; notes?: string }>,
+  showHidden: boolean
 ): FileTreeNode[] {
   const out: FileTreeNode[] = [];
   for (const node of nodes) {
     if (node.is_dir) {
-      const children = filterTreeNodes(node.children ?? [], query, format, assetTags);
+      if (
+        !showHidden &&
+        !query &&
+        (HIDDEN_EXPLORER_DIRS.has(node.name) || node.name.startsWith('.'))
+      ) {
+        continue;
+      }
+      const children = filterTreeNodes(node.children ?? [], query, format, assetTags, showHidden);
       if (children.length > 0) {
         out.push({ ...node, children });
       }
@@ -415,7 +437,12 @@ export const LoopsDrawerSection: React.FC = () => {
           <button
             type="button"
             className="btn-icon-xs"
-            onClick={() => requestOpenPanel('loops', 'Loops', {})}
+            onClick={() =>
+              requestOpenPanel('loops', 'Loops', {
+                openCreateModal: true,
+                openCreateModalNonce: Date.now(),
+              })
+            }
             title={t('loops.newLoop')}
             aria-label={t('loops.newLoop')}
           >
@@ -440,7 +467,12 @@ export const LoopsDrawerSection: React.FC = () => {
               type="button"
               className="btn-primary-sm"
               style={{ marginTop: 8 }}
-              onClick={() => requestOpenPanel('loops', 'Loops', {})}
+              onClick={() =>
+                requestOpenPanel('loops', 'Loops', {
+                  openCreateModal: true,
+                  openCreateModalNonce: Date.now(),
+                })
+              }
             >
               + {t('loops.newLoop')}
             </button>
@@ -573,6 +605,8 @@ export const DockManager: React.FC = () => {
   // Explorer Allusion filters & inline file creation
   const [explorerQuery, setExplorerQuery] = useState('');
   const [explorerFormat, setExplorerFormat] = useState<ExplorerFormatFilter>('all');
+  const [showHiddenDirs, setShowHiddenDirs] = useState(false);
+  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [showNewFileForm, setShowNewFileForm] = useState(false);
   const [newFileTargetDir, setNewFileTargetDir] = useState<string | null>(null);
   const [newFileTemplate, setNewFileTemplate] = useState<NewFileTemplate>('ts');
@@ -584,6 +618,10 @@ export const DockManager: React.FC = () => {
     y: number;
   } | null>(null);
   const newFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setConfirmDeletePath(null);
+  }, [selectedExplorerPath]);
 
   useEffect(() => {
     if (!folderContextMenu) return;
@@ -883,7 +921,8 @@ export const DockManager: React.FC = () => {
     if (existing) {
       existing.api.setActive();
       if (
-        (panelType === 'loops' && (params.runId || params.draftTitle || params.draftSpec)) ||
+        (panelType === 'loops' &&
+          (params.runId || params.draftTitle || params.draftSpec || params.openCreateModal)) ||
         (panelType === 'gamedata' && params.relPath)
       ) {
         existing.api.updateParameters(params);
@@ -974,8 +1013,8 @@ export const DockManager: React.FC = () => {
   const normalizedQuery = explorerQuery.trim().toLowerCase();
 
   const filteredTree = useMemo(
-    () => filterTreeNodes(fileTree, normalizedQuery, explorerFormat, assetTags),
-    [fileTree, normalizedQuery, explorerFormat, assetTags]
+    () => filterTreeNodes(fileTree, normalizedQuery, explorerFormat, assetTags, showHiddenDirs),
+    [fileTree, normalizedQuery, explorerFormat, assetTags, showHiddenDirs]
   );
 
   const flatFilteredFiles = useMemo(() => flattenFiles(filteredTree), [filteredTree]);
@@ -1029,9 +1068,7 @@ export const DockManager: React.FC = () => {
           <button
             type="button"
             className="activity-btn"
-            onClick={() =>
-              requestOpenPanel('gamedata', t('gamedata.tabTitle'), { relPath: 'data/entities.json' })
-            }
+            onClick={() => requestOpenPanel('gamedata', t('gamedata.tabTitle'), {})}
             title={t('activity.gamedata')}
           >
             <SlidersIcon size={17} />
@@ -1178,6 +1215,17 @@ export const DockManager: React.FC = () => {
                       )}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className={`btn-icon-xs ${showHiddenDirs ? 'active' : ''}`}
+                    data-testid="explorer-toggle-hidden"
+                    onClick={() => setShowHiddenDirs((prev) => !prev)}
+                    title={showHiddenDirs ? t('explorer.hideHidden') : t('explorer.showHidden')}
+                    aria-label={showHiddenDirs ? t('explorer.hideHidden') : t('explorer.showHidden')}
+                    aria-pressed={showHiddenDirs}
+                  >
+                    {showHiddenDirs ? <EyeIcon size={13} /> : <EyeOffIcon size={13} />}
+                  </button>
                   <button
                     type="button"
                     className="btn-icon-xs"
@@ -1486,14 +1534,38 @@ export const DockManager: React.FC = () => {
                     >
                       <CopyIcon size={12} />
                     </button>
-                    <button
-                      type="button"
-                      className="btn-ghost-sm inline-icon-btn"
-                      onClick={() => void deleteWorkspaceFile(inspectedFile.rel_path)}
-                      title={t('explorer.deleteFile')}
-                    >
-                      <TrashIcon size={12} />
-                    </button>
+                    {confirmDeletePath === inspectedFile.rel_path ? (
+                      <div className="inline-delete-confirm">
+                        <button
+                          type="button"
+                          className="btn-danger-sm"
+                          data-testid="explorer-confirm-delete-btn"
+                          onClick={() => {
+                            setConfirmDeletePath(null);
+                            void deleteWorkspaceFile(inspectedFile.rel_path);
+                          }}
+                        >
+                          {t('explorer.confirmDeleteBtn')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          onClick={() => setConfirmDeletePath(null)}
+                        >
+                          {t('kanban.cancel')}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-ghost-sm inline-icon-btn"
+                        onClick={() => setConfirmDeletePath(inspectedFile.rel_path)}
+                        title={t('explorer.deleteFile')}
+                        aria-label={t('explorer.deleteFile')}
+                      >
+                        <TrashIcon size={12} />
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

@@ -111,6 +111,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const groupThemes = t('cmd.groupThemes');
     const groupBranches = t('cmd.groupGitBranches');
 
+    const flatFiles = flattenFiles(fileTree);
+    const firstJsonFile = flatFiles.find(
+      (f) => f.rel_path.toLowerCase().endsWith('.json') && !f.rel_path.startsWith('.')
+    );
+
     const actions: CommandItem[] = [
       {
         id: 'act-playtest',
@@ -126,11 +131,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-gamedata',
         group: groupQuick,
         title: t('cmd.gamedataTitle'),
-        meta: 'data/entities.json',
+        meta: firstJsonFile?.rel_path ?? t('gamedata.tabTitle'),
         keywords: 'balanceamento balance entidades entities json tabela sliders dados data',
         icon: <SlidersIcon size={14} />,
         run: () =>
-          requestOpenPanel('gamedata', t('gamedata.tabTitle'), { relPath: 'data/entities.json' }),
+          requestOpenPanel(
+            'gamedata',
+            t('gamedata.tabTitle'),
+            firstJsonFile ? { relPath: firstJsonFile.rel_path } : {}
+          ),
       },
       {
         id: 'act-assets',
@@ -284,7 +293,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
-    const files = flattenFiles(fileTree).map<CommandItem>((file) => {
+    const files = flatFiles.map<CommandItem>((file) => {
       const kind = getFileKind(file.rel_path);
       const isMedia = kind === 'image' || kind === 'model3d';
       const icon = isMedia ? (

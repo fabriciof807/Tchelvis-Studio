@@ -3872,8 +3872,9 @@ button:disabled {
 }
 
 .kanban-column {
-  flex: 1 0 230px;
-  max-width: 320px;
+  flex: 1 0 202px;
+  min-width: 196px;
+  max-width: 310px;
   display: flex;
   flex-direction: column;
   background: var(--hub-surface);
@@ -8336,6 +8337,52 @@ button:disabled {
 
 .explorer-create-target-dir .btn-icon-xs {
   margin-left: auto;
+}
+
+.inline-delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.kanban-empty-col {
+  padding: 18px 10px;
+  border: 1px dashed color-mix(in srgb, var(--hub-border) 80%, transparent);
+  border-radius: 6px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--hub-muted);
+  opacity: 0.8;
+}
+
+.kanban-shortcuts-bar {
+  padding: 4px 12px;
+  border-top: 1px solid var(--hub-border);
+  background: var(--hub-surface);
+  color: var(--hub-muted);
+  font-size: 11px;
+  letter-spacing: 0.01em;
+}
+
+.chat-mcp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.chat-mcp-dot.connected {
+  background: var(--hub-success, #34d399);
+}
+
+.chat-mcp-dot.disconnected {
+  background: var(--hub-muted);
+  opacity: 0.65;
+}
+
+.btn-icon-xs.active {
+  color: var(--hub-accent);
+  background: color-mix(in srgb, var(--hub-accent) 14%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {

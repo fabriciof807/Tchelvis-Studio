@@ -43,7 +43,8 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
   const [query, setQuery] = useState('');
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
   const [tagFilter, setTagFilter] = useState<string | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string | null>('assets/concepts/forja-knight.jpg');
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [newTagInput, setNewTagInput] = useState('');
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
@@ -381,14 +382,39 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
                     <span>{t('assets.attach')}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn-ghost-sm inline-icon-btn"
-                  onClick={() => void deleteWorkspaceFile(selectedFile.rel_path)}
-                  title={t('assets.deleteTooltip')}
-                >
-                  <TrashIcon size={12} />
-                </button>
+                {confirmDeletePath === selectedFile.rel_path ? (
+                  <div className="inline-delete-confirm">
+                    <button
+                      type="button"
+                      className="btn-danger-sm"
+                      data-testid="assets-confirm-delete-btn"
+                      onClick={() => {
+                        setConfirmDeletePath(null);
+                        setSelectedPath(null);
+                        void deleteWorkspaceFile(selectedFile.rel_path);
+                      }}
+                    >
+                      {t('explorer.confirmDeleteBtn')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost-sm"
+                      onClick={() => setConfirmDeletePath(null)}
+                    >
+                      {t('kanban.cancel')}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-ghost-sm inline-icon-btn"
+                    onClick={() => setConfirmDeletePath(selectedFile.rel_path)}
+                    title={t('assets.deleteTooltip')}
+                    aria-label={t('assets.deleteTooltip')}
+                  >
+                    <TrashIcon size={12} />
+                  </button>
+                )}
               </div>
             </>
           ) : (

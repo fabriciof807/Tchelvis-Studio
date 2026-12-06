@@ -387,7 +387,7 @@ export const translations = {
     'loops.syncingTchelvis': 'Sincronizando...',
     'loops.tchelvisAutoUpdated': 'Tchelvis e workflows internos atualizados automaticamente.',
     'loops.viewReport': 'Ver Relatório',
-    'loops.workflow': 'Workflow',
+    'loops.workflow': 'Loop',
     'loops.titleLabel': 'Título',
     'loops.titlePlaceholder': 'Ex: Implementar dash do jogador',
     'loops.promptLabel': 'Especificação / Prompt',
@@ -956,6 +956,82 @@ export const translations = {
     'mcp.ok': 'OK',
     'mcp.err': 'ERRO',
     'mcp.jsonCopiedLog': 'JSON de .hub/mcp.json copiado',
+    'mcp.blenderStep3':
+      'No desktop GUI, se `uvx` não estiver no PATH padrão, use o caminho absoluto (ex.: ~/.local/bin/uvx).',
+    'mcp.presetNote.blender-mcp':
+      'Ponte oficial mcp-for-blender (PyPI). Ative o addon no Blender (N -> BlenderMCP -> Start Server na porta 9876).',
+    'mcp.presetNote.godot-bridge':
+      'Integração fabriciof807/godot-bridge: conecta o editor Godot 4 (plugin res://addons/godot_bridge) ao assistente.',
+    'mcp.presetNote.custom':
+      'Servidor MCP genérico compatível com stdio ou SSE / Streamable HTTP.',
+    'mcp.toolDesc.blender.get_scene_info':
+      'Retorna objetos, coleções, materiais e câmera ativa da cena no Blender',
+    'mcp.toolDesc.blender.create_object':
+      'Cria malhas primitivas ou objetos posicionados na cena atual',
+    'mcp.toolDesc.blender.set_material':
+      'Cria ou atribui materiais PBR e cores base a um objeto',
+    'mcp.toolDesc.blender.export_glb':
+      'Exporta objetos selecionados em .glb diretamente para assets/models/',
+    'mcp.toolDesc.blender.execute_blender_code':
+      'Executa script Python (bpy) diretamente dentro do Blender conectado',
+    'mcp.toolDesc.godot-bridge.get_scene_tree':
+      'Lê a hierarquia de nós e propriedades da cena aberta no Godot 4',
+    'mcp.toolDesc.godot-bridge.inspect_node':
+      'Inspeciona transform, sinais e scripts anexados a um nó específico',
+    'mcp.toolDesc.godot-bridge.list_gdscript_errors':
+      'Coleta erros de compilação e avisos do console do editor Godot',
+    'mcp.toolDesc.godot-bridge.run_current_scene':
+      'Dispara a execução da cena atual no Godot e retorna logs do runtime',
+    'mcp.toolDesc.godot-bridge.capture_viewport':
+      'Captura screenshot da viewport 2D/3D do Godot para anexar ao Chat',
+    'mcp.toolDesc.custom.ping':
+      'Verifica conectividade JSON-RPC e latência do servidor MCP',
+    'bar.runEngine': 'Executar {engine}',
+    'explorer.showHidden': 'Mostrar pastas ocultas e de cache (.godot, .hub)',
+    'explorer.hideHidden': 'Ocultar pastas ocultas e de cache (.godot, .hub)',
+    'explorer.confirmDelete': 'Excluir "{name}"?',
+    'explorer.confirmDeleteBtn': 'Excluir',
+    'md.modified': 'Modificado',
+    'md.saveError': 'Falha ao salvar: {error}',
+    'md.missingNote': 'Nota {target} ainda não existe.',
+    'md.createNote': 'Criar nota',
+    'gamedata.defaultValuePlaceholder': 'valor padrão',
+    'gamedata.fieldTypeAria': 'Tipo do campo',
+    'gamedata.typeNumber': 'Número',
+    'gamedata.typeString': 'Texto',
+    'gamedata.typeBoolean': 'Booleano',
+    'gamedata.typeTags': 'Tags / Lista',
+    'gamedata.typeObject': 'Objeto { }',
+    'gamedata.typeArray': 'Array [ ]',
+    'loops.stopRequested': 'Cancelamento solicitado para {runId}.',
+    'loops.stagingStarted': 'Staging iniciado para {runId}.',
+    'loops.stagingStopped': 'Preview de staging encerrado.',
+    'loops.stagingRestarted': 'Preview de staging reiniciado.',
+    'loops.frameAttached': 'Frame + log anexados como chip one-shot no Chat.',
+    'loops.checkFailed': 'Falha',
+    'loops.captureUnavailable': 'Captura indisponível sem compositor',
+    'loops.captureTooltip': 'Capturar frame da janela + log para o Chat',
+    'loops.startedMsg': 'Loop iniciado: {runId} ({status}).',
+    'loops.dismissBanner': 'Dispensar aviso',
+    'chat.mcpStatusConnected': '{connected}/{total} conectado(s)',
+    'chat.mcpStatusDisconnected': '0/{total} conectado',
+    'chat.starterInspectProject': 'Resuma a estrutura de {project} e sugira os próximos passos.',
+    'chat.starterInspectFile': 'Analise @{file} e sugira melhorias práticas.',
+    'chat.starterGodotScene':
+      'Revise a estrutura do projeto Godot {project} e sugira uma organização de cenas e scripts.',
+    'chat.flowGenerating': 'Gerando referência em `{path}`...',
+    'chat.flowSaved': 'Imagem salva em `{path}` ({bytes} bytes via {backend}).',
+    'chat.flowFailed': 'Falha ao gerar imagem via Flow: {error}',
+    'chat.kanbanCreating': 'Criando card no Kanban ({column})...',
+    'chat.kanbanCreated': 'Card `{title}` criado na coluna `{column}`.',
+    'chat.kanbanFailed': 'Falha ao criar card no Kanban: {error}',
+    'chat.loopStarting': 'Iniciando loop `{workflow}`...',
+    'chat.loopStarted': 'Loop `{runId}` iniciado ({workflow} · status: {status}{branch}).',
+    'chat.loopFailed': 'Falha ao iniciar loop: {error}',
+    'chat.gitRunning': 'Executando `{tool}`...',
+    'chat.imageReadError': 'Falha ao ler imagem',
+    'kanban.emptyColumnHint': 'Arraste um card ou crie acima',
+    'kanban.shortcutsHint': 'Teclado: j/k navegar · [/] mover coluna · Enter editar',
   },
   en: {
     // Welcome & App
@@ -1285,7 +1361,7 @@ export const translations = {
     'loops.syncingTchelvis': 'Syncing...',
     'loops.tchelvisAutoUpdated': 'Tchelvis and internal loop workflows were automatically updated.',
     'loops.viewReport': 'View Report',
-    'loops.workflow': 'Workflow',
+    'loops.workflow': 'Loop',
     'loops.titleLabel': 'Title',
     'loops.titlePlaceholder': 'e.g. Implement player dash',
     'loops.promptLabel': 'Spec / Prompt',
@@ -1854,6 +1930,82 @@ export const translations = {
     'mcp.ok': 'OK',
     'mcp.err': 'ERROR',
     'mcp.jsonCopiedLog': '.hub/mcp.json copied to clipboard',
+    'mcp.blenderStep3':
+      'In desktop GUI, if `uvx` is not on the default PATH, use its absolute path (e.g. ~/.local/bin/uvx).',
+    'mcp.presetNote.blender-mcp':
+      'Official mcp-for-blender bridge (PyPI). Enable the addon in Blender (N -> BlenderMCP -> Start Server on port 9876).',
+    'mcp.presetNote.godot-bridge':
+      'fabriciof807/godot-bridge integration: connects the Godot 4 editor (plugin res://addons/godot_bridge) to the assistant.',
+    'mcp.presetNote.custom':
+      'Generic MCP server compatible with stdio or SSE / Streamable HTTP.',
+    'mcp.toolDesc.blender.get_scene_info':
+      'Returns objects, collections, materials, and active camera of the current Blender scene',
+    'mcp.toolDesc.blender.create_object':
+      'Creates primitive meshes or positioned objects in the current scene',
+    'mcp.toolDesc.blender.set_material':
+      'Creates or assigns PBR materials and base colors to an object',
+    'mcp.toolDesc.blender.export_glb':
+      'Exports selected objects as .glb directly into assets/models/',
+    'mcp.toolDesc.blender.execute_blender_code':
+      'Runs a Python (bpy) script directly inside the connected Blender instance',
+    'mcp.toolDesc.godot-bridge.get_scene_tree':
+      'Reads the node hierarchy and properties of the open scene in Godot 4',
+    'mcp.toolDesc.godot-bridge.inspect_node':
+      'Inspects transform, signals, and attached scripts of a specific node',
+    'mcp.toolDesc.godot-bridge.list_gdscript_errors':
+      'Collects compiler errors and warnings from the Godot editor console',
+    'mcp.toolDesc.godot-bridge.run_current_scene':
+      'Launches the current scene in Godot and returns runtime logs',
+    'mcp.toolDesc.godot-bridge.capture_viewport':
+      'Captures a 2D/3D viewport screenshot from Godot to attach to Chat',
+    'mcp.toolDesc.custom.ping':
+      'Checks JSON-RPC connectivity and latency of the MCP server',
+    'bar.runEngine': 'Run {engine}',
+    'explorer.showHidden': 'Show hidden & cache folders (.godot, .hub)',
+    'explorer.hideHidden': 'Hide hidden & cache folders (.godot, .hub)',
+    'explorer.confirmDelete': 'Delete "{name}"?',
+    'explorer.confirmDeleteBtn': 'Delete',
+    'md.modified': 'Modified',
+    'md.saveError': 'Failed to save: {error}',
+    'md.missingNote': 'Note {target} does not exist yet.',
+    'md.createNote': 'Create note',
+    'gamedata.defaultValuePlaceholder': 'default value',
+    'gamedata.fieldTypeAria': 'Field type',
+    'gamedata.typeNumber': 'Number',
+    'gamedata.typeString': 'Text',
+    'gamedata.typeBoolean': 'Boolean',
+    'gamedata.typeTags': 'Tags / List',
+    'gamedata.typeObject': 'Object { }',
+    'gamedata.typeArray': 'Array [ ]',
+    'loops.stopRequested': 'Cancellation requested for {runId}.',
+    'loops.stagingStarted': 'Staging started for {runId}.',
+    'loops.stagingStopped': 'Staging preview stopped.',
+    'loops.stagingRestarted': 'Staging preview restarted.',
+    'loops.frameAttached': 'Frame + log attached as a one-shot chip in Chat.',
+    'loops.checkFailed': 'Failed',
+    'loops.captureUnavailable': 'Capture unavailable without compositor',
+    'loops.captureTooltip': 'Capture window frame + log to Chat',
+    'loops.startedMsg': 'Loop started: {runId} ({status}).',
+    'loops.dismissBanner': 'Dismiss notice',
+    'chat.mcpStatusConnected': '{connected}/{total} connected',
+    'chat.mcpStatusDisconnected': '0/{total} connected',
+    'chat.starterInspectProject': 'Summarize the structure of {project} and suggest next steps.',
+    'chat.starterInspectFile': 'Analyze @{file} and suggest practical improvements.',
+    'chat.starterGodotScene':
+      'Review the Godot project structure in {project} and suggest scene and script organization.',
+    'chat.flowGenerating': 'Generating reference at `{path}`...',
+    'chat.flowSaved': 'Image saved to `{path}` ({bytes} bytes via {backend}).',
+    'chat.flowFailed': 'Failed to generate image via Flow: {error}',
+    'chat.kanbanCreating': 'Creating Kanban card ({column})...',
+    'chat.kanbanCreated': 'Card `{title}` created in `{column}`.',
+    'chat.kanbanFailed': 'Failed to create Kanban card: {error}',
+    'chat.loopStarting': 'Starting loop `{workflow}`...',
+    'chat.loopStarted': 'Loop `{runId}` started ({workflow} · status: {status}{branch}).',
+    'chat.loopFailed': 'Failed to start loop: {error}',
+    'chat.gitRunning': 'Running `{tool}`...',
+    'chat.imageReadError': 'Failed to read image',
+    'kanban.emptyColumnHint': 'Drop a card or add one above',
+    'kanban.shortcutsHint': 'Keys: j/k navigate · [/] move column · Enter edit',
   },
   'zh-CN': {
     // Welcome & App
@@ -2179,7 +2331,7 @@ export const translations = {
     'loops.syncingTchelvis': '同步中...',
     'loops.tchelvisAutoUpdated': 'Tchelvis 及内部循环工作流已自动更新。',
     'loops.viewReport': '查看报告',
-    'loops.workflow': '工作流',
+    'loops.workflow': '循环',
     'loops.titleLabel': '标题',
     'loops.titlePlaceholder': '例如：实现玩家冲刺机制',
     'loops.promptLabel': '规格说明 / 提示词',
@@ -2746,6 +2898,81 @@ export const translations = {
     'mcp.ok': '正常',
     'mcp.err': '错误',
     'mcp.jsonCopiedLog': '已复制 .hub/mcp.json',
+    'mcp.blenderStep3':
+      '在桌面端中，如果 `uvx` 不在默认 PATH 中，请使用绝对路径（例如 ~/.local/bin/uvx）。',
+    'mcp.presetNote.blender-mcp':
+      '官方 mcp-for-blender 桥接（PyPI）。请在 Blender 中启用插件（N -> BlenderMCP -> 在 9876 端口点击 Start Server）。',
+    'mcp.presetNote.godot-bridge':
+      'fabriciof807/godot-bridge 集成：将 Godot 4 编辑器（插件 res://addons/godot_bridge）连接到助手。',
+    'mcp.presetNote.custom':
+      '兼容 stdio 或 SSE / Streamable HTTP 的通用 MCP 服务器。',
+    'mcp.toolDesc.blender.get_scene_info':
+      '返回当前 Blender 场景中的对象、集合、材质与活动摄像机',
+    'mcp.toolDesc.blender.create_object':
+      '在当前场景中创建基础网格或定位对象',
+    'mcp.toolDesc.blender.set_material':
+      '为对象创建或分配 PBR 材质与基础颜色',
+    'mcp.toolDesc.blender.export_glb':
+      '将选中对象直接导出为 .glb 到 assets/models/',
+    'mcp.toolDesc.blender.execute_blender_code':
+      '直接在已连接的 Blender 实例中运行 Python (bpy) 脚本',
+    'mcp.toolDesc.godot-bridge.get_scene_tree':
+      '读取 Godot 4 当前打开场景的节点层级与属性',
+    'mcp.toolDesc.godot-bridge.inspect_node':
+      '检查指定节点的变换、信号及挂载的脚本',
+    'mcp.toolDesc.godot-bridge.list_gdscript_errors':
+      '收集 Godot 编辑器控制台中的编译错误与警告',
+    'mcp.toolDesc.godot-bridge.run_current_scene':
+      '在 Godot 中启动当前场景并返回运行时日志',
+    'mcp.toolDesc.godot-bridge.capture_viewport':
+      '截取 Godot 2D/3D 视口画面并附加到 Chat',
+    'mcp.toolDesc.custom.ping':
+      '检查 MCP 服务器的 JSON-RPC 连通性与延迟',
+    'bar.runEngine': '运行 {engine}',
+    'explorer.showHidden': '显示隐藏与缓存文件夹 (.godot, .hub)',
+    'explorer.hideHidden': '隐藏缓存文件夹 (.godot, .hub)',
+    'explorer.confirmDelete': '确认删除 "{name}"？',
+    'explorer.confirmDeleteBtn': '删除',
+    'md.modified': '已修改',
+    'md.saveError': '保存失败：{error}',
+    'md.missingNote': '笔记 {target} 尚不存在。',
+    'md.createNote': '创建笔记',
+    'gamedata.defaultValuePlaceholder': '默认值',
+    'gamedata.fieldTypeAria': '字段类型',
+    'gamedata.typeNumber': '数字',
+    'gamedata.typeString': '文本',
+    'gamedata.typeBoolean': '布尔值',
+    'gamedata.typeTags': '标签 / 列表',
+    'gamedata.typeObject': '对象 { }',
+    'gamedata.typeArray': '数组 [ ]',
+    'loops.stopRequested': '已请求取消 {runId}。',
+    'loops.stagingStarted': '已为 {runId} 启动 Staging。',
+    'loops.stagingStopped': 'Staging 预览已停止。',
+    'loops.stagingRestarted': 'Staging 预览已重启。',
+    'loops.frameAttached': '画面与日志已作为一次性附件添加到 Chat。',
+    'loops.checkFailed': '失败',
+    'loops.captureUnavailable': '无合成器时无法截屏',
+    'loops.captureTooltip': '截取窗口画面和日志发送到 Chat',
+    'loops.startedMsg': 'Loop 已启动：{runId}（{status}）。',
+    'loops.dismissBanner': '关闭提示',
+    'chat.mcpStatusConnected': '已连接 {connected}/{total}',
+    'chat.mcpStatusDisconnected': '0/{total} 已连接',
+    'chat.starterInspectProject': '总结 {project} 的结构并给出下一步建议。',
+    'chat.starterInspectFile': '分析 @{file} 并提出实用改进建议。',
+    'chat.starterGodotScene': '审查 Godot 项目 {project} 的场景与脚本组织并提出改进建议。',
+    'chat.flowGenerating': '正在 `{path}` 生成参考图...',
+    'chat.flowSaved': '图片已保存至 `{path}`（{bytes} 字节，通过 {backend}）。',
+    'chat.flowFailed': '通过 Flow 生成图片失败：{error}',
+    'chat.kanbanCreating': '正在创建看板卡片（{column}）...',
+    'chat.kanbanCreated': '已在 `{column}` 列创建卡片 `{title}`。',
+    'chat.kanbanFailed': '创建看板卡片失败：{error}',
+    'chat.loopStarting': '正在启动 Loop `{workflow}`...',
+    'chat.loopStarted': 'Loop `{runId}` 已启动（{workflow} · 状态：{status}{branch}）。',
+    'chat.loopFailed': '启动 Loop 失败：{error}',
+    'chat.gitRunning': '正在执行 `{tool}`...',
+    'chat.imageReadError': '读取图片失败',
+    'kanban.emptyColumnHint': '拖入卡片或在上方新建',
+    'kanban.shortcutsHint': '快捷键：j/k 导航 · [/] 跨列移动 · Enter 编辑',
   },
 } as const;
 

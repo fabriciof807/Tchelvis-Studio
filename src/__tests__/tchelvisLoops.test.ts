@@ -645,7 +645,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     const newLoopBtn = screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0];
     fireEvent.click(newLoopBtn);
 
-    const wfSelect = await screen.findByLabelText('Workflow');
+    const wfSelect = await screen.findByLabelText('Loop');
     await waitFor(() => {
       fireEvent.click(wfSelect);
       const listbox = screen.getByRole('listbox');
@@ -813,7 +813,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     );
 
     fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
-    const wfSelect = await screen.findByLabelText('Workflow');
+    const wfSelect = await screen.findByLabelText('Loop');
     await waitFor(() => {
       expect(wfSelect.getAttribute('data-value')).toBe('fast-worker-reviewer');
     });
@@ -896,7 +896,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Salvar Workflow Local' }));
 
     await waitFor(() => {
-      const selectAfterCreate = screen.getByLabelText('Workflow');
+      const selectAfterCreate = screen.getByLabelText('Loop');
       expect(selectAfterCreate.getAttribute('data-value')).toBe('brand-new-wf');
     });
 
@@ -1148,7 +1148,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
     fireEvent.click(fileChip);
     expect(useWorkspaceStore.getState().pendingPanelRequest?.panelType).toBe('code');
     expect(useWorkspaceStore.getState().pendingPanelRequest?.params).toEqual({
-      path: 'game/src/heatSystem.ts',
+      relPath: 'game/src/heatSystem.ts',
     });
 
     // Click Verify Workflow inline

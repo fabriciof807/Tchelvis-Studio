@@ -14,11 +14,15 @@ import { useI18n } from '../i18n/useI18n';
 import { injectLensCsp } from './CustomLensPanel';
 import { LoopCreateModal } from '../components/LoopCreateModal';
 import { WorkflowCreateModal } from '../components/WorkflowCreateModal';
+import { CloseIcon } from '../components/Icons';
+import { getMediaKind, resolvePanelForWorkspaceFile } from './mediaUtils';
 
 export interface LoopsPanelParams {
   runId?: string;
   draftTitle?: string;
   draftSpec?: string;
+  openCreateModal?: boolean;
+  openCreateModalNonce?: number;
 }
 
 const DEFAULT_WORKFLOW = 'worker-reviewer';
@@ -56,12 +60,6 @@ function isEscalatedRun(run: LoopRunState | undefined): boolean {
   return norm === 'escalated' || norm === 'escalate' || raw === 'escalate' || raw === 'escalated';
 }
 
-function resolvePanelTypeForFile(relPath: string): 'markdown' | 'gamedata' | 'code' {
-  const lower = relPath.toLowerCase();
-  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
-  if (lower.endsWith('.json')) return 'gamedata';
-  return 'code';
-}
 
 export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ params }) => {
   const { t } = useI18n();
@@ -110,12 +108,13 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     fromRef?: string;
   }>({});
   const [loopModalOpen, setLoopModalOpen] = useState<boolean>(
-    () => Boolean(params?.draftTitle || params?.draftSpec)
+    () => Boolean(params?.draftTitle || params?.draftSpec || params?.openCreateModal)
   );
   const [workflowModalOpen, setWorkflowModalOpen] = useState<boolean>(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const appliedParamRunIdRef = useRef<string | undefined>(undefined);
   const appliedDraftKeyRef = useRef<string>('');
+  const appliedModalNonceRef = useRef<number | undefined>(params?.openCreateModalNonce);
 
   const loadWorkflows = useCallback(() => {
     void ipc
@@ -163,6 +162,17 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
       }
     }
   }, [params?.draftTitle, params?.draftSpec]);
+
+  useEffect(() => {
+    if (
+      params?.openCreateModal &&
+      params.openCreateModalNonce !== undefined &&
+      params.openCreateModalNonce !== appliedModalNonceRef.current
+    ) {
+      appliedModalNonceRef.current = params.openCreateModalNonce;
+      setLoopModalOpen(true);
+    }
+  }, [params?.openCreateModal, params?.openCreateModalNonce]);
 
   const handleCloseLoopModal = useCallback(() => {
     setLoopModalOpen(false);
@@ -229,7 +239,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     try {
       await ipc.stopLoop(activeRun.run_id);
       await refreshLoopRuns();
-      setActionMessage(`Cancelamento solicitado para ${activeRun.run_id}.`);
+      setActionMessage(t('loops.stopRequested', { runId: activeRun.run_id }));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -357,7 +367,19 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
 
   const handleOpenChangedFile = (relPath: string) => {
     const fileName = relPath.split('/').pop() || relPath;
-    requestOpenPanel(resolvePanelTypeForFile(relPath), fileName, { path: relPath });
+    const { openMarkdownInNeovim, nvimAvailability, setSelectedExplorerPath } =
+      useWorkspaceStore.getState();
+    setSelectedExplorerPath(relPath);
+    const targetPanel = resolvePanelForWorkspaceFile(relPath, {
+      openMarkdownInNeovim,
+      nvimAvailable: Boolean(nvimAvailability?.available),
+    });
+    if (targetPanel === 'media') {
+      const mediaKind = getMediaKind(relPath) ?? 'image';
+      requestOpenPanel('media', fileName, { relPath, mediaKind });
+    } else {
+      requestOpenPanel(targetPanel, fileName, { relPath });
+    }
   };
 
   const handleAnalyzeInChat = async () => {
@@ -448,7 +470,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     setActionError(null);
     try {
       await startPreview('staging', activeRun.worktree_path);
-      setActionMessage(`Staging iniciado para ${activeRun.run_id}.`);
+      setActionMessage(t('loops.stagingStarted', { runId: activeRun.run_id }));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -461,7 +483,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     setActionError(null);
     try {
       await stopPreview();
-      setActionMessage('Preview de staging encerrado.');
+      setActionMessage(t('loops.stagingStopped'));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -476,7 +498,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     try {
       await stopPreview();
       await startPreview('staging', activeRun.worktree_path);
-      setActionMessage('Preview de staging reiniciado.');
+      setActionMessage(t('loops.stagingRestarted'));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -489,7 +511,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
     setActionError(null);
     try {
       await capturePreviewFrame();
-      setActionMessage('Frame + log anexados como chip one-shot no Chat.');
+      setActionMessage(t('loops.frameAttached'));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -647,8 +669,34 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
       {tchelvisSyncStatus?.auto_updated && (
         <div className="banner-info">{t('loops.tchelvisAutoUpdated')}</div>
       )}
-      {actionMessage && <div className="banner-info">{actionMessage}</div>}
-      {actionError && <div className="banner-error">{actionError}</div>}
+      {actionMessage && (
+        <div className="banner-info">
+          <span>{actionMessage}</span>
+          <button
+            type="button"
+            className="btn-icon-xs"
+            onClick={() => setActionMessage(null)}
+            title={t('loops.dismissBanner')}
+            aria-label={t('loops.dismissBanner')}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      )}
+      {actionError && (
+        <div className="banner-error">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            className="btn-icon-xs"
+            onClick={() => setActionError(null)}
+            title={t('loops.dismissBanner')}
+            aria-label={t('loops.dismissBanner')}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+      )}
 
       {mergeCheck && (
         <div className="banner-warning">
@@ -870,7 +918,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
                   >
                     <div className="loop-check-header">
                       <strong>
-                        {workflowCheck.ok ? 'OK' : 'Falha'} — {workflowCheck.workflow}
+                        {workflowCheck.ok ? 'OK' : t('loops.checkFailed')} — {workflowCheck.workflow}
                       </strong>
                       <button
                         type="button"
@@ -1091,8 +1139,8 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
                 disabled={busy || !previewStatus?.running || !previewStatus?.can_capture}
                 title={
                   previewStatus && !previewStatus.can_capture
-                    ? previewStatus.degraded_reason ?? 'Captura indisponível sem compositor'
-                    : 'Capturar frame da janela + log para o chat'
+                    ? previewStatus.degraded_reason ?? t('loops.captureUnavailable')
+                    : t('loops.captureTooltip')
                 }
                 onClick={() => void handleCapture()}
               >
@@ -1221,7 +1269,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
           setSelectedRunId(run.run_id);
           setDraftData({});
           setActionError(null);
-          setActionMessage(`Loop iniciado: ${run.run_id} (${run.status}).`);
+          setActionMessage(t('loops.startedMsg', { runId: run.run_id, status: run.status }));
         }}
       />
 

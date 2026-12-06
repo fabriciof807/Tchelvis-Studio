@@ -9,11 +9,32 @@ interface TerminalPanelProps {
   visible?: boolean;
 }
 
+function readStudioTerminalTheme() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      background: '#0f1219',
+      foreground: '#e2e8f0',
+      cursor: '#60a5fa',
+      selectionBackground: 'rgba(96, 165, 250, 0.28)',
+    };
+  }
+  const styles = window.getComputedStyle(document.documentElement);
+  return {
+    background: styles.getPropertyValue('--hub-bg').trim() || '#0f1219',
+    foreground: styles.getPropertyValue('--hub-text').trim() || '#e2e8f0',
+    cursor: styles.getPropertyValue('--hub-accent').trim() || '#60a5fa',
+    selectionBackground:
+      styles.getPropertyValue('--hub-accent-glow').trim() || 'rgba(96, 165, 250, 0.28)',
+  };
+}
+
 export const TerminalPanel: React.FC<TerminalPanelProps> = memo(({ visible = true }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const theme = useWorkspaceStore((s) => s.theme);
+  const customThemeColors = useWorkspaceStore((s) => s.customThemeColors);
   const pendingTerminalCommand = useWorkspaceStore((s) => s.pendingTerminalCommand);
   const consumePendingTerminalCommand = useWorkspaceStore(
     (s) => s.consumePendingTerminalCommand
@@ -27,11 +48,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = memo(({ visible = tru
       cursorBlink: true,
       fontSize: 13,
       fontFamily: '"JetBrains Mono", "Fira Code", ui-monospace, monospace',
-      theme: {
-        background: '#0f1219',
-        foreground: '#e2e8f0',
-        cursor: '#60a5fa',
-      },
+      theme: readStudioTerminalTheme(),
     });
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -171,6 +188,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = memo(({ visible = tru
     });
     return () => window.cancelAnimationFrame(raf);
   }, [visible]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    const raf = window.requestAnimationFrame(() => {
+      term.options.theme = readStudioTerminalTheme();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [theme, customThemeColors]);
 
   useEffect(() => {
     if (!pendingTerminalCommand || !sessionIdRef.current) return;

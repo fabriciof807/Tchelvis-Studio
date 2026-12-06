@@ -931,7 +931,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
   zenMode: false,
   activeLeftSection: 'explorer',
   explorerViewMode: 'tree',
-  selectedExplorerPath: 'assets/concepts/forja-knight.jpg',
+  selectedExplorerPath: null,
   inspectorOpen: true,
   commandPaletteOpen: false,
 
@@ -1643,10 +1643,16 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       workspace: null,
       fileTree: [],
       openTabs: [],
+      focusedPanel: null,
+      selectedExplorerPath: null,
       dirtyFiles: [],
       dirtyFilesSet: new Set<string>(),
       oneShotAttachments: [],
       chatMessages: [],
+      activeTurnId: null,
+      subagentStatuses: {},
+      compactionNotice: null,
+      pendingPanelRequest: null,
       isSendingChat: false,
       chatThinkingStage: null,
       chatThinkingStartedAt: null,
@@ -2333,7 +2339,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           {
             id: turnId,
             role: 'assistant',
-            text: `Gerando referência em \`${flowCmd.save_path}\`...`,
+            text: translate(s.locale, 'chat.flowGenerating', { path: flowCmd.save_path }),
             timestamp: new Date().toISOString(),
             tool_calls: [runningTool],
           },
@@ -2351,7 +2357,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             m.id === turnId
               ? {
                   ...m,
-                  text: `Imagem salva em \`${res.saved_path}\` (${res.byte_size} bytes via ${res.backend_used}).\n\nEmbeds:\n- \`${res.markdown_embed}\`\n- \`${res.obsidian_embed}\``,
+                  text: `${translate(s.locale, 'chat.flowSaved', {
+                    path: res.saved_path,
+                    bytes: res.byte_size,
+                    backend: res.backend_used,
+                  })}\n\nEmbeds:\n- \`${res.markdown_embed}\`\n- \`${res.obsidian_embed}\``,
                   tool_calls: [
                     {
                       ...runningTool,
@@ -2373,7 +2383,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             m.id === turnId
               ? {
                   ...m,
-                  text: `Falha ao gerar imagem via Flow: ${msg}`,
+                  text: translate(s.locale, 'chat.flowFailed', { error: msg }),
                   tool_calls: [
                     {
                       ...runningTool,
@@ -2406,7 +2416,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           {
             id: turnId,
             role: 'assistant',
-            text: `Criando card no Kanban (${kanbanCmd.column_id})...`,
+            text: translate(s.locale, 'chat.kanbanCreating', { column: kanbanCmd.column_id }),
             timestamp: new Date().toISOString(),
             tool_calls: [runningTool],
           },
@@ -2432,7 +2442,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             m.id === turnId
               ? {
                   ...m,
-                  text: `Card \`${card.title}\` criado na coluna \`${card.column_id}\`.`,
+                  text: translate(s.locale, 'chat.kanbanCreated', {
+                    title: card.title,
+                    column: card.column_id,
+                  }),
                   tool_calls: [
                     {
                       ...runningTool,
@@ -2454,7 +2467,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             m.id === turnId
               ? {
                   ...m,
-                  text: `Falha ao criar card no Kanban: ${msg}`,
+                  text: translate(s.locale, 'chat.kanbanFailed', { error: msg }),
                   tool_calls: [
                     {
                       ...runningTool,
@@ -2531,7 +2544,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
           {
             id: turnId,
             role: 'assistant',
-            text: `Iniciando loop \`${dispatchArgs.workflow}\`...`,
+            text: translate(s.locale, 'chat.loopStarting', { workflow: dispatchArgs.workflow }),
             timestamp: new Date().toISOString(),
             tool_calls: [runningTool],
           },
@@ -2555,7 +2568,12 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             m.id === turnId
               ? {
                   ...m,
-                  text: `Loop \`${run.run_id}\` iniciado (${run.workflow} · status: ${run.status}${run.branch ? ` · branch: \`${run.branch}\`` : ''}).`,
+                  text: translate(s.locale, 'chat.loopStarted', {
+                    runId: run.run_id,
+                    workflow: run.workflow,
+                    status: run.status,
+                    branch: run.branch ? ` · branch: \`${run.branch}\`` : '',
+                  }),
                   tool_calls: [
                     {
                       ...runningTool,
@@ -2577,7 +2595,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
             m.id === turnId
               ? {
                   ...m,
-                  text: `Falha ao iniciar loop: ${msg}`,
+                  text: translate(s.locale, 'chat.loopFailed', { error: msg }),
                   tool_calls: [
                     {
                       ...runningTool,
@@ -2608,13 +2626,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
 
       set((s) => ({
         isSendingChat: true,
-        chatThinkingStage: 'responding',
+        chatThinkingStage: translate(s.locale, 'chat.writingResponse'),
         chatMessages: [
           ...s.chatMessages,
           {
             id: turnId,
             role: 'assistant',
-            text: `Executando \`${toolName}\`...`,
+            text: translate(s.locale, 'chat.gitRunning', { tool: toolName }),
             timestamp: new Date().toISOString(),
             tool_calls: [runningTool],
           },
