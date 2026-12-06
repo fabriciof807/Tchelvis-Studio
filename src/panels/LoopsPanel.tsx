@@ -14,8 +14,8 @@ import { useI18n } from '../i18n/useI18n';
 import { injectLensCsp } from './CustomLensPanel';
 import { LoopCreateModal } from '../components/LoopCreateModal';
 import { WorkflowCreateModal } from '../components/WorkflowCreateModal';
+import { ThemedSelect } from '../components/ThemedSelect';
 import { CloseIcon } from '../components/Icons';
-import { getMediaKind, resolvePanelForWorkspaceFile } from './mediaUtils';
 
 export interface LoopsPanelParams {
   runId?: string;
@@ -379,20 +379,7 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
   };
 
   const handleOpenChangedFile = (relPath: string) => {
-    const fileName = relPath.split('/').pop() || relPath;
-    const { openMarkdownInNeovim, nvimAvailability, setSelectedExplorerPath } =
-      useWorkspaceStore.getState();
-    setSelectedExplorerPath(relPath);
-    const targetPanel = resolvePanelForWorkspaceFile(relPath, {
-      openMarkdownInNeovim,
-      nvimAvailable: Boolean(nvimAvailability?.available),
-    });
-    if (targetPanel === 'media') {
-      const mediaKind = getMediaKind(relPath) ?? 'image';
-      requestOpenPanel('media', fileName, { relPath, mediaKind });
-    } else {
-      requestOpenPanel(targetPanel, fileName, { relPath });
-    }
+    useWorkspaceStore.getState().openWorkspaceFile(relPath);
   };
 
   const handleAnalyzeInChat = async () => {
@@ -617,25 +604,25 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
               {tchelvisSyncStatus.installed_commit ? ` (${tchelvisSyncStatus.installed_commit})` : ''}
             </span>
           )}
-          <select
-            className="select-sm"
+          <ThemedSelect
+            className="themed-select-sm loops-run-select"
+            testId="loops-run-select"
+            ariaLabel={t('loops.selectPlaceholder')}
+            placeholder={t('loops.selectPlaceholder')}
             value={activeRun?.run_id ?? ''}
-            onChange={(e) => {
-              setSelectedRunId(e.target.value);
+            onChange={(val) => {
+              setSelectedRunId(val);
               setReportHtml(null);
               setInspectorView(null);
               setWorkflowCheck(null);
               setMergeCheck(null);
               setRetryGuidance('');
             }}
-          >
-            {loopRuns.length === 0 && <option value="">{t('loops.selectPlaceholder')}</option>}
-            {loopRuns.map((run) => (
-              <option key={run.run_id} value={run.run_id}>
-                [{run.raw_status ?? run.status}] {run.title} ({run.run_id})
-              </option>
-            ))}
-          </select>
+            options={loopRuns.map((run) => ({
+              value: run.run_id,
+              label: `[${run.raw_status ?? run.status}] ${run.title} (${run.run_id})`,
+            }))}
+          />
         </div>
         <div className="panel-toolbar-right">
           <button
@@ -831,19 +818,17 @@ export const LoopsPanel: React.FC<IDockviewPanelProps<LoopsPanelParams>> = ({ pa
                   </label>
                   <label className="loop-resume-inline-field">
                     <span>{t('loops.fromStageLabel')}</span>
-                    <select
-                      className="select-sm"
-                      data-testid="resume-from-stage-select"
+                    <ThemedSelect
+                      className="themed-select-sm"
+                      testId="resume-from-stage-select"
+                      ariaLabel={t('loops.fromStageLabel')}
                       value={resumeFromStage}
-                      onChange={(e) => setResumeFromStage(e.target.value)}
-                    >
-                      <option value="">{t('loops.fromStageAuto')}</option>
-                      {resumeStageOptions.map((st) => (
-                        <option key={st} value={st}>
-                          {st}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setResumeFromStage}
+                      options={[
+                        { value: '', label: t('loops.fromStageAuto') },
+                        ...resumeStageOptions.map((st) => ({ value: st, label: st })),
+                      ]}
+                    />
                   </label>
                 </div>
                 <div className="loop-recovery-guidance">

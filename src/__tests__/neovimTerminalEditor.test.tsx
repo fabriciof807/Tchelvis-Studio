@@ -184,9 +184,14 @@ describe('Embedded Neovim Terminal Editor & Unified Raw JSON Editor', () => {
     render(<SettingsModal open onClose={() => {}} />);
     expect(screen.getByTestId('settings-nvim-status').textContent).toContain('NVIM v0.10.2');
 
-    const select = screen.getByTestId('select-default-text-editor') as HTMLSelectElement;
-    expect(select.value).toBe('neovim');
-    fireEvent.change(select, { target: { value: 'builtin' } });
+    const select = screen.getByTestId('select-default-text-editor');
+    expect(select.getAttribute('data-value')).toBe('neovim');
+    fireEvent.click(select);
+    const builtinOpt = screen
+      .getByRole('listbox')
+      .querySelector<HTMLElement>('[role="option"][data-value="builtin"]');
+    expect(builtinOpt).toBeTruthy();
+    fireEvent.mouseDown(builtinOpt!);
     expect(useWorkspaceStore.getState().defaultTextEditor).toBe('builtin');
 
     const mdToggle = screen.getByTestId('toggle-markdown-in-neovim');

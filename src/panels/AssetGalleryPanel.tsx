@@ -3,62 +3,40 @@ import type { IDockviewPanelProps } from 'dockview-react';
 import { resolveAssetPreviewUrl, type FileTreeNode } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
-import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+import { getFileKind, getLanguageLabel } from './mediaUtils';
+import { flattenProjectFiles } from '../utils/workspaceMentions';
 import {
-  CodeIcon,
-  CopyIcon,
-  FileTextIcon,
+  FileKindIcon,
   ImageIcon,
-  PaperclipIcon,
   SearchIcon,
-  SlidersIcon,
   TagIcon,
-  TrashIcon,
 } from '../components/Icons';
+import { AssetInspectorCard } from '../components/AssetInspectorCard';
 
 type FormatFilter = 'all' | 'media' | 'code' | 'gamedata' | 'markdown';
-
-function flattenFiles(nodes: FileTreeNode[]): FileTreeNode[] {
-  const out: FileTreeNode[] = [];
-  for (const node of nodes) {
-    if (node.is_dir) {
-      out.push(...flattenFiles(node.children ?? []));
-    } else {
-      out.push(node);
-    }
-  }
-  return out;
-}
 
 export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
   const { t } = useI18n();
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const assetTags = useWorkspaceStore((s) => s.assetTags);
-  const updateAssetTags = useWorkspaceStore((s) => s.updateAssetTags);
-  const deleteWorkspaceFile = useWorkspaceStore((s) => s.deleteWorkspaceFile);
-  const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
-  const openChatWithDraft = useWorkspaceStore((s) => s.openChatWithDraft);
-  const pushToast = useWorkspaceStore((s) => s.pushToast);
+  const openWorkspaceFile = useWorkspaceStore((s) => s.openWorkspaceFile);
+  const selectedExplorerPath = useWorkspaceStore((s) => s.selectedExplorerPath);
+  const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
   const workspaceFilters = useWorkspaceStore((s) => s.workspaceFilters);
   const updateWorkspaceFilters = useWorkspaceStore((s) => s.updateWorkspaceFilters);
-  const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
 
   const [query, setQuery] = useState('');
   const formatFilter: FormatFilter = workspaceFilters.assetFormat;
   const tagFilter = workspaceFilters.assetTag;
   const setFormatFilter = (next: FormatFilter) => updateWorkspaceFilters({ assetFormat: next });
   const setTagFilter = (next: string | null) => updateWorkspaceFilters({ assetTag: next });
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
-  const [newTagInput, setNewTagInput] = useState('');
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
 
-  const allFiles = useMemo(() => flattenFiles(fileTree), [fileTree]);
+  const allFiles = useMemo(() => flattenProjectFiles(fileTree), [fileTree]);
 
   const allTags = useMemo(() => {
     const tagSet = new Set<string>();
     for (const meta of Object.values(assetTags)) {
-      for (const t of meta.tags) tagSet.add(t);
+      for (const tag of meta.tags) tagSet.add(tag);
     }
     return Array.from(tagSet).sort();
   }, [assetTags]);
@@ -84,80 +62,15 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
 
   const selectedFile = useMemo(
     () =>
-      filteredFiles.find((f) => f.rel_path === selectedPath) ??
-      allFiles.find((f) => f.rel_path === selectedPath) ??
+      filteredFiles.find((f) => f.rel_path === selectedExplorerPath) ??
+      allFiles.find((f) => f.rel_path === selectedExplorerPath) ??
       filteredFiles[0] ??
       null,
-    [filteredFiles, allFiles, selectedPath]
+    [filteredFiles, allFiles, selectedExplorerPath]
   );
 
-  const selectedMeta = selectedFile ? assetTags[selectedFile.rel_path] : undefined;
-
   const openFile = (file: FileTreeNode) => {
-    const kind = getFileKind(file.rel_path);
-    if (kind === 'image' || kind === 'model3d') {
-      const mediaKind = getMediaKind(file.rel_path) ?? 'image';
-      requestOpenPanel('media', file.name, { relPath: file.rel_path, mediaKind });
-    } else if (kind === 'data') {
-      requestOpenPanel('gamedata', file.name, { relPath: file.rel_path });
-    } else if (kind === 'code') {
-      requestOpenPanel('code', file.name, { relPath: file.rel_path });
-    } else {
-      requestOpenPanel('markdown', file.name, { relPath: file.rel_path });
-    }
-  };
-
-  const handleAddTag = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedFile || !newTagInput.trim()) return;
-    const current = selectedMeta?.tags ?? [];
-    void updateAssetTags(selectedFile.rel_path, [...current, newTagInput.trim()]);
-    setNewTagInput('');
-  };
-
-  const handleRemoveTag = (tagToRemove: string) => {
-    if (!selectedFile) return;
-    const current = selectedMeta?.tags ?? [];
-    void updateAssetTags(
-      selectedFile.rel_path,
-      current.filter((t) => t !== tagToRemove)
-    );
-  };
-
-  const handleCopyWikilink = (relPath: string) => {
-    const wikilink = `![[${relPath}]]`;
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(wikilink);
-    }
-    setCopiedPath(relPath);
-    appendConsoleLog('info', 'workspace', t('assets.logCopied', { link: wikilink }));
-    window.setTimeout(() => setCopiedPath(null), 1500);
-  };
-
-  const handleAttachToChat = (file: FileTreeNode) => {
-    openChatWithDraft({
-      attachments: [
-        {
-          type: 'file_image',
-          image_path: file.rel_path,
-          user_note: file.name,
-        },
-      ],
-      focus: true,
-    });
-    pushToast({
-      kind: 'success',
-      title: t('toast.attachedToChat', { label: file.name }),
-    });
-    appendConsoleLog('info', 'workspace', t('assets.logAttached', { path: file.rel_path }));
-  };
-
-  const renderTypeIcon = (relPath: string, size = 24) => {
-    const kind = getFileKind(relPath);
-    if (kind === 'image' || kind === 'model3d') return <ImageIcon size={size} />;
-    if (kind === 'code') return <CodeIcon size={size} />;
-    if (kind === 'data') return <SlidersIcon size={size} />;
-    return <FileTextIcon size={size} />;
+    openWorkspaceFile(file.rel_path, { title: file.name });
   };
 
   return (
@@ -245,7 +158,8 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
                     key={file.rel_path}
                     type="button"
                     className={`asset-card-lg ${isSelected ? 'selected' : ''}`}
-                    onClick={() => setSelectedPath(file.rel_path)}
+                    data-testid={`asset-card-${file.rel_path}`}
+                    onClick={() => setSelectedExplorerPath(file.rel_path)}
                     onDoubleClick={() => openFile(file)}
                   >
                     <div className="asset-card-lg-media">
@@ -257,7 +171,7 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
                           loading="lazy"
                         />
                       ) : (
-                        renderTypeIcon(file.rel_path, 26)
+                        <FileKindIcon relPath={file.rel_path} size={26} />
                       )}
                     </div>
                     <div className="asset-card-lg-info">
@@ -268,7 +182,7 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
                       </div>
                       {meta && meta.tags.length > 0 && (
                         <div className="asset-card-lg-meta">
-                          {meta.tags.slice(0, 3).map((t) => `#${t}`).join('  ')}
+                          {meta.tags.slice(0, 3).map((tag) => `#${tag}`).join('  ')}
                         </div>
                       )}
                     </div>
@@ -281,156 +195,12 @@ export const AssetGalleryPanel: React.FC<IDockviewPanelProps> = () => {
 
         <aside className="assets-side-inspector" aria-label={t('assets.inspectorAria')}>
           {selectedFile ? (
-            <>
-              <div className="slim-inspector-head">
-                <span className="slim-inspector-title" title={selectedFile.rel_path}>
-                  {selectedFile.name}
-                </span>
-              </div>
-
-              <div className="slim-inspector-preview" style={{ height: 148 }}>
-                {resolveAssetPreviewUrl(selectedFile.rel_path) ? (
-                  <img
-                    src={resolveAssetPreviewUrl(selectedFile.rel_path)!}
-                    alt={selectedFile.name}
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  renderTypeIcon(selectedFile.rel_path, 32)
-                )}
-              </div>
-
-              <div className="slim-inspector-kv">
-                <span>{getLanguageLabel(selectedFile.rel_path)}</span>
-                {selectedMeta?.dimensions && <span>· {selectedMeta.dimensions}</span>}
-                <span style={{ width: '100%', wordBreak: 'break-all' }}>
-                  {selectedFile.rel_path}
-                </span>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <span className="muted-text" style={{ fontSize: 11.5, fontWeight: 600 }}>
-                  {t('assets.tagsTitle')}
-                </span>
-                <div className="slim-tags-list">
-                  {(selectedMeta?.tags ?? []).length === 0 ? (
-                    <span className="muted-text" style={{ fontSize: 11.5 }}>
-                      {t('assets.noTags')}
-                    </span>
-                  ) : (
-                    (selectedMeta?.tags ?? []).map((tag) => (
-                      <span key={tag} className="slim-tag-item">
-                        #{tag}
-                        <button
-                          type="button"
-                          className="slim-tag-remove"
-                          onClick={() => handleRemoveTag(tag)}
-                          title={t('assets.removeTagTooltip', { tag })}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))
-                  )}
-                </div>
-                <form className="slim-tag-form" onSubmit={handleAddTag}>
-                  <input
-                    type="text"
-                    className="explorer-search-input"
-                    value={newTagInput}
-                    onChange={(e) => setNewTagInput(e.target.value)}
-                    placeholder={t('assets.addTagPlaceholder')}
-                  />
-                  <button type="submit" className="btn-ghost-sm">
-                    +
-                  </button>
-                </form>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <span className="muted-text" style={{ fontSize: 11.5, fontWeight: 600 }}>
-                  {t('assets.notesTitle')}
-                </span>
-                <textarea
-                  className="loop-textarea"
-                  style={{ minHeight: 64, fontSize: 12 }}
-                  value={selectedMeta?.notes ?? ''}
-                  onChange={(e) =>
-                    void updateAssetTags(
-                      selectedFile.rel_path,
-                      selectedMeta?.tags ?? [],
-                      e.target.value
-                    )
-                  }
-                  placeholder={t('assets.notesPlaceholder')}
-                />
-              </div>
-
-              <div className="slim-inspector-actions">
-                <button
-                  type="button"
-                  className="btn-primary-sm"
-                  style={{ flex: 1 }}
-                  onClick={() => openFile(selectedFile)}
-                >
-                  {t('assets.open')}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost-sm inline-icon-btn"
-                  onClick={() => handleCopyWikilink(selectedFile.rel_path)}
-                  title={t('assets.copyLinkTooltip')}
-                >
-                  <CopyIcon size={12} />
-                  <span>{copiedPath === selectedFile.rel_path ? t('assets.copied') : t('assets.link')}</span>
-                </button>
-                {(getFileKind(selectedFile.rel_path) === 'image' ||
-                  getFileKind(selectedFile.rel_path) === 'model3d') && (
-                  <button
-                    type="button"
-                    className="btn-ghost-sm inline-icon-btn"
-                    onClick={() => handleAttachToChat(selectedFile)}
-                    title={t('assets.attachTooltip')}
-                  >
-                    <PaperclipIcon size={12} />
-                    <span>{t('assets.attach')}</span>
-                  </button>
-                )}
-                {confirmDeletePath === selectedFile.rel_path ? (
-                  <div className="inline-delete-confirm">
-                    <button
-                      type="button"
-                      className="btn-danger-sm"
-                      data-testid="assets-confirm-delete-btn"
-                      onClick={() => {
-                        setConfirmDeletePath(null);
-                        setSelectedPath(null);
-                        void deleteWorkspaceFile(selectedFile.rel_path);
-                      }}
-                    >
-                      {t('explorer.confirmDeleteBtn')}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost-sm"
-                      onClick={() => setConfirmDeletePath(null)}
-                    >
-                      {t('kanban.cancel')}
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn-ghost-sm inline-icon-btn"
-                    onClick={() => setConfirmDeletePath(selectedFile.rel_path)}
-                    title={t('assets.deleteTooltip')}
-                    aria-label={t('assets.deleteTooltip')}
-                  >
-                    <TrashIcon size={12} />
-                  </button>
-                )}
-              </div>
-            </>
+            <AssetInspectorCard
+              file={selectedFile}
+              variant="full"
+              onOpenFile={openFile}
+              onDeleted={() => setSelectedExplorerPath(null)}
+            />
           ) : (
             <div className="empty-tree-msg">{t('assets.selectToInspect')}</div>
           )}

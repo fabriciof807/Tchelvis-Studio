@@ -246,7 +246,12 @@ describe('Studio 6-Pillar Upgrades (Kanban columns, native tchelvis resume/inspe
 
     // Configure native resume options & trigger resumeLoop
     fireEvent.change(screen.getByTestId('resume-extra-cycles-input'), { target: { value: '2' } });
-    fireEvent.change(screen.getByTestId('resume-from-stage-select'), { target: { value: 'implement' } });
+    fireEvent.click(screen.getByTestId('resume-from-stage-select'));
+    const implStageOpt = screen
+      .getByRole('listbox')
+      .querySelector<HTMLElement>('[role="option"][data-value="implement"]');
+    expect(implStageOpt).toBeTruthy();
+    fireEvent.mouseDown(implStageOpt!);
     fireEvent.change(screen.getByPlaceholderText(/Optional guidance/i), {
       target: { value: 'Fix boundary test' },
     });

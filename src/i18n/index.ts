@@ -436,6 +436,8 @@ export const translations = {
     'loops.discoverySourceFallback': 'Fallback',
     'loops.modelsDiscoveredBadge': '{source} · {count}',
     'loops.manageModelsBtn': 'Gerenciar Modelos',
+    'loops.expandAllStages': 'Expandir tudo',
+    'loops.collapseAllStages': 'Recolher tudo',
     'loops.manageModelsBack': 'Voltar para Novo Loop',
     'loops.manageModelsTitle': 'Visibilidade de Modelos (+ Novo Loop)',
     'loops.manageModelsSubtitle':
@@ -1445,6 +1447,8 @@ export const translations = {
     'loops.discoverySourceFallback': 'Fallback',
     'loops.modelsDiscoveredBadge': '{source} · {count}',
     'loops.manageModelsBtn': 'Manage Models',
+    'loops.expandAllStages': 'Expand all',
+    'loops.collapseAllStages': 'Collapse all',
     'loops.manageModelsBack': 'Back to New Loop',
     'loops.manageModelsTitle': 'Model Visibility (+ New Loop)',
     'loops.manageModelsSubtitle':
@@ -2450,6 +2454,8 @@ export const translations = {
     'loops.discoverySourceFallback': '内置预设',
     'loops.modelsDiscoveredBadge': '{source} · {count}',
     'loops.manageModelsBtn': '管理模型',
+    'loops.expandAllStages': '全部展开',
+    'loops.collapseAllStages': '全部折叠',
     'loops.manageModelsBack': '返回新建循环',
     'loops.manageModelsTitle': '模型显示设置（+ 新建循环）',
     'loops.manageModelsSubtitle':

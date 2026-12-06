@@ -13,7 +13,6 @@ import { useI18n } from './i18n/useI18n';
 import { DockManager } from './docking/DockManager';
 import { SettingsModal } from './components/SettingsModal';
 import { ToastViewport } from './components/ToastViewport';
-import { getFileKind, getMediaKind } from './panels/mediaUtils';
 import {
   clearMediaBlobCache,
   invalidateMediaBlobCache,
@@ -44,6 +43,7 @@ export const App: React.FC = () => {
   const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const openWorkspaceFile = useWorkspaceStore((s) => s.openWorkspaceFile);
   const hasRunningLoops = useWorkspaceStore((s) =>
     s.loopRuns.some((r) => r.status === 'running')
   );
@@ -290,17 +290,7 @@ export const App: React.FC = () => {
       } else if (pType === 'mcp') {
         requestOpenPanel('mcp', t('mcp.tabTitle'), {});
       } else {
-        const kind = getFileKind(payload.path);
-        if (kind === 'image' || kind === 'model3d') {
-          const mediaKind = getMediaKind(payload.path) ?? 'image';
-          requestOpenPanel('media', title, { relPath: payload.path, mediaKind });
-        } else if (kind === 'data') {
-          requestOpenPanel('gamedata', title, { relPath: payload.path });
-        } else if (kind === 'code') {
-          requestOpenPanel('code', title, { relPath: payload.path });
-        } else {
-          requestOpenPanel('markdown', title, { relPath: payload.path });
-        }
+        openWorkspaceFile(payload.path, { title });
       }
     }).then((fn) => {
       if (disposed) fn();
@@ -325,6 +315,7 @@ export const App: React.FC = () => {
     refreshKanbanBoard,
     refreshGitBranches,
     requestOpenPanel,
+    openWorkspaceFile,
     t,
   ]);
 

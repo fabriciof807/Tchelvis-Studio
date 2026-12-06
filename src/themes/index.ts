@@ -90,6 +90,8 @@ const MANAGED_CSS_VARS = [
   '--hub-accent',
   '--hub-accent-hover',
   '--hub-accent-glow',
+  '--hub-on-accent',
+  '--hub-code-bg',
 ] as const;
 
 export function isThemeId(value: string | null | undefined): value is ThemeId {
@@ -174,6 +176,7 @@ export function deriveCustomCssVariables(
 
   if (overrides.bg) {
     vars['--hub-bg'] = overrides.bg;
+    vars['--hub-code-bg'] = mixHex(overrides.bg, '#000000', isLightSurface ? 0.04 : 0.18);
   }
 
   if (overrides.surface) {
@@ -186,9 +189,11 @@ export function deriveCustomCssVariables(
 
   if (overrides.accent) {
     vars['--hub-accent'] = overrides.accent;
-    const hoverTarget = relativeLuminance(overrides.accent) > 0.45 ? '#000000' : '#ffffff';
+    const accentLum = relativeLuminance(overrides.accent);
+    const hoverTarget = accentLum > 0.45 ? '#000000' : '#ffffff';
     vars['--hub-accent-hover'] = mixHex(overrides.accent, hoverTarget, 0.14);
     vars['--hub-accent-glow'] = rgbaFromHex(overrides.accent, 0.18);
+    vars['--hub-on-accent'] = accentLum > 0.56 ? '#111318' : '#ffffff';
   }
 
   if (overrides.border) {

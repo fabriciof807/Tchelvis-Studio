@@ -10,6 +10,7 @@ import {
   StudioLogoIcon,
 } from '../components/Icons';
 import { BranchSelector } from '../components/BranchSelector';
+import { ThemedSelect } from '../components/ThemedSelect';
 
 interface PresetsBarProps {
   onApplyPresetLayout: (layoutJson: string) => void;
@@ -41,8 +42,7 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
     void ipc.listPresets().then(setPresets).catch(() => setPresets([]));
   }, [workspace]);
 
-  const handleSelectPreset = async (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const name = e.target.value;
+  const handleSelectPreset = async (name: string) => {
     if (!name) return;
     if (name === '__default__') {
       onResetDefaultLayout();
@@ -50,7 +50,6 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
       const json = await ipc.loadPreset(name);
       if (json) onApplyPresetLayout(json);
     }
-    e.target.value = '';
   };
 
   const engineId = workspace?.project_config?.engine ?? 'web';
@@ -127,17 +126,18 @@ export const PresetsBar: React.FC<PresetsBarProps> = ({
         )}
 
         {presets.length > 0 && (
-          <select className="select-sm" defaultValue="" onChange={handleSelectPreset}>
-            <option value="" disabled>
-              {t('bar.layoutPreset')}
-            </option>
-            <option value="__default__">{t('bar.defaultLayout')}</option>
-            {presets.map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
+          <ThemedSelect
+            className="themed-select-sm presets-layout-select"
+            testId="presets-layout-select"
+            ariaLabel={t('bar.layoutPreset')}
+            placeholder={t('bar.layoutPreset')}
+            value=""
+            onChange={(val) => void handleSelectPreset(val)}
+            options={[
+              { value: '__default__', label: t('bar.defaultLayout') },
+              ...presets.map((p) => ({ value: p, label: p })),
+            ]}
+          />
         )}
 
         <button

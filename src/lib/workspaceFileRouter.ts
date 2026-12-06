@@ -1,7 +1,23 @@
 import type { FileTreeNode } from '../types/ipc';
-import { getMediaKind } from '../panels/mediaUtils';
+import {
+  getMediaKind,
+  resolvePanelForWorkspaceFile as resolvePanelKind,
+} from '../panels/mediaUtils';
+import { flattenProjectFiles } from '../utils/workspaceMentions';
 
 export type WorkspaceFilePanelType = 'markdown' | 'gamedata' | 'media' | 'code';
+
+export interface WorkspaceFileRouteOptions {
+  preferCode?: boolean;
+  openMarkdownInNeovim?: boolean;
+  nvimAvailable?: boolean;
+}
+
+export interface WorkspaceFileRoute {
+  panelType: WorkspaceFilePanelType;
+  title: string;
+  params: Record<string, unknown>;
+}
 
 export function normalizeWorkspacePath(raw: string): string {
   return raw.trim().replace(/^@/, '').replace(/\\/g, '/').replace(/^\.\//, '');
@@ -16,28 +32,18 @@ export function isSafeWorkspacePath(raw: string): boolean {
 
 export function collectWorkspaceFilePaths(nodes: FileTreeNode[]): Set<string> {
   const out = new Set<string>();
-  const walk = (list: FileTreeNode[]) => {
-    for (const node of list) {
-      if (node.is_dir) {
-        if (node.children && node.children.length > 0) {
-          walk(node.children);
-        }
-      } else {
-        out.add(normalizeWorkspacePath(node.rel_path));
-      }
-    }
-  };
-  walk(nodes);
+  for (const file of flattenProjectFiles(nodes)) {
+    out.add(normalizeWorkspacePath(file.rel_path));
+  }
   return out;
 }
 
-export function resolvePanelForWorkspaceFile(
+export function resolveWorkspaceFileRoute(
   relPath: string,
-  options?: { preferCode?: boolean }
-): { panelType: WorkspaceFilePanelType; title: string; params: Record<string, unknown> } {
+  options?: WorkspaceFileRouteOptions
+): WorkspaceFileRoute {
   const normalized = normalizeWorkspacePath(relPath);
   const title = normalized.split('/').pop() ?? normalized;
-  const lower = normalized.toLowerCase();
 
   if (options?.preferCode) {
     return {
@@ -47,24 +53,13 @@ export function resolvePanelForWorkspaceFile(
     };
   }
 
-  if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
-    return {
-      panelType: 'markdown',
-      title,
-      params: { relPath: normalized },
-    };
-  }
+  const panelType = resolvePanelKind(normalized, {
+    openMarkdownInNeovim: options?.openMarkdownInNeovim,
+    nvimAvailable: options?.nvimAvailable,
+  });
 
-  if (lower.endsWith('.json') && (lower.startsWith('data/') || lower.includes('/data/'))) {
-    return {
-      panelType: 'gamedata',
-      title,
-      params: { relPath: normalized },
-    };
-  }
-
-  const mediaKind = getMediaKind(normalized);
-  if (mediaKind === 'image' || mediaKind === 'model3d') {
+  if (panelType === 'media') {
+    const mediaKind = getMediaKind(normalized) ?? 'image';
     return {
       panelType: 'media',
       title,
@@ -73,8 +68,11 @@ export function resolvePanelForWorkspaceFile(
   }
 
   return {
-    panelType: 'code',
+    panelType,
     title,
     params: { relPath: normalized },
   };
 }
+
+/** @deprecated Prefer `resolveWorkspaceFileRoute` or `useWorkspaceStore.getState().openWorkspaceFile` */
+export const resolvePanelForWorkspaceFile = resolveWorkspaceFileRoute;

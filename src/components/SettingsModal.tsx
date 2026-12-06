@@ -31,6 +31,7 @@ import {
   TrashIcon,
 } from './Icons';
 import { LoopModelsManager } from './LoopModelsManager';
+import { ThemedSelect } from './ThemedSelect';
 
 interface SettingsModalProps {
   open: boolean;
@@ -348,18 +349,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                     </h3>
                     <p className="muted-text">{t('settings.languageDesc')}</p>
                   </div>
-                  <select
-                    className="select-sm"
-                    aria-label={t('settings.languageLabel')}
+                  <ThemedSelect
+                    className="themed-select-sm settings-select"
+                    ariaLabel={t('settings.languageLabel')}
                     value={locale}
-                    onChange={(e) => setLocale(e.target.value as Locale)}
-                  >
-                    {LOCALE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(v) => setLocale(v as Locale)}
+                    options={LOCALE_OPTIONS.map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                    }))}
+                  />
                 </div>
               </section>
 
@@ -385,18 +384,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                     </p>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                    <select
-                      className="select-sm"
-                      aria-label={t('settings.defaultEditorTitle')}
-                      data-testid="select-default-text-editor"
+                    <ThemedSelect
+                      className="themed-select-sm settings-select"
+                      ariaLabel={t('settings.defaultEditorTitle')}
+                      testId="select-default-text-editor"
                       value={defaultTextEditor}
-                      onChange={(e) =>
-                        setDefaultTextEditor(e.target.value as 'neovim' | 'builtin')
-                      }
-                    >
-                      <option value="neovim">{t('settings.editorOptionNeovim')}</option>
-                      <option value="builtin">{t('settings.editorOptionBuiltin')}</option>
-                    </select>
+                      onChange={(v) => setDefaultTextEditor(v as 'neovim' | 'builtin')}
+                      options={[
+                        { value: 'neovim', label: t('settings.editorOptionNeovim') },
+                        { value: 'builtin', label: t('settings.editorOptionBuiltin') },
+                      ]}
+                    />
                     <button
                       type="button"
                       className="btn-icon-xs"
@@ -711,7 +709,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
                 <form className="appearance-preset-form" onSubmit={handleSavePreset}>
                   <input
                     type="text"
-                    className="welcome-input appearance-preset-input"
+                    className="studio-input appearance-preset-input"
                     data-testid="preset-name-input"
                     value={presetName}
                     onChange={(e) => setPresetName(e.target.value)}

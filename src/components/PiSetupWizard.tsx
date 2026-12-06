@@ -7,6 +7,7 @@ import {
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { CloseIcon, CpuIcon, RefreshIcon } from './Icons';
+import { ThemedSelect } from './ThemedSelect';
 
 const CUSTOM_PROVIDER_VALUE = '__custom__';
 const CUSTOM_LOCAL_MODEL_VALUE = '__custom_local_model__';
@@ -434,13 +435,13 @@ export const PiSetupWizard: React.FC = () => {
               {t('localLlm.modelLabel')}
             </label>
             {discoveredLocalModels.length > 0 && (
-              <select
+              <ThemedSelect
                 id="local-llm-model-select"
-                data-testid="local-llm-model-select"
-                className="select-sm pi-setup-select"
+                testId="local-llm-model-select"
+                ariaLabel={t('localLlm.modelLabel')}
+                className="themed-select-sm pi-setup-select"
                 value={isSelectCustomLocal ? CUSTOM_LOCAL_MODEL_VALUE : localModel}
-                onChange={(e) => {
-                  const val = e.target.value;
+                onChange={(val) => {
                   if (val === CUSTOM_LOCAL_MODEL_VALUE) {
                     setUseCustomLocalModel(true);
                   } else {
@@ -448,14 +449,11 @@ export const PiSetupWizard: React.FC = () => {
                     setLocalModel(val);
                   }
                 }}
-              >
-                {discoveredLocalModels.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-                <option value={CUSTOM_LOCAL_MODEL_VALUE}>{t('localLlm.customModelOption')}</option>
-              </select>
+                options={[
+                  ...discoveredLocalModels.map((m) => ({ value: m, label: m })),
+                  { value: CUSTOM_LOCAL_MODEL_VALUE, label: t('localLlm.customModelOption') },
+                ]}
+              />
             )}
 
             {(discoveredLocalModels.length === 0 || isSelectCustomLocal) && (
@@ -520,20 +518,21 @@ export const PiSetupWizard: React.FC = () => {
               <label className="pi-setup-label" htmlFor="pi-provider-select">
                 {t('piSetup.providerLabel')}
               </label>
-              <select
+              <ThemedSelect
                 id="pi-provider-select"
-                className="select-sm pi-setup-select"
+                testId="pi-provider-select"
+                ariaLabel={t('piSetup.providerLabel')}
+                className="themed-select-sm pi-setup-select"
                 value={selectedOption}
-                onChange={(e) => handleProviderChange(e.target.value)}
-              >
-                {providers.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                    {p.configured ? ` (${t('piSetup.configuredBadge')})` : ''}
-                  </option>
-                ))}
-                <option value={CUSTOM_PROVIDER_VALUE}>{t('piSetup.customProviderOption')}</option>
-              </select>
+                onChange={handleProviderChange}
+                options={[
+                  ...providers.map((p) => ({
+                    value: p.id,
+                    label: `${p.label}${p.configured ? ` (${t('piSetup.configuredBadge')})` : ''}`,
+                  })),
+                  { value: CUSTOM_PROVIDER_VALUE, label: t('piSetup.customProviderOption') },
+                ]}
+              />
 
               {selectedOption === CUSTOM_PROVIDER_VALUE && (
                 <input

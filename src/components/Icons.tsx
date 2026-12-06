@@ -1,4 +1,5 @@
 import React from 'react';
+import { getFileKind, type FileKind } from '../panels/mediaUtils';
 
 export interface IconProps {
   size?: number;
@@ -587,6 +588,34 @@ export const EyeOffIcon: React.FC<IconProps> = ({ size = 14, className }) => (
     <line x1="2" y1="2" x2="22" y2="22" />
   </svg>
 );
+
+export interface FileKindIconProps extends IconProps {
+  relPath?: string;
+  kind?: FileKind;
+}
+
+export const FileKindIcon: React.FC<FileKindIconProps> = ({
+  relPath,
+  kind,
+  size = 14,
+  className,
+}) => {
+  const resolvedKind: FileKind = kind ?? (relPath ? getFileKind(relPath) : 'other');
+  if (resolvedKind === 'image') {
+    return <ImageIcon size={size} className={className} />;
+  }
+  if (resolvedKind === 'model3d') {
+    return <BoxIcon size={size} className={className} />;
+  }
+  if (resolvedKind === 'code') {
+    return <CodeIcon size={size} className={className} />;
+  }
+  if (resolvedKind === 'data') {
+    return <SlidersIcon size={size} className={className} />;
+  }
+  return <FileTextIcon size={size} className={className} />;
+};
+
 
 
 

@@ -16,7 +16,7 @@ import {
   SquareIcon,
   TrashIcon,
 } from './Icons';
-import { resolvePanelForWorkspaceFile } from '../lib/workspaceFileRouter';
+import { ThemedSelect } from './ThemedSelect';
 
 interface DiffSection {
   filePath: string;
@@ -59,6 +59,7 @@ export const BranchReviewModal: React.FC = () => {
   const previewStatus = useWorkspaceStore((s) => s.previewStatus);
   const previewBranch = useWorkspaceStore((s) => s.previewBranch);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const openWorkspaceFile = useWorkspaceStore((s) => s.openWorkspaceFile);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
   const incrementModalCount = useWorkspaceStore((s) => s.incrementModalCount);
   const decrementModalCount = useWorkspaceStore((s) => s.decrementModalCount);
@@ -200,8 +201,7 @@ export const BranchReviewModal: React.FC = () => {
   };
 
   const handleOpenFileInEditor = (relPath: string) => {
-    const resolved = resolvePanelForWorkspaceFile(relPath);
-    requestOpenPanel(resolved.panelType, resolved.title, resolved.params);
+    openWorkspaceFile(relPath);
     closeBranchReview();
   };
 
@@ -288,19 +288,20 @@ export const BranchReviewModal: React.FC = () => {
             <span className="lightbox-title">{t('git.branchReviewTitle')}</span>
             <div className="branch-review-picker">
               <GitBranchIcon size={13} />
-              <select
-                className="loop-input-sm branch-review-select"
-                data-testid="branch-review-select"
+              <ThemedSelect
+                className="themed-select-sm branch-review-select"
+                testId="branch-review-select"
+                ariaLabel={t('git.branchReviewTitle')}
                 value={branchReviewTarget}
-                onChange={(e) => openBranchReview(e.target.value)}
-              >
-                {localBranches.map((b) => (
-                  <option key={b.name} value={b.name}>
-                    {b.name}
-                    {b.is_current ? ' *' : ''}
-                  </option>
-                ))}
-              </select>
+                mono
+                searchable
+                options={localBranches.map((b) => ({
+                  value: b.name,
+                  label: `${b.name}${b.is_current ? ' *' : ''}`,
+                  mono: true,
+                }))}
+                onChange={(val) => openBranchReview(val)}
+              />
               <span className="branch-review-arrow">→</span>
               <code className="branch-review-base">{baseBranch}</code>
             </div>

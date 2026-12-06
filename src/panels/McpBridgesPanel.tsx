@@ -23,6 +23,7 @@ import {
   TrashIcon,
   WrenchIcon,
 } from '../components/Icons';
+import { ThemedSelect } from '../components/ThemedSelect';
 
 function envToLines(env?: Record<string, string>): string {
   if (!env) return '';
@@ -511,23 +512,25 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                     <span className="native-runner-label">{t('mcp.nameLabel')}</span>
                     <input
                       type="text"
-                      className="welcome-input"
+                      className="studio-input"
                       value={nameDraft}
                       onChange={(e) => setNameDraft(e.target.value)}
                     />
                   </label>
-                  <label className="native-runner-field">
+                  <div className="native-runner-field">
                     <span className="native-runner-label">{t('mcp.transportLabel')}</span>
-                    <select
-                      className="welcome-input"
+                    <ThemedSelect
+                      ariaLabel={t('mcp.transportLabel')}
+                      testId="mcp-transport-select"
                       value={transportDraft}
-                      onChange={(e) => setTransportDraft(e.target.value as McpTransport)}
-                    >
-                      <option value="stdio">{t('mcp.transportStdio')}</option>
-                      <option value="sse">{t('mcp.transportSse')}</option>
-                      <option value="http">{t('mcp.transportHttp')}</option>
-                    </select>
-                  </label>
+                      options={[
+                        { value: 'stdio', label: t('mcp.transportStdio') },
+                        { value: 'sse', label: t('mcp.transportSse') },
+                        { value: 'http', label: t('mcp.transportHttp') },
+                      ]}
+                      onChange={(val) => setTransportDraft(val as McpTransport)}
+                    />
+                  </div>
                 </div>
 
                 {transportDraft === 'stdio' ? (
@@ -536,7 +539,7 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                       <span className="native-runner-label">{t('mcp.commandLabel')}</span>
                       <input
                         type="text"
-                        className="welcome-input mono-input"
+                        className="studio-input studio-input-mono"
                         value={commandDraft}
                         onChange={(e) => setCommandDraft(e.target.value)}
                         placeholder={t('mcp.commandPlaceholder')}
@@ -546,7 +549,7 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                       <span className="native-runner-label">{t('mcp.argsLabel')}</span>
                       <input
                         type="text"
-                        className="welcome-input mono-input"
+                        className="studio-input studio-input-mono"
                         value={argsDraft}
                         onChange={(e) => setArgsDraft(e.target.value)}
                         placeholder="mcp-for-blender"
@@ -558,7 +561,7 @@ export const McpBridgesPanel: React.FC<IDockviewPanelProps> = () => {
                     <span className="native-runner-label">{t('mcp.endpointLabel')}</span>
                     <input
                       type="text"
-                      className="welcome-input mono-input"
+                      className="studio-input studio-input-mono"
                       value={urlDraft}
                       onChange={(e) => setUrlDraft(e.target.value)}
                       placeholder="http://127.0.0.1:9080/mcp"

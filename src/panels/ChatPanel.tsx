@@ -4,46 +4,35 @@ import { useWorkspaceStore, type ChatMessage } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import {
   BookOpenIcon,
-  BoxIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CloseIcon,
-  CodeIcon,
   CopyIcon,
-  FileTextIcon,
+  FileKindIcon,
   ImageIcon,
   KanbanIcon,
   PaperclipIcon,
   PlugIcon,
   PlusIcon,
   RepeatIcon,
-  SlidersIcon,
   SquareIcon,
 } from '../components/Icons';
 import { PiSetupWizard } from '../components/PiSetupWizard';
 import { StudioManualModal } from '../components/StudioManualModal';
 import { ChatMarkdown } from '../components/ChatMarkdown';
-import { getFileKind, getLanguageLabel, getMediaKind } from './mediaUtils';
+import { FileMentionPopover } from '../components/FileMentionPopover';
+import { useFileMention } from '../hooks/useFileMention';
 import { collectWorkspaceFilePaths } from '../lib/workspaceFileRouter';
+import { getFileKind } from './mediaUtils';
 import {
   collectMentionCandidates,
   findActiveAtMention,
   flattenProjectFiles,
-  partitionMentionMatches,
   type ActiveAtMention,
   type MentionFileCandidate,
 } from '../utils/workspaceMentions';
 
 export { findActiveAtMention, flattenProjectFiles, type ActiveAtMention };
-
-function renderProjectFileIcon(relPath: string, size = 12): React.ReactNode {
-  const kind = getFileKind(relPath);
-  if (kind === 'image') return <ImageIcon size={size} />;
-  if (kind === 'model3d') return <BoxIcon size={size} />;
-  if (kind === 'data') return <SlidersIcon size={size} />;
-  if (kind === 'code') return <CodeIcon size={size} />;
-  return <FileTextIcon size={size} />;
-}
 
 function fileToBase64(file: File, fallbackError = 'Failed to read image'): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -264,7 +253,7 @@ const ChatMessageItem: React.FC<ChatMessageItemProps> = memo(
                   onClick={() => onOpenProjectFile(att.image_path)}
                   title={t('chat.openFileTooltip', { path: att.image_path })}
                 >
-                  {renderProjectFileIcon(att.image_path, 12)}
+                  <FileKindIcon relPath={att.image_path} size={12} />
                   <span>@{att.image_path}</span>
                 </button>
               ) : (
@@ -400,12 +389,8 @@ export const ChatPanel: React.FC = memo(() => {
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
-  const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
 
   const [draft, setDraft] = useState('');
-  const [cursorPos, setCursorPos] = useState(0);
-  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
-  const [activeMentionIdx, setActiveMentionIdx] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -440,65 +425,12 @@ export const ChatPanel: React.FC = memo(() => {
     }
   }, [pendingChatDraft, clearPendingChatDraft]);
 
-  const activeMention = useMemo(() => {
-    const found = findActiveAtMention(draft, cursorPos);
-    if (!found) return null;
-    if (mentionDismissedAt === found.start) return null;
-    return found;
-  }, [draft, cursorPos, mentionDismissedAt]);
+  const handleOpenProjectFile = useCallback((relPath: string) => {
+    useWorkspaceStore.getState().openWorkspaceFile(relPath);
+  }, []);
 
-  const mentionPartition = useMemo(() => {
-    if (!activeMention) return { tickets: [], otherFiles: [], flat: [] };
-    return partitionMentionMatches(mentionCandidates, activeMention.query, {
-      maxTickets: 8,
-      maxOthers: 8,
-    });
-  }, [activeMention, mentionCandidates]);
-
-  const mentionMatches = mentionPartition.flat;
-
-  useEffect(() => {
-    setActiveMentionIdx(0);
-  }, [activeMention?.query, activeMention?.start]);
-
-  const handleOpenProjectFile = useCallback(
-    (relPath: string) => {
-      const name = relPath.split('/').pop() ?? relPath;
-      setSelectedExplorerPath(relPath);
-      const kind = getFileKind(relPath);
-      if (kind === 'image' || kind === 'model3d') {
-        const mediaKind = getMediaKind(relPath) ?? 'image';
-        requestOpenPanel('media', name, { relPath, mediaKind });
-      } else if (kind === 'data') {
-        requestOpenPanel('gamedata', name, { relPath });
-      } else if (kind === 'code') {
-        requestOpenPanel('code', name, { relPath });
-      } else {
-        requestOpenPanel('markdown', name, { relPath });
-      }
-    },
-    [requestOpenPanel, setSelectedExplorerPath]
-  );
-
-  const handleSelectMentionFile = useCallback(
-    (file: Pick<MentionFileCandidate, 'name' | 'rel_path'>) => {
-      const mention = activeMention;
-      const insertedToken = `@${file.rel_path} `;
-      let nextDraft = draft;
-      let nextCaret = draft.length;
-      if (mention) {
-        nextDraft = draft.slice(0, mention.start) + insertedToken + draft.slice(mention.end);
-        nextCaret = mention.start + insertedToken.length;
-      } else {
-        const needsSpace = draft.length > 0 && !/\s$/.test(draft);
-        nextDraft = `${draft}${needsSpace ? ' ' : ''}${insertedToken}`;
-        nextCaret = nextDraft.length;
-      }
-
-      setDraft(nextDraft);
-      setCursorPos(nextCaret);
-      setMentionDismissedAt(null);
-
+  const handleAttachMentionedFile = useCallback(
+    (file: MentionFileCandidate) => {
       const alreadyLinked = oneShotAttachments.some(
         (att) => att.type === 'project_file' && att.image_path === file.rel_path
       );
@@ -509,38 +441,17 @@ export const ChatPanel: React.FC = memo(() => {
           user_note: file.name,
         });
       }
-
-      window.setTimeout(() => {
-        const ta = textareaRef.current;
-        if (ta) {
-          ta.focus();
-          ta.setSelectionRange(nextCaret, nextCaret);
-        }
-      }, 0);
     },
-    [activeMention, draft, oneShotAttachments, addOneShotAttachment]
+    [oneShotAttachments, addOneShotAttachment]
   );
 
-  const handleTriggerAtMention = useCallback(() => {
-    const ta = textareaRef.current;
-    const pos = ta?.selectionStart ?? draft.length;
-    const before = draft.slice(0, pos);
-    const after = draft.slice(pos);
-    const needsSpace = before.length > 0 && !/\s$/.test(before);
-    const prefix = needsSpace ? ' @' : '@';
-    const nextDraft = `${before}${prefix}${after}`;
-    const nextCaret = pos + prefix.length;
-    setDraft(nextDraft);
-    setCursorPos(nextCaret);
-    setMentionDismissedAt(null);
-    window.setTimeout(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      }
-    }, 0);
-  }, [draft]);
+  const mention = useFileMention({
+    value: draft,
+    onChange: setDraft,
+    candidates: mentionCandidates,
+    inputRef: textareaRef,
+    onSelectFile: handleAttachMentionedFile,
+  });
 
   useEffect(() => {
     if (scrollRafRef.current !== null) return;
@@ -615,37 +526,12 @@ export const ChatPanel: React.FC = memo(() => {
     if ((!draft.trim() && oneShotAttachments.length === 0) || isSendingChat) return;
     const text = draft;
     setDraft('');
-    setCursorPos(0);
-    setMentionDismissedAt(null);
+    mention.resetMention();
     void sendChatMessage(text);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (activeMention && mentionMatches.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setActiveMentionIdx((idx) => (idx + 1) % mentionMatches.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setActiveMentionIdx((idx) => (idx - 1 + mentionMatches.length) % mentionMatches.length);
-        return;
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault();
-        const chosen = mentionMatches[activeMentionIdx] ?? mentionMatches[0];
-        if (chosen) handleSelectMentionFile(chosen);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setMentionDismissedAt(activeMention.start);
-        return;
-      }
-    } else if (activeMention && e.key === 'Escape') {
-      e.preventDefault();
-      setMentionDismissedAt(activeMention.start);
+    if (mention.handleKeyDown(e)) {
       return;
     }
 
@@ -679,13 +565,16 @@ export const ChatPanel: React.FC = memo(() => {
       ? piSetupStatus?.active_model ?? null
       : null;
 
-  const handleInsertManualPrompt = useCallback((prompt: string) => {
-    setDraft(prompt);
-    setCursorPos(prompt.length);
-    window.setTimeout(() => {
-      textareaRef.current?.focus();
-    }, 0);
-  }, []);
+  const handleInsertManualPrompt = useCallback(
+    (prompt: string) => {
+      setDraft(prompt);
+      mention.updateCursor(prompt.length, true);
+      window.setTimeout(() => {
+        textareaRef.current?.focus();
+      }, 0);
+    },
+    [mention]
+  );
 
   const handleCopyMessage = useCallback(
     (text: string) => {
@@ -975,88 +864,23 @@ export const ChatPanel: React.FC = memo(() => {
       </div>
 
       <form className="chat-composer" onSubmit={handleSubmit}>
-        {activeMention && (
-          <div
-            className="chat-mention-popover"
-            role="listbox"
-            aria-label={t('chat.mentionAria')}
-            data-testid="chat-mention-popover"
-          >
-            <div className="chat-mention-header">
-              <span>{t('chat.mentionTitle')}</span>
-              <span className="muted-text">↑↓ · Enter · Esc</span>
-            </div>
-            {mentionMatches.length === 0 ? (
-              <div className="chat-mention-empty">
-                {t('chat.mentionEmpty', { query: activeMention.query })}
-              </div>
-            ) : (
-              <div className="chat-mention-list">
-                {mentionPartition.tickets.length > 0 && (
-                  <div className="mention-group-label" data-testid="chat-mention-tickets-group">
-                    {t('mention.ticketsGroup')}
-                  </div>
-                )}
-                {mentionPartition.tickets.map((file, idx) => (
-                  <button
-                    key={file.rel_path}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === activeMentionIdx}
-                    className={`chat-mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
-                    onMouseEnter={() => setActiveMentionIdx(idx)}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      handleSelectMentionFile(file);
-                    }}
-                  >
-                    <span className="chat-mention-icon">
-                      {renderProjectFileIcon(file.rel_path, 13)}
-                    </span>
-                    <span className="chat-mention-name">{file.name}</span>
-                    <span className="chat-mention-path" title={file.rel_path}>
-                      {file.dirLabel}
-                    </span>
-                    <span className="chat-mention-lang">
-                      {file.featureName ? file.featureName : 'ticket'}
-                    </span>
-                  </button>
-                ))}
-                {mentionPartition.otherFiles.length > 0 && (
-                  <div className="mention-group-label" data-testid="chat-mention-others-group">
-                    {t('mention.projectFilesGroup')}
-                  </div>
-                )}
-                {mentionPartition.otherFiles.map((file, relIdx) => {
-                  const idx = mentionPartition.tickets.length + relIdx;
-                  return (
-                    <button
-                      key={file.rel_path}
-                      type="button"
-                      role="option"
-                      aria-selected={idx === activeMentionIdx}
-                      className={`chat-mention-item ${idx === activeMentionIdx ? 'active' : ''}`}
-                      onMouseEnter={() => setActiveMentionIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        handleSelectMentionFile(file);
-                      }}
-                    >
-                      <span className="chat-mention-icon">
-                        {renderProjectFileIcon(file.rel_path, 13)}
-                      </span>
-                      <span className="chat-mention-name">{file.name}</span>
-                      <span className="chat-mention-path" title={file.rel_path}>
-                        {file.dirLabel}
-                      </span>
-                      <span className="chat-mention-lang">{getLanguageLabel(file.rel_path)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+        <FileMentionPopover
+          activeMention={mention.activeMention}
+          partition={mention.partition}
+          activeIndex={mention.activeIndex}
+          onHoverIndex={mention.setActiveIndex}
+          onSelect={mention.selectFile}
+          className="chat-mention-popover"
+          testId="chat-mention-popover"
+          ticketsGroupTestId="chat-mention-tickets-group"
+          othersGroupTestId="chat-mention-others-group"
+          ariaLabel={t('chat.mentionAria')}
+          title={t('chat.mentionTitle')}
+          emptyLabel={t('chat.mentionEmpty', { query: mention.activeMention?.query ?? '' })}
+          ticketsGroupLabel={t('mention.ticketsGroup')}
+          othersGroupLabel={t('mention.projectFilesGroup')}
+          iconSize={13}
+        />
 
         {oneShotAttachments.length > 0 && (
           <div className="oneshot-chips">
@@ -1069,7 +893,7 @@ export const ChatPanel: React.FC = memo(() => {
                 >
                   <span className="inline-icon-text" title={att.image_path}>
                     {isProjectFile ? (
-                      renderProjectFileIcon(att.image_path, 12)
+                      <FileKindIcon relPath={att.image_path} size={12} />
                     ) : (
                       <ImageIcon size={12} />
                     )}
@@ -1096,11 +920,10 @@ export const ChatPanel: React.FC = memo(() => {
           value={draft}
           onChange={(e) => {
             setDraft(e.target.value);
-            setCursorPos(e.target.selectionStart ?? e.target.value.length);
-            setMentionDismissedAt(null);
+            mention.updateCursor(e.target.selectionStart ?? e.target.value.length, true);
           }}
-          onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
-          onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+          onClick={(e) => mention.updateCursor(e.currentTarget.selectionStart ?? draft.length)}
+          onKeyUp={(e) => mention.updateCursor(e.currentTarget.selectionStart ?? draft.length)}
           onPaste={handlePaste}
           onKeyDown={handleKeyDown}
         />
@@ -1116,7 +939,7 @@ export const ChatPanel: React.FC = memo(() => {
             <button
               type="button"
               className="btn-ghost-sm"
-              onClick={handleTriggerAtMention}
+              onClick={mention.triggerAtMention}
               title={t('chat.atFileTooltip')}
             >
               {t('chat.atFileBtn')}

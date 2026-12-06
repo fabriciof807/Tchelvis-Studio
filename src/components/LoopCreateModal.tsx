@@ -20,7 +20,15 @@ import {
   STAGE_PROVIDER_IDS,
   type CatalogModelSource,
 } from '../utils/loopModelCatalog';
-import { ArrowLeftIcon, CloseIcon, PlusIcon, RefreshIcon, SlidersIcon } from './Icons';
+import {
+  ArrowLeftIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  PlusIcon,
+  RefreshIcon,
+  SlidersIcon,
+} from './Icons';
 import { ThemedSelect, type ThemedSelectOption } from './ThemedSelect';
 import { LoopModelsManager } from './LoopModelsManager';
 
@@ -159,6 +167,7 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
   const [details, setDetails] = useState<LoopWorkflowDetails | null>(null);
   const [inspecting, setInspecting] = useState<boolean>(false);
   const [stageSelections, setStageSelections] = useState<Record<string, StageModelSelection>>({});
+  const [expandedStages, setExpandedStages] = useState<Record<string, boolean>>({});
   const [modelsManagerProvider, setModelsManagerProvider] = useState<StageProviderId | null>(null);
   const [liveCheck, setLiveCheck] = useState<boolean>(false);
   const [checking, setChecking] = useState<boolean>(false);
@@ -245,22 +254,28 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
 
     const cachedStages = workflows.find((w) => w.name === targetWf)?.stages ?? [];
     const seededSelections: Record<string, StageModelSelection> = {};
+    const seededExpanded: Record<string, boolean> = {};
     for (const stage of cachedStages) {
       if (stage.role === 'command') continue;
       seededSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
+      seededExpanded[stage.id] = !stage.default_model;
     }
     setStageSelections(seededSelections);
+    setExpandedStages(seededExpanded);
 
     try {
       const inspected = await ipc.inspectLoopWorkflow(targetWf);
       if (reqId !== inspectReqIdRef.current) return;
       setDetails(inspected);
       const nextSelections: Record<string, StageModelSelection> = {};
+      const nextExpanded: Record<string, boolean> = {};
       for (const stage of inspected.workflow.stages ?? []) {
         if (stage.role === 'command') continue;
         nextSelections[stage.id] = buildInitialSelection(stage, piSetupStatus);
+        nextExpanded[stage.id] = !stage.default_model;
       }
       setStageSelections(nextSelections);
+      setExpandedStages(nextExpanded);
     } catch {
       if (reqId !== inspectReqIdRef.current) return;
       setDetails(null);
@@ -663,6 +678,27 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
               <span>{t('loops.stageModelsTitle')}</span>
               <div className="stage-models-header-actions">
                 {inspecting && <span className="muted-text">{t('loops.stageModelsLoading')}</span>}
+                {(() => {
+                  const editableStages = activeStages.filter((st) => st.role !== 'command');
+                  if (editableStages.length === 0) return null;
+                  const allExpanded = editableStages.every((st) => Boolean(expandedStages[st.id]));
+                  return (
+                    <button
+                      type="button"
+                      className="btn-ghost-xs"
+                      data-testid="toggle-all-stages-btn"
+                      onClick={() => {
+                        const next: Record<string, boolean> = {};
+                        for (const st of editableStages) {
+                          next[st.id] = !allExpanded;
+                        }
+                        setExpandedStages(next);
+                      }}
+                    >
+                      {allExpanded ? t('loops.collapseAllStages') : t('loops.expandAllStages')}
+                    </button>
+                  );
+                })()}
                 <button
                   type="button"
                   className="btn-ghost-xs inline-icon-btn"
@@ -700,10 +736,10 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                       data-testid={`stage-model-row-${stage.id}`}
                       className="stage-model-row stage-command-row"
                     >
-                      <div className="stage-model-header">
+                      <div className="stage-model-header stage-model-header-static">
                         <div className="stage-model-title">
                           <strong>{stage.id}</strong>
-                          <span className="stage-chip">{t('loops.stageCommandBadge')}</span>
+                          <span className="stage-model-meta-line">{t('loops.stageCommandBadge')}</span>
                         </div>
                         <div className="stage-model-meta-right">
                           <span className="stage-model-hint">
@@ -718,10 +754,21 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                 }
 
                 const sel = stageSelections[stage.id] ?? buildInitialSelection(stage, piSetupStatus);
+                const isExpanded = Boolean(expandedStages[stage.id]);
                 const discoveryEntry = isDiscoverableProvider(sel.mode)
                   ? providerDiscovery[sel.mode]
                   : undefined;
                 const discoveryBadge = formatDiscoveryBadge(discoveryEntry);
+                const resolvedSpec = resolveSelectionSpec(sel);
+                const effectiveSummary =
+                  sel.mode === 'default'
+                    ? stage.default_model ?? t('loops.modelModeDefault')
+                    : resolvedSpec ?? stage.default_model ?? t('loops.missingDefaultHint');
+                const metaParts = [
+                  stage.role,
+                  ...(stage.edits ? [t('loops.stageEditsBadge')] : []),
+                  ...(stage.verdict_gate ? [t('loops.stageGateBadge')] : []),
+                ];
 
                 const isCustomPi =
                   sel.mode === 'pi' &&
@@ -794,18 +841,26 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                   <div
                     key={stage.id}
                     data-testid={`stage-model-row-${stage.id}`}
-                    className="stage-model-row"
+                    className={`stage-model-row ${isExpanded ? 'is-expanded' : 'is-collapsed'}`}
                   >
-                    <div className="stage-model-header">
+                    <button
+                      type="button"
+                      className="stage-model-toggle"
+                      data-testid={`stage-model-toggle-${stage.id}`}
+                      aria-expanded={isExpanded}
+                      onClick={() =>
+                        setExpandedStages((prev) => ({
+                          ...prev,
+                          [stage.id]: !prev[stage.id],
+                        }))
+                      }
+                    >
                       <div className="stage-model-title">
+                        <span className="stage-model-chevron" aria-hidden="true">
+                          {isExpanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                        </span>
                         <strong>{stage.id}</strong>
-                        <span className="stage-chip">{stage.role}</span>
-                        {stage.edits && (
-                          <span className="stage-chip">{t('loops.stageEditsBadge')}</span>
-                        )}
-                        {stage.verdict_gate && (
-                          <span className="stage-chip">{t('loops.stageGateBadge')}</span>
-                        )}
+                        <span className="stage-model-meta-line">{metaParts.join(' · ')}</span>
                       </div>
                       <div className="stage-model-meta-right">
                         {discoveryBadge && (
@@ -823,105 +878,197 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                             {discoveryBadge.label}
                           </span>
                         )}
-                        <span className="stage-model-hint">
-                          {stage.default_model
-                            ? t('loops.configuredDefaultHint', { model: stage.default_model })
-                            : t('loops.missingDefaultHint')}
-                        </span>
+                        <code className="stage-model-active-summary" title={effectiveSummary}>
+                          {effectiveSummary}
+                        </code>
                       </div>
-                    </div>
+                    </button>
 
-                    <div className="stage-model-controls">
-                      <ThemedSelect
-                        ariaLabel={`${stage.id} CLI`}
-                        testId={`stage-cli-select-${stage.id}`}
-                        value={sel.mode}
-                        options={cliModeOptions}
-                        onOpen={() => {
-                          if (isDiscoverableProvider(sel.mode)) {
-                            void discoverModelsForProvider(sel.mode);
-                          }
-                        }}
-                        onChange={(rawMode) => {
-                          const nextMode = rawMode as StageCliMode;
-                          setStageSelections((prev) => {
-                            const nextPiModel =
-                              nextMode === 'pi' &&
-                              sel.piModel !== CUSTOM_MODEL_OPTION &&
-                              !enabledPiIds.includes(sel.piModel) &&
-                              enabledPiIds.length > 0
-                                ? enabledPiIds[0]
-                                : sel.piModel;
-                            return {
-                              ...prev,
-                              [stage.id]: {
-                                ...sel,
-                                mode: nextMode,
-                                piModel: nextPiModel,
-                                cliModel:
-                                  nextMode === 'claude' ||
-                                  nextMode === 'agy' ||
-                                  nextMode === 'opencode'
-                                    ? ''
-                                    : sel.cliModel,
-                              },
-                            };
-                          });
-                          if (isDiscoverableProvider(nextMode)) {
-                            void discoverModelsForProvider(nextMode);
-                          }
-                        }}
-                      />
-
-                      {sel.mode === 'pi' && (
-                        <>
-                          <div className="stage-model-picker-group">
-                            <ThemedSelect
-                              ariaLabel={`${stage.id} model`}
-                              testId={`stage-model-select-${stage.id}`}
-                              value={isCustomPi ? CUSTOM_MODEL_OPTION : sel.piModel}
-                              options={piSelectOptions}
-                              mono
-                              searchable
-                              searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
-                              emptyLabel={t('loops.dropdownNoMatches')}
-                              onOpen={() => void discoverModelsForProvider('pi')}
-                              onChange={(val) => {
-                                setStageSelections((prev) => ({
+                    {isExpanded && (
+                      <div className="stage-model-body">
+                        <div className="stage-model-controls">
+                          <ThemedSelect
+                            ariaLabel={`${stage.id} CLI`}
+                            testId={`stage-cli-select-${stage.id}`}
+                            value={sel.mode}
+                            options={cliModeOptions}
+                            onOpen={() => {
+                              if (isDiscoverableProvider(sel.mode)) {
+                                void discoverModelsForProvider(sel.mode);
+                              }
+                            }}
+                            onChange={(rawMode) => {
+                              const nextMode = rawMode as StageCliMode;
+                              setStageSelections((prev) => {
+                                const nextPiModel =
+                                  nextMode === 'pi' &&
+                                  sel.piModel !== CUSTOM_MODEL_OPTION &&
+                                  !enabledPiIds.includes(sel.piModel) &&
+                                  enabledPiIds.length > 0
+                                    ? enabledPiIds[0]
+                                    : sel.piModel;
+                                return {
                                   ...prev,
                                   [stage.id]: {
                                     ...sel,
-                                    piModel: val,
-                                    customSpec:
-                                      val === CUSTOM_MODEL_OPTION ? sel.customSpec : val,
+                                    mode: nextMode,
+                                    piModel: nextPiModel,
+                                    cliModel:
+                                      nextMode === 'claude' ||
+                                      nextMode === 'agy' ||
+                                      nextMode === 'opencode'
+                                        ? ''
+                                        : sel.cliModel,
                                   },
-                                }));
-                              }}
-                              footerAction={{
-                                label: t('loops.manageModelsBtn'),
-                                icon: <SlidersIcon size={12} />,
-                                testId: `stage-manage-models-action-${stage.id}`,
-                                onClick: () => setModelsManagerProvider('pi'),
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="btn-icon-xs"
-                              disabled={Boolean(discoveryEntry?.loading)}
-                              onClick={() => void discoverModelsForProvider('pi', true)}
-                              title={t('loops.refreshModelsTooltip')}
-                              aria-label={`${stage.id} ${t('loops.refreshModelsTooltip')}`}
-                            >
-                              <RefreshIcon
-                                size={13}
-                                className={discoveryEntry?.loading ? 'spin' : undefined}
-                              />
-                            </button>
-                          </div>
-                          {isCustomPi && (
+                                };
+                              });
+                              if (isDiscoverableProvider(nextMode)) {
+                                void discoverModelsForProvider(nextMode);
+                              }
+                            }}
+                          />
+
+                          {sel.mode === 'pi' && (
+                            <>
+                              <div className="stage-model-picker-group">
+                                <ThemedSelect
+                                  ariaLabel={`${stage.id} model`}
+                                  testId={`stage-model-select-${stage.id}`}
+                                  value={isCustomPi ? CUSTOM_MODEL_OPTION : sel.piModel}
+                                  options={piSelectOptions}
+                                  mono
+                                  searchable
+                                  searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
+                                  emptyLabel={t('loops.dropdownNoMatches')}
+                                  onOpen={() => void discoverModelsForProvider('pi')}
+                                  onChange={(val) => {
+                                    setStageSelections((prev) => ({
+                                      ...prev,
+                                      [stage.id]: {
+                                        ...sel,
+                                        piModel: val,
+                                        customSpec:
+                                          val === CUSTOM_MODEL_OPTION ? sel.customSpec : val,
+                                      },
+                                    }));
+                                  }}
+                                  footerAction={{
+                                    label: t('loops.manageModelsBtn'),
+                                    icon: <SlidersIcon size={12} />,
+                                    testId: `stage-manage-models-action-${stage.id}`,
+                                    onClick: () => setModelsManagerProvider('pi'),
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn-icon-xs"
+                                  disabled={Boolean(discoveryEntry?.loading)}
+                                  onClick={() => void discoverModelsForProvider('pi', true)}
+                                  title={t('loops.refreshModelsTooltip')}
+                                  aria-label={`${stage.id} ${t('loops.refreshModelsTooltip')}`}
+                                >
+                                  <RefreshIcon
+                                    size={13}
+                                    className={discoveryEntry?.loading ? 'spin' : undefined}
+                                  />
+                                </button>
+                              </div>
+                              {isCustomPi && (
+                                <input
+                                  type="text"
+                                  className="loop-input-sm stage-model-custom-input"
+                                  placeholder={t('loops.customModelPlaceholder')}
+                                  value={sel.customSpec}
+                                  onChange={(e) =>
+                                    setStageSelections((prev) => ({
+                                      ...prev,
+                                      [stage.id]: { ...sel, customSpec: e.target.value },
+                                    }))
+                                  }
+                                />
+                              )}
+                            </>
+                          )}
+
+                          {(sel.mode === 'claude' ||
+                            sel.mode === 'agy' ||
+                            sel.mode === 'opencode') && (
+                            <>
+                              <div className="stage-model-picker-group">
+                                <ThemedSelect
+                                  ariaLabel={`${stage.id} model`}
+                                  testId={`stage-model-select-${stage.id}`}
+                                  value={isCustomCli ? CUSTOM_MODEL_OPTION : sel.cliModel}
+                                  options={cliSelectOptions}
+                                  mono={sel.cliModel !== '' && !isCustomCli}
+                                  searchable
+                                  searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
+                                  emptyLabel={t('loops.dropdownNoMatches')}
+                                  onOpen={() =>
+                                    void discoverModelsForProvider(sel.mode as StageProviderId)
+                                  }
+                                  onChange={(val) => {
+                                    setStageSelections((prev) => ({
+                                      ...prev,
+                                      [stage.id]: {
+                                        ...sel,
+                                        cliModel: val,
+                                        customSpec:
+                                          val === CUSTOM_MODEL_OPTION ? sel.customSpec : val,
+                                      },
+                                    }));
+                                  }}
+                                  footerAction={{
+                                    label: t('loops.manageModelsBtn'),
+                                    icon: <SlidersIcon size={12} />,
+                                    testId: `stage-manage-models-action-${stage.id}`,
+                                    onClick: () =>
+                                      setModelsManagerProvider(sel.mode as StageProviderId),
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn-icon-xs"
+                                  disabled={Boolean(discoveryEntry?.loading)}
+                                  onClick={() =>
+                                    void discoverModelsForProvider(sel.mode as StageProviderId, true)
+                                  }
+                                  title={t('loops.refreshModelsTooltip')}
+                                  aria-label={`${stage.id} ${t('loops.refreshModelsTooltip')}`}
+                                >
+                                  <RefreshIcon
+                                    size={13}
+                                    className={discoveryEntry?.loading ? 'spin' : undefined}
+                                  />
+                                </button>
+                              </div>
+                              {isCustomCli && (
+                                <input
+                                  type="text"
+                                  className="loop-input-sm stage-model-custom-input"
+                                  placeholder={t('loops.optionalModelPlaceholder')}
+                                  value={
+                                    sel.cliModel === CUSTOM_MODEL_OPTION ? sel.customSpec : sel.cliModel
+                                  }
+                                  onChange={(e) =>
+                                    setStageSelections((prev) => ({
+                                      ...prev,
+                                      [stage.id]: {
+                                        ...sel,
+                                        cliModel: CUSTOM_MODEL_OPTION,
+                                        customSpec: e.target.value,
+                                      },
+                                    }))
+                                  }
+                                />
+                              )}
+                            </>
+                          )}
+
+                          {sel.mode === 'custom' && (
                             <input
                               type="text"
-                              className="loop-input-sm stage-model-custom-input"
+                              className="loop-input-sm"
                               placeholder={t('loops.customModelPlaceholder')}
                               value={sel.customSpec}
                               onChange={(e) =>
@@ -932,99 +1079,14 @@ export const LoopCreateModal: React.FC<LoopCreateModalProps> = ({
                               }
                             />
                           )}
-                        </>
-                      )}
-
-                      {(sel.mode === 'claude' ||
-                        sel.mode === 'agy' ||
-                        sel.mode === 'opencode') && (
-                        <>
-                          <div className="stage-model-picker-group">
-                            <ThemedSelect
-                              ariaLabel={`${stage.id} model`}
-                              testId={`stage-model-select-${stage.id}`}
-                              value={isCustomCli ? CUSTOM_MODEL_OPTION : sel.cliModel}
-                              options={cliSelectOptions}
-                              mono={sel.cliModel !== '' && !isCustomCli}
-                              searchable
-                              searchPlaceholder={t('loops.dropdownSearchPlaceholder')}
-                              emptyLabel={t('loops.dropdownNoMatches')}
-                              onOpen={() =>
-                                void discoverModelsForProvider(sel.mode as StageProviderId)
-                              }
-                              onChange={(val) => {
-                                setStageSelections((prev) => ({
-                                  ...prev,
-                                  [stage.id]: {
-                                    ...sel,
-                                    cliModel: val,
-                                    customSpec:
-                                      val === CUSTOM_MODEL_OPTION ? sel.customSpec : val,
-                                  },
-                                }));
-                              }}
-                              footerAction={{
-                                label: t('loops.manageModelsBtn'),
-                                icon: <SlidersIcon size={12} />,
-                                testId: `stage-manage-models-action-${stage.id}`,
-                                onClick: () =>
-                                  setModelsManagerProvider(sel.mode as StageProviderId),
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="btn-icon-xs"
-                              disabled={Boolean(discoveryEntry?.loading)}
-                              onClick={() =>
-                                void discoverModelsForProvider(sel.mode as StageProviderId, true)
-                              }
-                              title={t('loops.refreshModelsTooltip')}
-                              aria-label={`${stage.id} ${t('loops.refreshModelsTooltip')}`}
-                            >
-                              <RefreshIcon
-                                size={13}
-                                className={discoveryEntry?.loading ? 'spin' : undefined}
-                              />
-                            </button>
+                        </div>
+                        {stage.default_model && (
+                          <div className="stage-model-default-note">
+                            {t('loops.configuredDefaultHint', { model: stage.default_model })}
                           </div>
-                          {isCustomCli && (
-                            <input
-                              type="text"
-                              className="loop-input-sm stage-model-custom-input"
-                              placeholder={t('loops.optionalModelPlaceholder')}
-                              value={
-                                sel.cliModel === CUSTOM_MODEL_OPTION ? sel.customSpec : sel.cliModel
-                              }
-                              onChange={(e) =>
-                                setStageSelections((prev) => ({
-                                  ...prev,
-                                  [stage.id]: {
-                                    ...sel,
-                                    cliModel: CUSTOM_MODEL_OPTION,
-                                    customSpec: e.target.value,
-                                  },
-                                }))
-                              }
-                            />
-                          )}
-                        </>
-                      )}
-
-                      {sel.mode === 'custom' && (
-                        <input
-                          type="text"
-                          className="loop-input-sm"
-                          placeholder={t('loops.customModelPlaceholder')}
-                          value={sel.customSpec}
-                          onChange={(e) =>
-                            setStageSelections((prev) => ({
-                              ...prev,
-                              [stage.id]: { ...sel, customSpec: e.target.value },
-                            }))
-                          }
-                        />
-                      )}
-                    </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}

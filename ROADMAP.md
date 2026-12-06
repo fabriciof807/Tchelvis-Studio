@@ -50,7 +50,7 @@
 
 ## Próximos Passos — Coesão, Integração & Polimento de UX
 
-Plano consolidado a partir da auditoria de produto e UX do Studio. Os **Blocos A (Quick Wins)** e **B (Ganhos de Integração)** já foram implementados; o **Bloco C** fica registrado abaixo para execução futura.
+Plano consolidado a partir da auditoria de produto e UX do Studio. Todos os blocos (**A — Quick Wins**, **B — Ganhos de Integração** e **C — Polimento Estrutural**) foram implementados.
 
 ### Bloco A — Quick Wins (Concluído)
 - [x] **A1:** Corrigida abertura de arquivos alterados no `LoopsPanel` (`relPath` + roteamento unificado) e abertura direta do modal `+ New Loop` em 1 clique a partir do drawer esquerdo.
@@ -72,14 +72,11 @@ Plano consolidado a partir da auditoria de produto e UX do Studio. Os **Blocos A
 - [x] **B5 — Notificações toast leves e persistência híbrida da interface:**
   - *Implementado:* Fila discreta de toasts (`ToastViewport`) com ação opcional e `src/lib/uiPersistence.ts` persistindo em `localStorage` preferências globais de layout (drawers, seção ativa, Árvore/Grid, pastas ocultas) e filtros por workspace (Explorer, Kanban, Assets, Playtest).
 
-### Bloco C — Polimento Estrutural (Médio Prazo)
-- [ ] **C1 — Roteamento único de arquivos, ícones e utilitários de árvore:**
-  - *Onde:* `src/panels/mediaUtils.ts`, `src/docking/DockManager.tsx`, `src/App.tsx`, `src/panels/ChatPanel.tsx`, `src/panels/AssetGalleryPanel.tsx`, `src/panels/LoopsPanel.tsx`, `src/panels/KanbanPanel.tsx`, `src/components/CommandPalette.tsx`.
-  - *Objetivo:* Consolidar abertura de arquivos em `openWorkspaceFile(relPath)` na store, unificar `FileKindIcon` em `src/components/Icons.tsx` e reutilizar `flattenProjectFiles` em todos os painéis.
-- [ ] **C2 — Extrair `@mention` compartilhado e padronizar controles de formulário (`ThemedSelect`):**
-  - *Onde:* `src/panels/ChatPanel.tsx`, `src/panels/KanbanPanel.tsx`, `src/components/ThemedSelect.tsx`, `src/components/BranchReviewModal.tsx`, `src/panels/McpBridgesPanel.tsx`, `src/panels/LoopsPanel.tsx`, `src/panels/GameDataPanel.tsx`, `src/panels/PlaytestPreviewPanel.tsx`, `src/components/LoopCreateModal.tsx`.
-  - *Objetivo:* Extrair `useFileMention` + `FileMentionPopover`, migrar `<select>` nativos remanescentes para `ThemedSelect` (removendo classes reaproveitadas como `.welcome-input` no `McpBridgesPanel`) e simplificar hierarquia visual dos estágios no `LoopCreateModal`.
-- [ ] **C3 — Alinhar Explorer Grid / Asset Gallery e modularizar arquivos monolíticos + tokens de tema:**
-  - *Onde:* `src/docking/DockManager.tsx`, `src/panels/AssetGalleryPanel.tsx`, `src/store/workspaceStore.ts`, `src/index.css`.
-  - *Objetivo:* Sincronizar seleção entre Explorer e `AssetGalleryPanel` via `selectedExplorerPath`, extrair `AssetInspectorCard` e subcomponentes de drawer (`ExplorerDrawer`, `LoopsDrawer`, `LensesDrawer`), e substituir cores hex fixas remanescentes em `index.css` por tokens derivados do tema ativo.
+### Bloco C — Polimento Estrutural (Concluído)
+- [x] **C1 — Roteamento único de arquivos, ícones e utilitários de árvore:**
+  - *Implementado:* Ação canônica `openWorkspaceFile(relPath, options?)` na store integrada ao roteador unificado `resolveWorkspaceFileRoute` (`src/lib/workspaceFileRouter.ts` + `resolvePanelForWorkspaceFile`), ícone unificado `FileKindIcon` (`src/components/Icons.tsx`) e reutilização de `flattenProjectFiles` em todos os painéis (`DockManager`, `CommandPalette`, `AssetGalleryPanel`, `LoopsPanel`, `ChatPanel`, `KanbanPanel`, `BranchReviewModal`, `CustomLensPanel` e `App`).
+- [x] **C2 — Extrair `@mention` compartilhado e padronizar controles de formulário (`ThemedSelect`):**
+  - *Implementado:* Hook `useFileMention` (`src/hooks/useFileMention.ts`) + componente `FileMentionPopover` (`src/components/FileMentionPopover.tsx`) compartilhados entre `ChatPanel` e `KanbanPanel`; migração integral de todos os `<select>` nativos do aplicativo para `ThemedSelect`; padronização de inputs com `.studio-input` / `.studio-input-mono`; e cards colapsáveis com resumo por estágio + controle Expandir/Recolher todos no `LoopCreateModal`.
+- [x] **C3 — Alinhar Explorer Grid / Asset Gallery e modularizar arquivos monolíticos + tokens de tema:**
+  - *Implementado:* Seleção bidirecional entre Explorer e `AssetGalleryPanel` via `selectedExplorerPath` com componente compartilhado `AssetInspectorCard` (`compact` e `full`); extração de `ExplorerDrawer`, `LoopsDrawer` e `LensesDrawer` a partir de `DockManager.tsx`; divisão de `workspaceStore.ts` em slices Zustand por domínio (`src/store/slices/*`) preservando 100% da API pública; e migração completa de cores fixas estruturais e semânticas em `src/index.css` e `src/themes/index.ts` para tokens CSS derivados do tema ativo (`--hub-on-accent`, `--hub-code-bg`, `--hub-accent-*`, `--hub-success/warn/danger-*`).
 

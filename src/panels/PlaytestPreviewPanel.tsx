@@ -21,6 +21,7 @@ import {
   SquareIcon,
   TerminalIcon,
 } from '../components/Icons';
+import { ThemedSelect } from '../components/ThemedSelect';
 
 interface HeatConfig {
   maxHeat: number;
@@ -900,23 +901,23 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
           <div className="playtest-branch-bar-left">
             <GitBranchIcon size={13} />
             <span className="playtest-branch-bar-label">{t('git.playtestBranchLabel')}:</span>
-            <select
-              className="loop-input-sm playtest-branch-select"
-              data-testid="playtest-branch-select"
+            <ThemedSelect
+              className="themed-select-sm playtest-branch-select"
+              testId="playtest-branch-select"
+              ariaLabel={t('git.playtestBranchLabel')}
               value={selectedBranch}
-              onChange={(e) => {
-                const next = e.target.value;
+              mono
+              searchable
+              options={localBranches.map((b) => ({
+                value: b.name,
+                label: `${b.name}${b.is_current ? ' *' : ''}`,
+                mono: true,
+              }))}
+              onChange={(next) => {
                 setSelectedBranch(next);
                 updateWorkspaceFilters({ playtestBranch: next });
               }}
-            >
-              {localBranches.map((b) => (
-                <option key={b.name} value={b.name}>
-                  {b.name}
-                  {b.is_current ? ' *' : ''}
-                </option>
-              ))}
-            </select>
+            />
             {previewStatus?.running && previewBranch && (
               <span className="branch-stat-chip running" data-testid="playtest-running-branch-badge">
                 {t('git.runningBranch', { branch: previewBranch })}
@@ -1074,7 +1075,7 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
                 <div className="native-runner-input-row">
                   <input
                     type="text"
-                    className="welcome-input mono-input"
+                    className="studio-input studio-input-mono"
                     value={runCmdDraft}
                     onChange={(e) => setRunCmdDraft(e.target.value)}
                     placeholder={engineProfile.defaultRunCommand}
@@ -1096,7 +1097,7 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
                 <div className="native-runner-input-row">
                   <input
                     type="text"
-                    className="welcome-input mono-input"
+                    className="studio-input studio-input-mono"
                     value={buildCmdDraft}
                     onChange={(e) => setBuildCmdDraft(e.target.value)}
                     placeholder={engineProfile.defaultBuildCommand ?? 'make / cargo build'}

@@ -2,16 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useWorkspaceStore } from '../store/workspaceStore';
 import { useI18n } from '../i18n/useI18n';
 import { THEME_OPTIONS, type ThemeSelection } from '../themes';
-import type { FileTreeNode } from '../types/ipc';
-import {
-  getFileKind,
-  getMediaKind,
-  resolvePanelForWorkspaceFile,
-} from '../panels/mediaUtils';
+import { getFileKind } from '../panels/mediaUtils';
+import { flattenProjectFiles } from '../utils/workspaceMentions';
 import {
   ActivityIcon,
   CodeIcon,
-  FileTextIcon,
+  FileKindIcon,
   FolderIcon,
   GamepadIcon,
   GitBranchIcon,
@@ -40,18 +36,6 @@ interface CommandItem {
   run: () => void;
 }
 
-function flattenFiles(nodes: FileTreeNode[]): FileTreeNode[] {
-  const out: FileTreeNode[] = [];
-  for (const node of nodes) {
-    if (node.is_dir) {
-      out.push(...flattenFiles(node.children ?? []));
-    } else {
-      out.push(node);
-    }
-  }
-  return out;
-}
-
 export interface CommandPaletteProps {
   onOpenSettings?: () => void;
   onStartNewFile?: () => void;
@@ -76,9 +60,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const editorRelativeLineNumbers = useWorkspaceStore((s) => s.editorRelativeLineNumbers);
 
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
+  const openWorkspaceFile = useWorkspaceStore((s) => s.openWorkspaceFile);
   const setExplorerViewMode = useWorkspaceStore((s) => s.setExplorerViewMode);
   const setActiveLeftSection = useWorkspaceStore((s) => s.setActiveLeftSection);
-  const setSelectedExplorerPath = useWorkspaceStore((s) => s.setSelectedExplorerPath);
   const toggleLeft = useWorkspaceStore((s) => s.toggleLeft);
   const toggleRight = useWorkspaceStore((s) => s.toggleRight);
   const openBottomTab = useWorkspaceStore((s) => s.openBottomTab);
@@ -111,7 +95,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const groupThemes = t('cmd.groupThemes');
     const groupBranches = t('cmd.groupGitBranches');
 
-    const flatFiles = flattenFiles(fileTree);
+    const flatFiles = flattenProjectFiles(fileTree);
     const firstJsonFile = flatFiles.find(
       (f) => f.rel_path.toLowerCase().endsWith('.json') && !f.rel_path.startsWith('.')
     );
@@ -295,37 +279,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     const files = flatFiles.map<CommandItem>((file) => {
       const kind = getFileKind(file.rel_path);
-      const isMedia = kind === 'image' || kind === 'model3d';
-      const icon = isMedia ? (
-        <ImageIcon size={14} />
-      ) : kind === 'code' ? (
-        <CodeIcon size={14} />
-      ) : kind === 'data' ? (
-        <SlidersIcon size={14} />
-      ) : (
-        <FileTextIcon size={14} />
-      );
-
       return {
         id: `file-${file.rel_path}`,
         group: groupFiles,
         title: file.name,
         meta: file.rel_path,
         keywords: `${file.name} ${file.rel_path} ${kind}`,
-        icon,
+        icon: <FileKindIcon kind={kind} size={14} />,
         run: () => {
-          setSelectedExplorerPath(file.rel_path);
-          const { openMarkdownInNeovim, nvimAvailability } = useWorkspaceStore.getState();
-          const targetPanel = resolvePanelForWorkspaceFile(file.rel_path, {
-            openMarkdownInNeovim,
-            nvimAvailable: Boolean(nvimAvailability?.available),
-          });
-          if (targetPanel === 'media') {
-            const mediaKind = getMediaKind(file.rel_path) ?? 'image';
-            requestOpenPanel('media', file.name, { relPath: file.rel_path, mediaKind });
-          } else {
-            requestOpenPanel(targetPanel, file.name, { relPath: file.rel_path });
-          }
+          openWorkspaceFile(file.rel_path, { title: file.name });
         },
       };
     });
@@ -379,12 +341,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     editorVimMode,
     editorRelativeLineNumbers,
     requestOpenPanel,
+    openWorkspaceFile,
     openBottomTab,
     toggleRight,
     toggleLeft,
     setActiveLeftSection,
     setExplorerViewMode,
-    setSelectedExplorerPath,
     toggleZenMode,
     toggleEditorVimMode,
     setEditorRelativeLineNumbers,

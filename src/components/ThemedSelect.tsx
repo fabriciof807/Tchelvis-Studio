@@ -19,6 +19,7 @@ export interface ThemedSelectFooterAction {
 }
 
 export interface ThemedSelectProps {
+  id?: string;
   value: string;
   options: ThemedSelectOption[];
   onChange: (value: string) => void;
@@ -44,6 +45,7 @@ interface PopoverCoords {
 }
 
 export const ThemedSelect: React.FC<ThemedSelectProps> = ({
+  id,
   value,
   options,
   onChange,
@@ -353,6 +355,7 @@ export const ThemedSelect: React.FC<ThemedSelectProps> = ({
   return (
     <>
       <button
+        id={id}
         ref={triggerRef}
         type="button"
         role="combobox"

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { ipc, listenEvent, type FsChangedPayload } from '../types/ipc';
 import { useWorkspaceStore } from '../store/workspaceStore';
+import { flattenProjectFiles } from '../utils/workspaceMentions';
 
 export const MAX_LENS_READ_BYTES = 1024 * 1024; // 1 MiB UTF-8 limit
 export const LENS_CSP_META =
@@ -142,18 +143,6 @@ export const CustomLensPanel: React.FC<IDockviewPanelProps<CustomLensPanelParams
   const sandboxedSrcDoc = useMemo(() => (rawHtml ? injectLensCsp(rawHtml) : ''), [rawHtml]);
 
   useEffect(() => {
-    const flattenPaths = () => {
-      const out: string[] = [];
-      const walk = (nodes: typeof fileTree) => {
-        for (const n of nodes) {
-          if (n.is_dir && n.children) walk(n.children);
-          else if (!n.is_dir) out.push(n.rel_path);
-        }
-      };
-      walk(fileTree);
-      return out;
-    };
-
     const handler = createLensMessageHandler(
       () => iframeRef.current?.contentWindow,
       {
@@ -161,7 +150,7 @@ export const CustomLensPanel: React.FC<IDockviewPanelProps<CustomLensPanelParams
           const res = await ipc.readMarkdownFile(relPath);
           return res.content;
         },
-        listFiles: async () => flattenPaths(),
+        listFiles: async () => flattenProjectFiles(fileTree).map((f) => f.rel_path),
       }
     );
 

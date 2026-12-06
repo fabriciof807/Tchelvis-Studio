@@ -15,6 +15,7 @@ import {
   TrashIcon,
 } from '../components/Icons';
 import { CodeEditorSurface } from './CodeEditorPanel';
+import { ThemedSelect } from '../components/ThemedSelect';
 import { useExternalFileSync } from '../hooks/useExternalFileSync';
 import {
   createNewEntryFromSchema,
@@ -131,19 +132,20 @@ const AddFieldInlineForm: React.FC<AddFieldInlineFormProps> = ({
         autoFocus
         required
       />
-      <select
-        className="select-sm"
+      <ThemedSelect
+        className="themed-select-sm"
         value={type}
-        onChange={(e) => handleTypeChange(e.target.value as FieldValueType)}
-        aria-label={t('gamedata.fieldTypeAria')}
-      >
-        <option value="number">{t('gamedata.typeNumber')}</option>
-        <option value="string">{t('gamedata.typeString')}</option>
-        <option value="boolean">{t('gamedata.typeBoolean')}</option>
-        <option value="string_array">{t('gamedata.typeTags')}</option>
-        <option value="object">{t('gamedata.typeObject')}</option>
-        <option value="array">{t('gamedata.typeArray')}</option>
-      </select>
+        onChange={(v) => handleTypeChange(v as FieldValueType)}
+        ariaLabel={t('gamedata.fieldTypeAria')}
+        options={[
+          { value: 'number', label: t('gamedata.typeNumber') },
+          { value: 'string', label: t('gamedata.typeString') },
+          { value: 'boolean', label: t('gamedata.typeBoolean') },
+          { value: 'string_array', label: t('gamedata.typeTags') },
+          { value: 'object', label: t('gamedata.typeObject') },
+          { value: 'array', label: t('gamedata.typeArray') },
+        ]}
+      />
       {type === 'number' && (
         <input
           type="number"
@@ -165,14 +167,16 @@ const AddFieldInlineForm: React.FC<AddFieldInlineFormProps> = ({
         />
       )}
       {type === 'boolean' && (
-        <select
-          className="select-sm"
+        <ThemedSelect
+          className="themed-select-sm"
           value={rawDefault}
-          onChange={(e) => setRawDefault(e.target.value)}
-        >
-          <option value="false">false</option>
-          <option value="true">true</option>
-        </select>
+          onChange={(v) => setRawDefault(v)}
+          ariaLabel={t('gamedata.typeBoolean')}
+          options={[
+            { value: 'false', label: 'false' },
+            { value: 'true', label: 'true' },
+          ]}
+        />
       )}
       {type === 'string_array' && (
         <input
@@ -934,17 +938,13 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     if (col.kind === 'enum' && col.options) {
       const strVal = typeof val === 'string' ? val : col.options[0] ?? '';
       return (
-        <select
-          className="table-inline-input"
+        <ThemedSelect
+          className="themed-select-sm table-inline-select"
           value={strVal}
-          onChange={(e) => handleRowCellChange(originalIndex, col.key, e.target.value)}
-        >
-          {col.options.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
-            </option>
-          ))}
-        </select>
+          onChange={(v) => handleRowCellChange(originalIndex, col.key, v)}
+          ariaLabel={col.key}
+          options={col.options.map((opt) => ({ value: opt, label: opt }))}
+        />
       );
     }
 
@@ -1083,14 +1083,16 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
             autoFocus
             required
           />
-          <select
-            className="select-sm"
+          <ThemedSelect
+            className="themed-select-sm"
             value={newFileKind}
-            onChange={(e) => setNewFileKind(e.target.value as 'collection' | 'config')}
-          >
-            <option value="collection">{t('gamedata.templateCollection')}</option>
-            <option value="config">{t('gamedata.templateConfig')}</option>
-          </select>
+            onChange={(v) => setNewFileKind(v as 'collection' | 'config')}
+            ariaLabel={t('gamedata.newFileBtn')}
+            options={[
+              { value: 'collection', label: t('gamedata.templateCollection') },
+              { value: 'config', label: t('gamedata.templateConfig') },
+            ]}
+          />
           <button type="submit" className="btn-primary-sm">
             {t('gamedata.createFileConfirm')}
           </button>

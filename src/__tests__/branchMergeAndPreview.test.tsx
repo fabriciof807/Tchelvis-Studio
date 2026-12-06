@@ -170,8 +170,8 @@ describe('Branch review, playtest on branch, and merge into main', () => {
       </>
     );
 
-    const select = view.getByTestId('playtest-branch-select') as HTMLSelectElement;
-    expect(select.value).toBe('dash-mission');
+    const select = view.getByTestId('playtest-branch-select');
+    expect(select.getAttribute('data-value')).toBe('dash-mission');
 
     fireEvent.click(view.getByTestId('launch-engine-preview-btn'));
     await waitFor(() => {

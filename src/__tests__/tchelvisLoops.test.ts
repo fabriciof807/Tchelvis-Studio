@@ -961,8 +961,8 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Fechar' }));
 
       // Switch selected run to run-2, then simulate 3s loopRuns refresh
-      const runSelector = screen.getAllByRole('combobox')[0] as HTMLSelectElement;
-      fireEvent.change(runSelector, { target: { value: 'run-2' } });
+      const runSelector = screen.getAllByRole('combobox')[0];
+      pickThemedOption(runSelector, 'run-2');
       expect(screen.getByText('Run Dois')).toBeTruthy();
 
       act(() => {
@@ -1391,6 +1391,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       );
 
       fireEvent.click(screen.getAllByRole('button', { name: /\+ Novo Loop/i })[0]);
+      fireEvent.click(await screen.findByTestId('stage-model-toggle-implement'));
       const implCli = await screen.findByLabelText('implement CLI');
 
       // Switch implement to Pi -> configured tchelvis default model is natively selected (not Custom!)
@@ -1436,6 +1437,7 @@ describe('Tchelvis loop IPC mocks, /loop chat command & LoopsPanel', () => {
       fireEvent.click(implModelAfter);
 
       // Switch review to claude and verify tchelvis default + custom model both appear
+      fireEvent.click(screen.getByTestId('stage-model-toggle-review'));
       const reviewCli = screen.getByLabelText('review CLI');
       pickThemedOption(reviewCli, 'claude');
       const reviewModel = await screen.findByLabelText('review model');
