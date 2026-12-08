@@ -42,6 +42,7 @@ export const App: React.FC = () => {
   const refreshLenses = useWorkspaceStore((s) => s.refreshLenses);
   const refreshKanbanBoard = useWorkspaceStore((s) => s.refreshKanbanBoard);
   const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
+  const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
   const requestOpenPanel = useWorkspaceStore((s) => s.requestOpenPanel);
   const openWorkspaceFile = useWorkspaceStore((s) => s.openWorkspaceFile);
   const hasRunningLoops = useWorkspaceStore((s) =>
@@ -222,7 +223,9 @@ export const App: React.FC = () => {
         refreshKanbanBoard(),
         refreshLoopRuns(),
         refreshLenses(),
-      ]);
+      ]).then(() => {
+        bumpDataVersion();
+      });
     }).then((fn) => {
       if (disposed) fn();
       else unlisteners.push(fn);

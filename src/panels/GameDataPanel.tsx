@@ -9,13 +9,18 @@ import {
   CloseIcon,
   CodeIcon,
   CopyIcon,
+  EyeIcon,
   GamepadIcon,
+  LayersIcon,
   PlusIcon,
   SlidersIcon,
   TrashIcon,
+  UndoIcon,
 } from '../components/Icons';
 import { CodeEditorSurface } from './CodeEditorPanel';
 import { ThemedSelect } from '../components/ThemedSelect';
+import { GameDataBranchBar, type BalanceDiffSummary } from '../components/GameDataBranchBar';
+import { GameDataEntityInspector } from '../components/GameDataEntityInspector';
 import { useExternalFileSync } from '../hooks/useExternalFileSync';
 import {
   createNewEntryFromSchema,
@@ -32,6 +37,14 @@ import {
   type JsonObject,
   type JsonValue,
 } from '../utils/gameDataHelpers';
+import {
+  computeCollectionDiff,
+  computeObjectDiff,
+  formatNumericDelta,
+  formatNumericValue,
+  sliderBoundsForKey,
+  type ObjectDiffResult,
+} from '../utils/balanceDiff';
 
 export interface GameDataPanelParams {
   relPath?: string;
@@ -48,19 +61,6 @@ function collectJsonFiles(nodes: FileTreeNode[]): string[] {
     }
   }
   return out;
-}
-
-function sliderBoundsForKey(key: string, currentVal: number): { min: number; max: number; step: number } {
-  const lower = key.toLowerCase();
-  if (lower.includes('multiplier') || lower.includes('ratio') || lower.includes('scale') || lower.includes('chance') || lower.includes('crit')) {
-    return { min: 0, max: Math.max(3, Math.ceil(Math.abs(currentVal) * 2)), step: 0.05 };
-  }
-  if (lower.includes('cooldown') || lower.includes('duration') || lower.includes('sec')) {
-    return { min: 0.1, max: Math.max(30, Math.ceil(Math.abs(currentVal) * 2)), step: 0.1 };
-  }
-  const minVal = currentVal < 0 ? Math.floor(currentVal * 2) : 0;
-  const maxBase = Math.max(100, Math.ceil(Math.abs(currentVal) * 2.5));
-  return { min: minVal, max: maxBase, step: Number.isInteger(currentVal) ? 1 : 0.1 };
 }
 
 function parseInitialFieldValue(type: FieldValueType, raw: string): JsonValue {
@@ -204,6 +204,8 @@ interface NestedJsonEditorProps {
   depth?: number;
   onChangePath: (path: Array<string | number>, nextVal: JsonValue) => void;
   onDeletePath: (path: Array<string | number>) => void;
+  objectDiff?: ObjectDiffResult | null;
+  baseBranchName?: string;
   t: ReturnType<typeof useI18n>['t'];
 }
 
@@ -213,6 +215,8 @@ const NestedJsonEditor: React.FC<NestedJsonEditorProps> = ({
   depth = 0,
   onChangePath,
   onDeletePath,
+  objectDiff = null,
+  baseBranchName = 'main',
   t,
 }) => {
   const [collapsedKeys, setCollapsedKeys] = useState<Record<string, boolean>>({});
@@ -233,13 +237,37 @@ const NestedJsonEditor: React.FC<NestedJsonEditorProps> = ({
         <div className={depth === 0 ? 'config-tuning-grid' : 'gamedata-nested-grid'}>
           {entries.map(([key, val]) => {
             const childPath = [...path, key];
+            const fDiff = depth === 0 ? objectDiff?.fields[key] : undefined;
+            const isModified = Boolean(fDiff?.changed);
             if (typeof val === 'number') {
-              const bounds = sliderBoundsForKey(key, val);
+              const baseNum = typeof fDiff?.baseValue === 'number' ? fDiff.baseValue : undefined;
+              const bounds = sliderBoundsForKey(key, val, baseNum);
+              const delta = fDiff?.numericDelta ?? null;
               return (
-                <div key={key} className="config-tuning-row">
+                <div key={key} className={`config-tuning-row ${isModified ? 'is-modified' : ''}`}>
                   <div className="config-tuning-head">
-                    <span className="config-tuning-key">{key}</span>
+                    <div className="config-tuning-key-group">
+                      <span className="config-tuning-key">{key}</span>
+                      {isModified && delta !== null && delta !== 0 && (
+                        <span
+                          className={`gamedata-delta-tag tabular-num ${delta > 0 ? 'pos' : 'neg'}`}
+                          title={`${baseBranchName}: ${formatNumericValue(baseNum ?? 0)} → ${formatNumericValue(val)}`}
+                        >
+                          {formatNumericDelta(delta)}
+                        </span>
+                      )}
+                    </div>
                     <div className="gamedata-field-controls">
+                      {isModified && fDiff?.baseValue !== undefined && (
+                        <button
+                          type="button"
+                          className="btn-icon-xs"
+                          title={t('gamedata.revertFieldTooltip', { base: baseBranchName })}
+                          onClick={() => onChangePath(childPath, fDiff.baseValue as JsonValue)}
+                        >
+                          <UndoIcon size={11} />
+                        </button>
+                      )}
                       <input
                         type="number"
                         step={bounds.step}
@@ -266,7 +294,7 @@ const NestedJsonEditor: React.FC<NestedJsonEditorProps> = ({
                     min={bounds.min}
                     max={bounds.max}
                     step={bounds.step}
-                    value={val}
+                    value={Math.min(bounds.max, Math.max(bounds.min, val))}
                     onChange={(e) => onChangePath(childPath, Number(e.target.value))}
                   />
                 </div>
@@ -275,7 +303,7 @@ const NestedJsonEditor: React.FC<NestedJsonEditorProps> = ({
 
             if (typeof val === 'boolean') {
               return (
-                <div key={key} className="config-tuning-row">
+                <div key={key} className={`config-tuning-row ${isModified ? 'is-modified' : ''}`}>
                   <div className="config-tuning-head">
                     <span className="config-tuning-key">{key}</span>
                     <div className="gamedata-field-controls">
@@ -559,8 +587,11 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
 }) => {
   const { t } = useI18n();
   const panelRootRef = useRef<HTMLDivElement | null>(null);
+  const columnsMenuRef = useRef<HTMLDivElement | null>(null);
   const fileTree = useWorkspaceStore((s) => s.fileTree);
   const dataVersion = useWorkspaceStore((s) => s.dataVersion);
+  const gitBranches = useWorkspaceStore((s) => s.gitBranches);
+  const refreshGitBranches = useWorkspaceStore((s) => s.refreshGitBranches);
   const bumpDataVersion = useWorkspaceStore((s) => s.bumpDataVersion);
   const refreshFileTree = useWorkspaceStore((s) => s.refreshFileTree);
   const appendConsoleLog = useWorkspaceStore((s) => s.appendConsoleLog);
@@ -584,18 +615,25 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
   const [viewMode, setViewMode] = useState<'visual' | 'raw'>('visual');
   const [rawText, setRawText] = useState('');
   const [parsedData, setParsedData] = useState<JsonValue | null>(null);
+  const [baseParsedData, setBaseParsedData] = useState<JsonValue | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const savedSha256Ref = useRef<string>('');
 
-  // Dynamic table state
+  // Dynamic table & inspector state
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [selectedOriginalIndex, setSelectedOriginalIndex] = useState<number>(0);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
   const [expandedRowIndices, setExpandedRowIndices] = useState<Record<number, boolean>>({});
   const [addingColumn, setAddingColumn] = useState(false);
+  const [sortKey, setSortKey] = useState<string | null>(null);
+  const [sortDir, setSortDir] = useState<'asc' | 'desc' | null>(null);
+  const [showIdColumn, setShowIdColumn] = useState(false);
+  const [hiddenColumns, setHiddenColumns] = useState<Record<string, boolean>>({});
+  const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
 
   // Create new JSON file inline state
   const [creatingFile, setCreatingFile] = useState(false);
@@ -608,10 +646,33 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     }
   }, [paramPath, activePath]);
 
+  useEffect(() => {
+    if (!columnsMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (columnsMenuRef.current && !columnsMenuRef.current.contains(ev.target as Node)) {
+        setColumnsMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [columnsMenuOpen]);
+
   const displayedJsonFiles = useMemo(() => {
     if (!activePath || jsonFiles.includes(activePath)) return jsonFiles;
     return [activePath, ...jsonFiles];
   }, [jsonFiles, activePath]);
+
+  const baseBranchName = useMemo(() => {
+    const locals = (gitBranches?.branches ?? []).filter((b) => !b.is_remote);
+    if (locals.some((b) => b.name === 'main')) return 'main';
+    if (locals.some((b) => b.name === 'master')) return 'master';
+    return 'main';
+  }, [gitBranches]);
+
+  const currentBranch = gitBranches?.current_branch ?? null;
+  const isComparingBranch = Boolean(
+    gitBranches?.is_git_repo && currentBranch && currentBranch !== baseBranchName
+  );
 
   const loadFile = useCallback(
     async (path: string) => {
@@ -637,6 +698,35 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     [markDirty]
   );
 
+  // Load baseline file from main/master whenever on an experimental branch
+  useEffect(() => {
+    if (!isComparingBranch) {
+      setBaseParsedData(null);
+      return;
+    }
+    let cancelled = false;
+    void ipc
+      .gitReadFileAtRef(baseBranchName, activePath)
+      .then((raw) => {
+        if (cancelled) return;
+        if (!raw) {
+          setBaseParsedData(null);
+          return;
+        }
+        try {
+          setBaseParsedData(JSON.parse(raw) as JsonValue);
+        } catch {
+          setBaseParsedData(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setBaseParsedData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isComparingBranch, baseBranchName, activePath, currentBranch, dataVersion]);
+
   const { externalConflict, clearConflict } = useExternalFileSync({
     relPath: activePath,
     enabled: viewMode === 'visual',
@@ -660,7 +750,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     [activePath, markDirty]
   );
 
-  const handleSave = useCallback(async () => {
+  const handleSave = useCallback(async (): Promise<boolean> => {
     setSaving(true);
     try {
       let textToSave = rawText;
@@ -680,20 +770,43 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
       markDirty(activePath, false);
       clearConflict();
       bumpDataVersion();
+      void refreshGitBranches().catch(() => {});
       appendConsoleLog('success', 'data', t('gamedata.logSaved', { path: activePath }));
       pushToast({
         kind: 'success',
         title: t('toast.savedFile', { path: activePath }),
         durationMs: 2200,
       });
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setParseError(msg);
       appendConsoleLog('error', 'data', t('gamedata.logSaveError', { path: activePath }), msg);
+      return false;
     } finally {
       setSaving(false);
     }
-  }, [activePath, rawText, parsedData, viewMode, markDirty, clearConflict, bumpDataVersion, appendConsoleLog, pushToast, t]);
+  }, [
+    activePath,
+    rawText,
+    parsedData,
+    viewMode,
+    markDirty,
+    clearConflict,
+    bumpDataVersion,
+    refreshGitBranches,
+    appendConsoleLog,
+    pushToast,
+    t,
+  ]);
+
+  const handleTestInGame = useCallback(async () => {
+    if (dirty) {
+      const savedOk = await handleSave();
+      if (!savedOk) return;
+    }
+    requestOpenPanel('preview', t('playtest.tabTitle'), {});
+  }, [dirty, handleSave, requestOpenPanel, t]);
 
   const handleSwitchViewMode = useCallback(
     async (nextMode: 'visual' | 'raw') => {
@@ -739,6 +852,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     try {
       await ipc.writeMarkdownFile(targetPath, JSON.stringify(initialContent, null, 2));
       await refreshFileTree();
+      void refreshGitBranches().catch(() => {});
       bumpDataVersion();
       setCreatingFile(false);
       setNewFileName('');
@@ -757,7 +871,74 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
 
   const columns = useMemo<InferredColumn[]>(() => inferCollectionColumns(rows), [rows]);
 
-  // Dynamic categorical filter column (prefers role, type, category, rarity if present with 2..8 distinct values)
+  const primaryIdentityKey = useMemo(() => {
+    const found = columns.find((c) => c.key === 'name' || c.key === 'title');
+    return found?.key ?? columns[0]?.key ?? null;
+  }, [columns]);
+
+  const hasConsolidatedId = useMemo(
+    () =>
+      Boolean(
+        primaryIdentityKey &&
+          primaryIdentityKey !== 'id' &&
+          columns.some((c) => c.key === 'id') &&
+          !showIdColumn
+      ),
+    [primaryIdentityKey, columns, showIdColumn]
+  );
+
+  const visibleColumns = useMemo(
+    () =>
+      columns.filter((col) => {
+        if (col.key === primaryIdentityKey) return true;
+        if (col.key === 'id' && hasConsolidatedId) return false;
+        return !hiddenColumns[col.key];
+      }),
+    [columns, primaryIdentityKey, hasConsolidatedId, hiddenColumns]
+  );
+
+  // Clamp selectedOriginalIndex when rows shrink
+  useEffect(() => {
+    if (rows.length === 0) {
+      setSelectedOriginalIndex(0);
+    } else if (selectedOriginalIndex >= rows.length) {
+      setSelectedOriginalIndex(rows.length - 1);
+    }
+  }, [rows.length, selectedOriginalIndex]);
+
+  const collectionDiff = useMemo(() => {
+    if (!isComparingBranch || !isCollection || !isObjectArray(baseParsedData)) return null;
+    return computeCollectionDiff(rows, baseParsedData as JsonObject[]);
+  }, [isComparingBranch, isCollection, baseParsedData, rows]);
+
+  const isPlainConfigObject = isPlainObject(parsedData);
+
+  const objectDiff = useMemo(() => {
+    if (!isComparingBranch || !isPlainConfigObject || !isPlainObject(parsedData) || !isPlainObject(baseParsedData)) {
+      return null;
+    }
+    return computeObjectDiff(parsedData, baseParsedData);
+  }, [isComparingBranch, isPlainConfigObject, parsedData, baseParsedData]);
+
+  const diffSummary = useMemo<BalanceDiffSummary | null>(() => {
+    if (collectionDiff) {
+      return {
+        changedRowsCount: collectionDiff.changedRowsCount,
+        addedRowsCount: collectionDiff.addedRowsCount,
+        changedCellsCount: collectionDiff.changedCellsCount,
+      };
+    }
+    if (objectDiff) {
+      return {
+        changedRowsCount: objectDiff.changedFieldsCount > 0 ? 1 : 0,
+        addedRowsCount: 0,
+        changedCellsCount: objectDiff.changedFieldsCount,
+      };
+    }
+    return null;
+  }, [collectionDiff, objectDiff]);
+
+  // Dynamic categorical filter column (prefers role, category, type, rarity if present with 2..8 distinct values)
   const filterDimension = useMemo(() => {
     const preferred = ['role', 'category', 'type', 'rarity'];
     for (const candidateKey of preferred) {
@@ -774,9 +955,9 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     return null;
   }, [columns, rows]);
 
-  const filteredRows = useMemo(() => {
+  const filteredAndSortedRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return rows
+    const filtered = rows
       .map((item, originalIndex) => ({ item, originalIndex }))
       .filter(({ item }) => {
         if (
@@ -789,12 +970,64 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
         if (!q) return true;
         return JSON.stringify(item).toLowerCase().includes(q);
       });
-  }, [rows, search, filterDimension, categoryFilter]);
+
+    if (!sortKey || !sortDir) return filtered;
+
+    return [...filtered].sort((a, b) => {
+      const av = a.item[sortKey];
+      const bv = b.item[sortKey];
+      if (av === bv) return a.originalIndex - b.originalIndex;
+      if (av === undefined || av === null) return 1;
+      if (bv === undefined || bv === null) return -1;
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return sortDir === 'asc' ? av - bv : bv - av;
+      }
+      const as = String(av).toLowerCase();
+      const bs = String(bv).toLowerCase();
+      return sortDir === 'asc' ? as.localeCompare(bs) : bs.localeCompare(as);
+    });
+  }, [rows, search, filterDimension, categoryFilter, sortKey, sortDir]);
+
+  const handleToggleSort = (colKey: string) => {
+    if (sortKey !== colKey) {
+      setSortKey(colKey);
+      setSortDir('asc');
+    } else if (sortDir === 'asc') {
+      setSortDir('desc');
+    } else {
+      setSortKey(null);
+      setSortDir(null);
+    }
+  };
 
   const handleRowCellChange = (originalIndex: number, key: string, value: JsonValue) => {
     const next = rows.map((row, idx) =>
       idx === originalIndex ? { ...row, [key]: value } : row
     );
+    commitParsed(next);
+  };
+
+  const handleRevertFieldToBase = (
+    originalIndex: number,
+    key: string,
+    baseValue: JsonValue | undefined
+  ) => {
+    const next = rows.map((row, idx) => {
+      if (idx !== originalIndex) return row;
+      const copy: JsonObject = { ...row };
+      if (baseValue === undefined) {
+        delete copy[key];
+      } else {
+        copy[key] = JSON.parse(JSON.stringify(baseValue)) as JsonValue;
+      }
+      return copy;
+    });
+    commitParsed(next);
+  };
+
+  const handleRevertEntityToBase = (originalIndex: number, baseRow: JsonObject) => {
+    const cloned = JSON.parse(JSON.stringify(baseRow)) as JsonObject;
+    const next = rows.map((row, idx) => (idx === originalIndex ? cloned : row));
     commitParsed(next);
   };
 
@@ -843,7 +1076,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
       t('gamedata.newEntityDefault', { n: count })
     );
     commitParsed([...rows, newItem]);
-    setSelectedIdx(filteredRows.length);
+    setSelectedOriginalIndex(rows.length);
   };
 
   const handleDuplicateEntry = (originalIndex: number) => {
@@ -855,11 +1088,13 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     const next = [...rows];
     next.splice(originalIndex + 1, 0, copy);
     commitParsed(next);
+    setSelectedOriginalIndex(originalIndex + 1);
   };
 
   const handleDeleteEntry = (originalIndex: number) => {
     const next = rows.filter((_, idx) => idx !== originalIndex);
     commitParsed(next);
+    setSelectedOriginalIndex((prev) => Math.max(0, Math.min(prev, next.length - 1)));
   };
 
   const handlePathChange = useCallback(
@@ -885,12 +1120,73 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     }));
   };
 
-  const isPlainConfigObject = isPlainObject(parsedData);
+  const selectedRow = rows[selectedOriginalIndex] ?? null;
+  const selectedRowDiff = collectionDiff?.rowsByIndex[selectedOriginalIndex] ?? null;
+
+  const getColumnWidthClass = (col: InferredColumn): string => {
+    if (col.key === primaryIdentityKey) return 'gamedata-col-identity gamedata-sticky-col';
+    if (col.key === 'id') return 'gamedata-col-id';
+    if (col.kind === 'number') return 'num gamedata-col-num';
+    if (col.kind === 'boolean') return 'gamedata-col-bool';
+    if (col.kind === 'enum' || col.key === 'category' || col.key === 'role' || col.key === 'type') {
+      return 'gamedata-col-category';
+    }
+    if (col.kind === 'complex') return 'gamedata-col-complex';
+    return 'gamedata-col-text';
+  };
 
   const renderCell = (item: JsonObject, originalIndex: number, col: InferredColumn) => {
     const val = item[col.key];
+    const rowDiff = collectionDiff?.rowsByIndex[originalIndex];
+    const fieldDiff = rowDiff?.fields[col.key];
+    const isCellModified = Boolean(fieldDiff?.changed && rowDiff?.status === 'modified');
 
-    if (col.kind === 'complex' || (val !== undefined && val !== null && (isPlainObject(val) || (Array.isArray(val) && !isStringArray(val))))) {
+    if (col.key === primaryIdentityKey) {
+      const idVal = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : null;
+      const isRowAdded = rowDiff?.status === 'added';
+      const isRowModified = rowDiff?.status === 'modified';
+      return (
+        <div className="gamedata-identity-cell">
+          <div className="gamedata-identity-main">
+            <input
+              type="text"
+              className="table-inline-input gamedata-identity-input"
+              aria-label={col.key}
+              value={val === undefined || val === null ? '' : String(val)}
+              onChange={(e) => handleRowCellChange(originalIndex, col.key, e.target.value)}
+            />
+            {isRowAdded && (
+              <span className="gamedata-row-status-text added">
+                {t('gamedata.rowAddedShort')}
+              </span>
+            )}
+            {isRowModified && (
+              <span
+                className="gamedata-row-status-text modified tabular-num"
+                title={t('gamedata.inspectorChangedFields', {
+                  count: rowDiff?.changedFieldCount ?? 0,
+                  base: baseBranchName,
+                })}
+              >
+                Δ{rowDiff?.changedFieldCount}
+              </span>
+            )}
+          </div>
+          {hasConsolidatedId && idVal && (
+            <span className="gamedata-identity-subid" title={`id: ${idVal}`}>
+              {idVal}
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    if (
+      col.kind === 'complex' ||
+      (val !== undefined &&
+        val !== null &&
+        (isPlainObject(val) || (Array.isArray(val) && !isStringArray(val))))
+    ) {
       const expanded = Boolean(expandedRowIndices[originalIndex]);
       return (
         <button
@@ -921,17 +1217,38 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
 
     if (col.kind === 'number' || typeof val === 'number') {
       const numVal = typeof val === 'number' ? val : Number(val ?? 0);
+      const safeNum = Number.isNaN(numVal) ? 0 : numVal;
+      const delta = isCellModified ? fieldDiff?.numericDelta ?? null : null;
+      const baseNum = typeof fieldDiff?.baseValue === 'number' ? fieldDiff.baseValue : null;
       return (
-        <input
-          type="number"
-          step="any"
-          className="table-inline-input num tabular-num"
-          value={Number.isNaN(numVal) ? 0 : numVal}
-          onChange={(e) => {
-            const parsed = Number(e.target.value);
-            handleRowCellChange(originalIndex, col.key, Number.isNaN(parsed) ? 0 : parsed);
-          }}
-        />
+        <div
+          className="gamedata-num-cell-inner"
+          title={
+            isCellModified && baseNum !== null
+              ? `${baseBranchName}: ${formatNumericValue(baseNum)} → ${formatNumericValue(safeNum)}`
+              : undefined
+          }
+        >
+          <input
+            type="number"
+            step="any"
+            aria-label={`${typeof item.name === 'string' ? item.name : originalIndex} ${col.key}`}
+            className="table-inline-input num tabular-num gamedata-clean-num-input"
+            value={safeNum}
+            onChange={(e) => {
+              const parsed = Number(e.target.value);
+              handleRowCellChange(originalIndex, col.key, Number.isNaN(parsed) ? 0 : parsed);
+            }}
+          />
+          {delta !== null && delta !== 0 && (
+            <span
+              className={`gamedata-cell-delta tabular-num ${delta > 0 ? 'pos' : 'neg'}`}
+              data-testid={`gamedata-cell-delta-${originalIndex}-${col.key}`}
+            >
+              {formatNumericDelta(delta)}
+            </span>
+          )}
+        </div>
       );
     }
 
@@ -973,7 +1290,12 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
     return (
       <input
         type="text"
-        className="table-inline-input"
+        className={`table-inline-input ${col.key === 'id' ? 'gamedata-mono-input' : ''}`}
+        title={
+          isCellModified && fieldDiff?.baseValue !== undefined
+            ? `${baseBranchName}: ${String(fieldDiff.baseValue)}`
+            : undefined
+        }
         value={val === undefined || val === null ? '' : String(val)}
         onChange={(e) => handleRowCellChange(originalIndex, col.key, e.target.value)}
       />
@@ -985,7 +1307,11 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
       <div className="panel-toolbar">
         <div className="panel-toolbar-left">
           <SlidersIcon size={14} />
-          <div className="explorer-mode-tabs gamedata-file-tabs" role="tablist" aria-label={t('gamedata.jsonFilesAria')}>
+          <div
+            className="explorer-mode-tabs gamedata-file-tabs"
+            role="tablist"
+            aria-label={t('gamedata.jsonFilesAria')}
+          >
             {displayedJsonFiles.map((file) => {
               const short = file.split('/').pop() ?? file;
               return (
@@ -1037,7 +1363,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
           <button
             type="button"
             className="btn-ghost-sm inline-icon-btn"
-            onClick={() => requestOpenPanel('preview', t('playtest.tabTitle'), {})}
+            onClick={() => void handleTestInGame()}
             title={t('gamedata.testTooltip')}
           >
             <GamepadIcon size={13} />
@@ -1059,6 +1385,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
             <button
               type="button"
               className="btn-primary-sm"
+              data-testid="gamedata-save-btn"
               onClick={() => void handleSave()}
               disabled={saving || !dirty}
             >
@@ -1067,6 +1394,19 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
           )}
         </div>
       </div>
+
+      <GameDataBranchBar
+        activePath={activePath}
+        dirty={dirty}
+        baseBranchName={baseBranchName}
+        diffSummary={diffSummary}
+        onSaveBeforeAction={handleSave}
+        onResetDirtyAfterDiscard={() => {
+          setDirty(false);
+          markDirty(activePath, false);
+        }}
+        onTestInGame={handleTestInGame}
+      />
 
       {creatingFile && (
         <form
@@ -1116,11 +1456,7 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
             >
               {t('md.reloadFromDisk')}
             </button>
-            <button
-              type="button"
-              className="btn-ghost-sm"
-              onClick={clearConflict}
-            >
+            <button type="button" className="btn-ghost-sm" onClick={clearConflict}>
               {t('md.keepBuffer')}
             </button>
           </div>
@@ -1129,7 +1465,11 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
 
       {parseError && <div className="banner-error">{parseError}</div>}
 
-      <div className={`gamedata-body ${viewMode === 'raw' ? 'gamedata-body-raw' : ''}`}>
+      <div
+        className={`gamedata-body ${viewMode === 'raw' ? 'gamedata-body-raw' : ''} ${
+          viewMode === 'visual' && isCollection ? 'gamedata-body-collection' : ''
+        }`}
+      >
         {loading ? (
           <div className="panel-loading">{t('gamedata.loading')}</div>
         ) : viewMode === 'raw' ? (
@@ -1152,12 +1492,11 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
           />
         ) : isCollection ? (
           <>
-            <div className="assets-filter-strip">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="assets-filter-strip gamedata-collection-controls">
+              <div className="gamedata-controls-group">
                 <input
                   type="text"
-                  className="explorer-search-input"
-                  style={{ width: 220 }}
+                  className="explorer-search-input gamedata-search-input"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={t('gamedata.filterPlaceholder')}
@@ -1178,10 +1517,66 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
                 )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span className="muted-text tabular-num" style={{ fontSize: 12 }}>
-                  {t('gamedata.countOf', { shown: filteredRows.length, total: rows.length })}
+              <div className="gamedata-controls-group">
+                <span className="muted-text tabular-num gamedata-count-label">
+                  {t('gamedata.countOf', {
+                    shown: filteredAndSortedRows.length,
+                    total: rows.length,
+                  })}
                 </span>
+
+                <div ref={columnsMenuRef} className="gamedata-col-menu-wrap">
+                  <button
+                    type="button"
+                    className={`btn-ghost-sm inline-icon-btn ${columnsMenuOpen ? 'active' : ''}`}
+                    data-testid="gamedata-columns-btn"
+                    onClick={() => setColumnsMenuOpen((prev) => !prev)}
+                    title={t('gamedata.columnsTooltip')}
+                  >
+                    <EyeIcon size={12} />
+                    <span>{t('gamedata.columnsBtn')}</span>
+                  </button>
+                  {columnsMenuOpen && (
+                    <div className="gamedata-columns-popover" role="dialog" aria-label={t('gamedata.columnsBtn')}>
+                      {columns.map((col) => {
+                        if (col.key === primaryIdentityKey) return null;
+                        const isIdCol = col.key === 'id' && primaryIdentityKey !== 'id';
+                        const isVisible = isIdCol ? showIdColumn : !hiddenColumns[col.key];
+                        return (
+                          <label key={col.key} className="gamedata-col-toggle-item">
+                            <input
+                              type="checkbox"
+                              checked={isVisible}
+                              onChange={() => {
+                                if (isIdCol) {
+                                  setShowIdColumn((prev) => !prev);
+                                } else {
+                                  setHiddenColumns((prev) => ({
+                                    ...prev,
+                                    [col.key]: !prev[col.key],
+                                  }));
+                                }
+                              }}
+                            />
+                            <span className="gamedata-col-toggle-name">{col.key}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className={`btn-ghost-sm inline-icon-btn ${inspectorOpen ? 'active' : ''}`}
+                  data-testid="gamedata-toggle-inspector-btn"
+                  onClick={() => setInspectorOpen((prev) => !prev)}
+                  title={t('gamedata.toggleInspectorTooltip')}
+                >
+                  <LayersIcon size={12} />
+                  <span>{t('gamedata.inspectorBtn')}</span>
+                </button>
+
                 <button
                   type="button"
                   className="btn-ghost-sm inline-icon-btn"
@@ -1218,125 +1613,215 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
             {rows.length === 0 ? (
               <div className="gamedata-empty-state">
                 <p className="muted-text">{t('gamedata.emptyCollectionHint')}</p>
-                <button type="button" className="btn-primary-sm inline-icon-btn" onClick={handleAddEntry}>
+                <button
+                  type="button"
+                  className="btn-primary-sm inline-icon-btn"
+                  onClick={handleAddEntry}
+                >
                   <PlusIcon size={13} />
                   <span>{t('gamedata.newEntity')}</span>
                 </button>
               </div>
             ) : (
-              <div className="gamedata-table-wrap">
-                <table className="gamedata-table" data-testid="gamedata-dynamic-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 28 }} aria-label="Expand" />
-                      {columns.map((col) => (
-                        <th key={col.key} className={col.kind === 'number' ? 'num' : undefined}>
-                          <div className={`gamedata-th-inner ${col.kind === 'number' ? 'num' : ''}`}>
-                            <span>{col.key}</span>
-                            {!col.isCoreIdentity && (
-                              <button
-                                type="button"
-                                className="gamedata-col-remove-btn"
-                                title={t('gamedata.removeFieldTooltip', { key: col.key })}
-                                aria-label={t('gamedata.removeFieldTooltip', { key: col.key })}
-                                onClick={() => handleRemoveCollectionColumn(col.key)}
-                              >
-                                <CloseIcon size={10} />
-                              </button>
-                            )}
-                          </div>
-                        </th>
-                      ))}
-                      <th style={{ width: 76 }} />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredRows.map(({ item, originalIndex }, rowIdx) => {
-                      const isExpanded = Boolean(expandedRowIndices[originalIndex]);
-                      const rowKey =
-                        typeof item.id === 'string' && item.id
-                          ? `${item.id}-${originalIndex}`
-                          : `row-${originalIndex}`;
-                      return (
-                        <React.Fragment key={rowKey}>
-                          <tr
-                            className={rowIdx === selectedIdx ? 'selected' : ''}
-                            onClick={() => setSelectedIdx(rowIdx)}
-                          >
-                            <td>
-                              <button
-                                type="button"
-                                className="btn-icon-xs"
-                                aria-expanded={isExpanded}
-                                title={t('gamedata.expandNestedTooltip')}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleRowExpanded(originalIndex);
-                                }}
-                              >
-                                {isExpanded ? (
-                                  <ChevronDownIcon size={12} />
-                                ) : (
-                                  <ChevronRightIcon size={12} />
-                                )}
-                              </button>
-                            </td>
-                            {columns.map((col) => (
-                              <td
-                                key={col.key}
-                                className={col.kind === 'number' ? 'num' : undefined}
-                              >
-                                {renderCell(item, originalIndex, col)}
-                              </td>
-                            ))}
-                            <td>
-                              <div style={{ display: 'flex', gap: 2, justifyContent: 'flex-end' }}>
-                                <button
-                                  type="button"
-                                  className="btn-icon-xs"
-                                  title={t('gamedata.duplicateTooltip')}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDuplicateEntry(originalIndex);
-                                  }}
-                                >
-                                  <CopyIcon size={12} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn-icon-xs"
-                                  title={t('gamedata.deleteTooltip')}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDeleteEntry(originalIndex);
-                                  }}
-                                >
-                                  <TrashIcon size={12} />
-                                </button>
-                              </div>
-                            </td>
+              <div className={`gamedata-split-layout ${inspectorOpen && selectedRow ? 'has-inspector' : ''}`}>
+                <div className="gamedata-table-pane">
+                  {filteredAndSortedRows.length === 0 ? (
+                    <div className="gamedata-empty-state">
+                      <p className="muted-text">{t('gamedata.noMatchingEntities')}</p>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        onClick={() => {
+                          setSearch('');
+                          setCategoryFilter('all');
+                        }}
+                      >
+                        {t('gamedata.clearFilters')}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="gamedata-table-wrap">
+                      <table className="gamedata-table" data-testid="gamedata-dynamic-table">
+                        <thead>
+                          <tr>
+                            <th className="gamedata-col-expand gamedata-sticky-expand" aria-label="Expand" />
+                            {visibleColumns.map((col) => {
+                              const isSorted = sortKey === col.key && sortDir !== null;
+                              return (
+                                <th key={col.key} className={getColumnWidthClass(col)}>
+                                  <div className={`gamedata-th-inner ${col.kind === 'number' ? 'num' : ''}`}>
+                                    <button
+                                      type="button"
+                                      className={`gamedata-th-sort-btn ${isSorted ? 'sorted' : ''}`}
+                                      onClick={() => handleToggleSort(col.key)}
+                                      title={t('gamedata.sortColumnTooltip', { key: col.key })}
+                                    >
+                                      <span>{col.key}</span>
+                                      {isSorted && (
+                                        <span className="gamedata-sort-arrow" aria-hidden="true">
+                                          {sortDir === 'asc' ? '↑' : '↓'}
+                                        </span>
+                                      )}
+                                    </button>
+                                    {!col.isCoreIdentity && (
+                                      <button
+                                        type="button"
+                                        className="gamedata-col-remove-btn"
+                                        title={t('gamedata.removeFieldTooltip', { key: col.key })}
+                                        aria-label={t('gamedata.removeFieldTooltip', { key: col.key })}
+                                        onClick={() => handleRemoveCollectionColumn(col.key)}
+                                      >
+                                        <CloseIcon size={10} />
+                                      </button>
+                                    )}
+                                  </div>
+                                </th>
+                              );
+                            })}
+                            <th className="gamedata-col-actions" aria-label="Actions" />
                           </tr>
-                          {isExpanded && (
-                            <tr className="gamedata-expanded-row">
-                              <td colSpan={columns.length + 2}>
-                                <div className="gamedata-expanded-drawer" data-testid={`gamedata-row-drawer-${originalIndex}`}>
-                                  <NestedJsonEditor
-                                    value={item}
-                                    path={[originalIndex]}
-                                    depth={1}
-                                    onChangePath={handlePathChange}
-                                    onDeletePath={handlePathDelete}
-                                    t={t}
-                                  />
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </React.Fragment>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                        </thead>
+                        <tbody>
+                          {filteredAndSortedRows.map(({ item, originalIndex }) => {
+                            const isExpanded = Boolean(expandedRowIndices[originalIndex]);
+                            const isSelected = originalIndex === selectedOriginalIndex;
+                            const rowDiff = collectionDiff?.rowsByIndex[originalIndex];
+                            const rowDiffClass =
+                              rowDiff?.status === 'added'
+                                ? 'gamedata-row-added'
+                                : rowDiff?.status === 'modified'
+                                  ? 'gamedata-row-modified'
+                                  : '';
+                            const rowKey =
+                              typeof item.id === 'string' && item.id
+                                ? `${item.id}-${originalIndex}`
+                                : `row-${originalIndex}`;
+                            return (
+                              <React.Fragment key={rowKey}>
+                                <tr
+                                  className={`${isSelected ? 'selected' : ''} ${rowDiffClass}`}
+                                  onClick={() => setSelectedOriginalIndex(originalIndex)}
+                                >
+                                  <td className="gamedata-col-expand gamedata-sticky-expand">
+                                    <button
+                                      type="button"
+                                      className="btn-icon-xs"
+                                      aria-expanded={isExpanded}
+                                      title={t('gamedata.expandNestedTooltip')}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        toggleRowExpanded(originalIndex);
+                                      }}
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronDownIcon size={12} />
+                                      ) : (
+                                        <ChevronRightIcon size={12} />
+                                      )}
+                                    </button>
+                                  </td>
+                                  {visibleColumns.map((col) => {
+                                    const fDiff = rowDiff?.fields[col.key];
+                                    const isModifiedCell = Boolean(
+                                      fDiff?.changed && rowDiff?.status === 'modified'
+                                    );
+                                    const deltaDirClass =
+                                      isModifiedCell && fDiff?.numericDelta
+                                        ? fDiff.numericDelta > 0
+                                          ? 'delta-pos'
+                                          : 'delta-neg'
+                                        : '';
+                                    return (
+                                      <td
+                                        key={col.key}
+                                        className={`${getColumnWidthClass(col)} ${
+                                          isModifiedCell ? 'gamedata-cell-changed' : ''
+                                        } ${deltaDirClass}`}
+                                      >
+                                        {renderCell(item, originalIndex, col)}
+                                      </td>
+                                    );
+                                  })}
+                                  <td className="gamedata-col-actions">
+                                    <div className="gamedata-row-actions">
+                                      <button
+                                        type="button"
+                                        className="btn-icon-xs"
+                                        title={t('gamedata.duplicateTooltip')}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleDuplicateEntry(originalIndex);
+                                        }}
+                                      >
+                                        <CopyIcon size={12} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn-icon-xs"
+                                        title={t('gamedata.deleteTooltip')}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleDeleteEntry(originalIndex);
+                                        }}
+                                      >
+                                        <TrashIcon size={12} />
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr className="gamedata-expanded-row">
+                                    <td colSpan={visibleColumns.length + 2}>
+                                      <div
+                                        className="gamedata-expanded-drawer"
+                                        data-testid={`gamedata-row-drawer-${originalIndex}`}
+                                      >
+                                        <NestedJsonEditor
+                                          value={item}
+                                          path={[originalIndex]}
+                                          depth={1}
+                                          onChangePath={handlePathChange}
+                                          onDeletePath={handlePathDelete}
+                                          t={t}
+                                        />
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {inspectorOpen && selectedRow && (
+                  <GameDataEntityInspector
+                    row={selectedRow}
+                    originalIndex={selectedOriginalIndex}
+                    columns={columns}
+                    rowDiff={selectedRowDiff}
+                    baseBranchName={baseBranchName}
+                    onChangeField={handleRowCellChange}
+                    onRevertFieldToBase={handleRevertFieldToBase}
+                    onRevertEntityToBase={handleRevertEntityToBase}
+                    onDuplicate={handleDuplicateEntry}
+                    onDelete={handleDeleteEntry}
+                    onClose={() => setInspectorOpen(false)}
+                    renderNestedValue={(key, value) => (
+                      <NestedJsonEditor
+                        value={value}
+                        path={[selectedOriginalIndex, key]}
+                        depth={2}
+                        onChangePath={handlePathChange}
+                        onDeletePath={handlePathDelete}
+                        t={t}
+                      />
+                    )}
+                  />
+                )}
               </div>
             )}
           </>
@@ -1357,6 +1842,8 @@ export const GameDataPanel: React.FC<IDockviewPanelProps<GameDataPanelParams>> =
               value={parsedData}
               path={[]}
               depth={0}
+              objectDiff={objectDiff}
+              baseBranchName={baseBranchName}
               onChangePath={handlePathChange}
               onDeletePath={handlePathDelete}
               t={t}

@@ -1186,6 +1186,23 @@ pub fn cmd_git_delete_branch(
     git_ops::delete_clean_branch(&root, &branch_name, &state.default_branch())
 }
 
+pub fn cmd_git_read_file_at_ref(
+    state: &AppStateInner,
+    git_ref: String,
+    rel_path: String,
+) -> Result<Option<String>, String> {
+    let root = state.active_root()?;
+    git_ops::read_file_at_ref(&root, &git_ref, &rel_path)
+}
+
+pub fn cmd_git_discard_changes(
+    state: &AppStateInner,
+    rel_path: Option<String>,
+) -> Result<usize, String> {
+    let root = state.active_root()?;
+    git_ops::discard_changes(&root, rel_path.as_deref())
+}
+
 pub fn cmd_git_list_orphan_worktrees(state: &AppStateInner) -> Result<Vec<String>, String> {
     let root = state.active_root()?;
     git_ops::list_orphan_worktrees(&root)
@@ -2339,6 +2356,26 @@ mod desktop_ipc {
     }
 
     #[tauri::command]
+    pub async fn git_read_file_at_ref(
+        state: State<'_, AppState>,
+        git_ref: String,
+        rel_path: String,
+    ) -> Result<Option<String>, String> {
+        run_blocking(&state, move |s| cmd_git_read_file_at_ref(s, git_ref, rel_path)).await
+    }
+
+    #[tauri::command]
+    pub async fn git_discard_changes(
+        app: tauri::AppHandle,
+        state: State<'_, AppState>,
+        rel_path: Option<String>,
+    ) -> Result<usize, String> {
+        let count = run_blocking(&state, move |s| cmd_git_discard_changes(s, rel_path)).await?;
+        let _ = app.emit("git://branch-changed", "discard");
+        Ok(count)
+    }
+
+    #[tauri::command]
     pub async fn detect_project_stack(
         state: State<'_, AppState>,
         persist: Option<bool>,
@@ -2475,6 +2512,8 @@ mod desktop_ipc {
                 git_merge_branch,
                 git_commit,
                 git_delete_branch,
+                git_read_file_at_ref,
+                git_discard_changes,
             ])
             .run(tauri::generate_context!())
             .expect("error while running Game Dev Hub");

@@ -32,6 +32,7 @@ export const createKanbanGitPreviewSlice: WorkspaceSliceCreator<KanbanGitPreview
       get().refreshLoopRuns().catch(() => {}),
       get().refreshLenses().catch(() => {}),
     ]);
+    get().bumpDataVersion();
     return res;
   },
 
@@ -44,6 +45,7 @@ export const createKanbanGitPreviewSlice: WorkspaceSliceCreator<KanbanGitPreview
       get().refreshLoopRuns().catch(() => {}),
       get().refreshLenses().catch(() => {}),
     ]);
+    get().bumpDataVersion();
     return res;
   },
 
@@ -67,6 +69,7 @@ export const createKanbanGitPreviewSlice: WorkspaceSliceCreator<KanbanGitPreview
         get().refreshLoopRuns().catch(() => {}),
         get().refreshLenses().catch(() => {}),
       ]);
+      get().bumpDataVersion();
     } else {
       get().appendConsoleLog('warn', 'workspace', res.message);
     }
@@ -81,6 +84,16 @@ export const createKanbanGitPreviewSlice: WorkspaceSliceCreator<KanbanGitPreview
       get().refreshFileTree().catch(() => {}),
     ]);
     return res;
+  },
+
+  discardGitChanges: async (relPath?: string | null) => {
+    const count = await ipc.gitDiscardChanges(relPath ?? null);
+    await Promise.all([
+      get().refreshGitBranches().catch(() => {}),
+      get().refreshFileTree().catch(() => {}),
+    ]);
+    get().bumpDataVersion();
+    return count;
   },
 
   deleteCleanGitBranch: async (branchName: string) => {

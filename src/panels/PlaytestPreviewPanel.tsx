@@ -130,14 +130,22 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
   const [selectedBranch, setSelectedBranch] = useState<string>(
     workspaceFilters.playtestBranch || gitBranches?.current_branch || ''
   );
+  const prevCurrentBranchRef = useRef<string | null | undefined>(gitBranches?.current_branch);
 
   useEffect(() => {
     const names = localBranches.map((b) => b.name);
+    const current = gitBranches?.current_branch ?? null;
+    if (current && prevCurrentBranchRef.current && current !== prevCurrentBranchRef.current && names.includes(current)) {
+      prevCurrentBranchRef.current = current;
+      setSelectedBranch(current);
+      return;
+    }
+    prevCurrentBranchRef.current = current;
     if (selectedBranch && names.includes(selectedBranch)) return;
     if (workspaceFilters.playtestBranch && names.includes(workspaceFilters.playtestBranch)) {
       setSelectedBranch(workspaceFilters.playtestBranch);
-    } else if (gitBranches?.current_branch) {
-      setSelectedBranch(gitBranches.current_branch);
+    } else if (current) {
+      setSelectedBranch(current);
     } else if (names.length > 0) {
       setSelectedBranch(names[0]);
     } else {
@@ -311,9 +319,22 @@ export const PlaytestPreviewPanel: React.FC<IDockviewPanelProps> = () => {
           if (Array.isArray(parsed) && parsed.length > 0) {
             entitiesRef.current = parsed;
             const player = parsed.find((e) => e.role === 'player');
-            if (player) {
+            if (player && typeof player.hp === 'number') {
+              const prevMax = worldRef.current.maxHp;
               worldRef.current.maxHp = player.hp;
-              worldRef.current.hp = Math.min(worldRef.current.hp, player.hp);
+              worldRef.current.hp =
+                prevMax !== player.hp ? player.hp : Math.min(worldRef.current.hp, player.hp);
+            }
+            const enemiesByName = new Map(
+              parsed.filter((e) => e.role !== 'player').map((e) => [e.name, e])
+            );
+            for (const enemy of worldRef.current.enemies) {
+              const updated = enemiesByName.get(enemy.name);
+              if (updated && typeof updated.hp === 'number') {
+                const ratio = enemy.maxHp > 0 ? enemy.hp / enemy.maxHp : 1;
+                enemy.maxHp = updated.hp;
+                enemy.hp = Math.max(1, Math.round(updated.hp * ratio));
+              }
             }
           }
         } catch {

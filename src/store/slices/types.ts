@@ -259,6 +259,7 @@ export interface KanbanGitPreviewSlice {
   checkBranchMerge: (branchName: string) => Promise<GitMergeCheckResult>;
   mergeBranchIntoMain: (branchName: string, stashDirty: boolean) => Promise<GitMergeResult>;
   commitGitChanges: (message: string, stageAll?: boolean) => Promise<GitCommitResult>;
+  discardGitChanges: (relPath?: string | null) => Promise<number>;
   deleteCleanGitBranch: (branchName: string) => Promise<GitDeleteBranchResult>;
   startPreview: (mode: 'main' | 'staging', worktreePath?: string) => Promise<void>;
   startBranchPreview: (branchName: string) => Promise<void>;

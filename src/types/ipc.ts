@@ -1413,6 +1413,57 @@ let mockBranches: GitBranchInfo[] = [
   { name: 'feat/heat-bar', is_current: false, is_remote: false, is_merged: false, last_commit_short: 'd4e5f6a' },
 ];
 let mockCurrentBranch: string | null = 'main';
+const mockBranchSnapshots = new Map<string, Map<string, string>>();
+
+function ensureMockBranchSnapshots(): void {
+  if (mockBranchSnapshots.size === 0) {
+    mockBranchSnapshots.set('main', new Map(mockFiles));
+    mockBranchSnapshots.set('feat/heat-bar', new Map(mockFiles));
+  }
+  const cur = mockCurrentBranch ?? 'main';
+  if (!mockBranchSnapshots.has(cur)) {
+    mockBranchSnapshots.set(cur, new Map(mockFiles));
+  }
+}
+
+function getMockDirtyFiles(): string[] {
+  ensureMockBranchSnapshots();
+  const cur = mockCurrentBranch ?? 'main';
+  const committed = mockBranchSnapshots.get(cur) ?? new Map<string, string>();
+  const dirty: string[] = [];
+  const allKeys = new Set<string>([...committed.keys(), ...mockFiles.keys()]);
+  for (const key of allKeys) {
+    if (key.startsWith('.hub/')) continue;
+    if (committed.get(key) !== mockFiles.get(key)) {
+      dirty.push(key);
+    }
+  }
+  return dirty;
+}
+
+function restoreMockFilesFromSnapshot(snapshot: Map<string, string>): void {
+  const prevKeys = new Set(mockFiles.keys());
+  mockFiles.clear();
+  for (const [k, v] of snapshot.entries()) {
+    mockFiles.set(k, v);
+  }
+  const touched = new Set<string>([...prevKeys, ...snapshot.keys()]);
+  for (const relPath of touched) {
+    const content = mockFiles.get(relPath);
+    if (content !== undefined) {
+      emitMockEvent<FsChangedPayload>('fs://changed', {
+        rel_path: relPath,
+        kind: prevKeys.has(relPath) ? 'modify' : 'create',
+        sha256: computeSimpleHash(content),
+      });
+    } else {
+      emitMockEvent<FsChangedPayload>('fs://changed', {
+        rel_path: relPath,
+        kind: 'remove',
+      });
+    }
+  }
+}
 
 function validateMockBranchName(name: string): string {
   const trimmed = name.trim();
@@ -1676,6 +1727,18 @@ export const ipc = {
         'project.godot',
         `config_version=5\n\n[application]\nconfig/name="${name.trim() || slug}"\nrun/main_scene="res://scenes/main.tscn"\n`
       );
+    }
+
+    // Keep current mock branch snapshot aligned with freshly opened workspace templates
+    ensureMockBranchSnapshots();
+    const activeBranch = mockCurrentBranch ?? 'main';
+    const snap = mockBranchSnapshots.get(activeBranch);
+    if (snap) {
+      for (const [k, v] of mockFiles.entries()) {
+        if (!snap.has(k)) {
+          snap.set(k, v);
+        }
+      }
     }
 
     return {
@@ -2686,11 +2749,13 @@ export const ipc = {
     if (isTauriEnv()) {
       return invoke<GitBranchListResult>('git_list_branches');
     }
+    ensureMockBranchSnapshots();
+    const dirtyCount = getMockDirtyFiles().length;
     return {
       is_git_repo: true,
       current_branch: mockCurrentBranch,
       is_detached: false,
-      dirty_files_count: 0,
+      dirty_files_count: dirtyCount,
       branches: mockBranches.map((b) => ({ ...b, is_current: b.name === mockCurrentBranch })),
     };
   },
@@ -2699,14 +2764,33 @@ export const ipc = {
     if (isTauriEnv()) {
       return invoke<GitSwitchBranchResult>('git_switch_branch', { branchName });
     }
+    ensureMockBranchSnapshots();
     const clean = validateMockBranchName(branchName);
     const exists = mockBranches.some((b) => b.name === clean);
     if (!exists) {
       throw new Error(`Branch '${clean}' not found`);
     }
     const prev = mockCurrentBranch;
+    if (prev === clean) {
+      return {
+        previous_branch: prev,
+        current_branch: clean,
+        created: false,
+        message: `Already on branch '${clean}' (mock).`,
+      };
+    }
+    const dirty = getMockDirtyFiles();
+    if (dirty.length > 0) {
+      throw new Error(
+        `working tree has ${dirty.length} uncommitted change(s); commit or discard before switching branches`
+      );
+    }
     mockCurrentBranch = clean;
     mockBranches = mockBranches.map((b) => ({ ...b, is_current: b.name === clean }));
+    const targetSnapshot = mockBranchSnapshots.get(clean);
+    if (targetSnapshot) {
+      restoreMockFilesFromSnapshot(targetSnapshot);
+    }
     emitMockEvent('git://branch-changed', clean);
     return {
       previous_branch: prev,
@@ -2723,11 +2807,15 @@ export const ipc = {
         fromRef: fromRef ?? null,
       });
     }
+    ensureMockBranchSnapshots();
     const clean = validateMockBranchName(branchName);
     if (mockBranches.some((b) => b.name === clean)) {
       throw new Error(`Branch '${clean}' already exists`);
     }
-    const prev = mockCurrentBranch;
+    const prev = mockCurrentBranch ?? 'main';
+    const baseRef = fromRef?.trim() && mockBranchSnapshots.has(fromRef.trim()) ? fromRef.trim() : prev;
+    const baseSnap = mockBranchSnapshots.get(baseRef) ?? new Map(mockFiles);
+    mockBranchSnapshots.set(clean, new Map(baseSnap));
     mockCurrentBranch = clean;
     mockBranches = [
       ...mockBranches.map((b) => ({ ...b, is_current: false })),
@@ -2751,6 +2839,7 @@ export const ipc = {
     if (isTauriEnv()) {
       return invoke<GitBranchDiffResult>('git_diff_branch', { branchName });
     }
+    ensureMockBranchSnapshots();
     const clean = validateMockBranchName(branchName);
     const exists = mockBranches.some((b) => b.name === clean);
     if (!exists) {
@@ -2760,38 +2849,71 @@ export const ipc = {
       ? 'main'
       : mockBranches[0]?.name ?? 'main';
     const isSame = clean === baseBranch;
+    const baseSnap = mockBranchSnapshots.get(baseBranch) ?? new Map<string, string>();
+    const branchSnap =
+      clean === mockCurrentBranch ? mockFiles : mockBranchSnapshots.get(clean) ?? new Map<string, string>();
+    const changedFiles: GitBranchFileChange[] = [];
+    const diffChunks: string[] = [];
+    const allKeys = new Set<string>([...baseSnap.keys(), ...branchSnap.keys()]);
+    for (const key of Array.from(allKeys).sort()) {
+      if (key.startsWith('.hub/')) continue;
+      const before = baseSnap.get(key);
+      const after = branchSnap.get(key);
+      if (before !== after) {
+        changedFiles.push({
+          status: before === undefined ? 'A' : after === undefined ? 'D' : 'M',
+          path: key,
+        });
+        diffChunks.push(
+          `diff --git a/${key} b/${key}`,
+          `--- a/${key}`,
+          `+++ b/${key}`,
+          `@@ -1 +1 @@`,
+          before !== undefined ? `-${before.slice(0, 240)}` : '',
+          after !== undefined ? `+${after.slice(0, 240)}` : ''
+        );
+      }
+    }
+    const uncommittedCount = clean === mockCurrentBranch ? getMockDirtyFiles().length : 0;
+    const hasRealChanges = changedFiles.length > 0;
     return {
       branch: clean,
       base_branch: baseBranch,
       is_current: clean === mockCurrentBranch,
-      ahead_count: isSame ? 0 : 2,
+      ahead_count: isSame ? 0 : hasRealChanges ? 1 : 2,
       behind_count: 0,
-      uncommitted_count: 0,
+      uncommitted_count: uncommittedCount,
       commits: isSame
         ? []
-        : [
-            `d4e5f6a feat(${clean}): tune gameplay feel & visuals`,
-            `9b8c7d6 refactor(${clean}): update scene setup`,
-          ],
+        : hasRealChanges
+          ? [`b41a9ce balance(${clean}): update game balance data`]
+          : [
+              `d4e5f6a feat(${clean}): tune gameplay feel & visuals`,
+              `9b8c7d6 refactor(${clean}): update scene setup`,
+            ],
       files: isSame
         ? []
-        : [
-            { status: 'M', path: 'data/heat-config.json' },
-            { status: 'A', path: `game/src/${clean.replace(/[^a-zA-Z0-9_-]/g, '_')}.ts` },
-          ],
+        : hasRealChanges
+          ? changedFiles
+          : [
+              { status: 'M', path: 'data/heat-config.json' },
+              { status: 'A', path: `game/src/${clean.replace(/[^a-zA-Z0-9_-]/g, '_')}.ts` },
+            ],
       diff: isSame
         ? ''
-        : [
-            `diff --git a/data/heat-config.json b/data/heat-config.json`,
-            `--- a/data/heat-config.json`,
-            `+++ b/data/heat-config.json`,
-            `@@ -1,4 +1,4 @@`,
-            ` {`,
-            `-  "dashHeatCost": 14,`,
-            `+  "dashHeatCost": 10,`,
-            `   "maxHeat": 100`,
-            ` }`,
-          ].join('\n'),
+        : hasRealChanges
+          ? diffChunks.filter(Boolean).join('\n')
+          : [
+              `diff --git a/data/heat-config.json b/data/heat-config.json`,
+              `--- a/data/heat-config.json`,
+              `+++ b/data/heat-config.json`,
+              `@@ -1,4 +1,4 @@`,
+              ` {`,
+              `-  "dashHeatCost": 14,`,
+              `+  "dashHeatCost": 10,`,
+              `   "maxHeat": 100`,
+              ` }`,
+            ].join('\n'),
       truncated: false,
     };
   },
@@ -2820,16 +2942,23 @@ export const ipc = {
     if (isTauriEnv()) {
       return invoke<GitMergeResult>('git_merge_branch', { branchName, stashDirty });
     }
+    ensureMockBranchSnapshots();
     const clean = validateMockBranchName(branchName);
     if (clean === 'main') {
       throw new Error("cannot merge branch 'main' into itself");
     }
+    const sourceSnap =
+      clean === mockCurrentBranch
+        ? new Map(mockFiles)
+        : new Map(mockBranchSnapshots.get(clean) ?? mockFiles);
+    mockBranchSnapshots.set('main', new Map(sourceSnap));
     mockCurrentBranch = 'main';
     mockBranches = mockBranches.map((b) => ({
       ...b,
       is_current: b.name === 'main',
       is_merged: b.name === clean ? true : b.is_merged,
     }));
+    restoreMockFilesFromSnapshot(sourceSnap);
     emitMockEvent('git://branch-changed', 'main');
     return {
       merged: true,
@@ -2842,11 +2971,14 @@ export const ipc = {
     if (isTauriEnv()) {
       return invoke<GitCommitResult>('git_commit', { message, stageAll });
     }
+    ensureMockBranchSnapshots();
     const cleanMsg = message.trim();
     if (!cleanMsg) {
       throw new Error('Commit message must not be empty');
     }
     const currentBranch = mockCurrentBranch ?? 'main';
+    const dirtyCount = getMockDirtyFiles().length;
+    mockBranchSnapshots.set(currentBranch, new Map(mockFiles));
     const sha = Math.random().toString(16).slice(2, 9).padEnd(7, 'a');
     mockBranches = mockBranches.map((b) =>
       b.name === currentBranch ? { ...b, last_commit_short: sha } : b
@@ -2856,9 +2988,53 @@ export const ipc = {
       committed: true,
       branch: currentBranch,
       commit_short: sha,
-      files_count: 1,
+      files_count: Math.max(1, dirtyCount),
       message: `Committed changes on '${currentBranch}' (${sha}): ${cleanMsg} (mock).`,
     };
+  },
+
+  async gitReadFileAtRef(gitRef: string, relPath: string): Promise<string | null> {
+    if (isTauriEnv()) {
+      return invoke<string | null>('git_read_file_at_ref', { gitRef, relPath });
+    }
+    ensureMockBranchSnapshots();
+    const cleanRef = validateMockBranchName(gitRef);
+    const snap = mockBranchSnapshots.get(cleanRef);
+    if (!snap) return null;
+    return snap.get(relPath) ?? null;
+  },
+
+  async gitDiscardChanges(relPath?: string | null): Promise<number> {
+    if (isTauriEnv()) {
+      return invoke<number>('git_discard_changes', { relPath: relPath ?? null });
+    }
+    ensureMockBranchSnapshots();
+    const currentBranch = mockCurrentBranch ?? 'main';
+    const committed = mockBranchSnapshots.get(currentBranch) ?? new Map<string, string>();
+    const dirty = getMockDirtyFiles();
+    if (relPath && relPath.trim()) {
+      const target = relPath.trim();
+      if (committed.has(target)) {
+        const original = committed.get(target)!;
+        mockFiles.set(target, original);
+        emitMockEvent<FsChangedPayload>('fs://changed', {
+          rel_path: target,
+          kind: 'modify',
+          sha256: computeSimpleHash(original),
+        });
+      } else {
+        mockFiles.delete(target);
+        emitMockEvent<FsChangedPayload>('fs://changed', {
+          rel_path: target,
+          kind: 'remove',
+        });
+      }
+      emitMockEvent('git://branch-changed', currentBranch);
+      return 1;
+    }
+    restoreMockFilesFromSnapshot(committed);
+    emitMockEvent('git://branch-changed', currentBranch);
+    return dirty.length;
   },
 
   async gitDeleteBranch(branchName: string): Promise<GitDeleteBranchResult> {

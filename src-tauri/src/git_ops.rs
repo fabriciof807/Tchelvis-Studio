@@ -1117,6 +1117,78 @@ pub fn cleanup_branch_preview_worktree(workspace_root: &Path) -> Result<(), Stri
     Ok(())
 }
 
+fn validate_rel_path(rel_path: &str) -> Result<String, String> {
+    let clean = rel_path.trim().replace('\\', "/");
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.contains("..")
+        || clean.starts_with('-')
+    {
+        return Err(format!("invalid relative path: '{rel_path}'"));
+    }
+    Ok(clean)
+}
+
+/// Reads the UTF-8 contents of `rel_path` at a specific Git ref/branch (e.g. `main`).
+/// Returns `Ok(None)` when the file does not exist in that ref.
+pub fn read_file_at_ref(
+    workspace_root: &Path,
+    git_ref: &str,
+    rel_path: &str,
+) -> Result<Option<String>, String> {
+    validate_branch_name(git_ref)?;
+    let clean_path = validate_rel_path(rel_path)?;
+    if run_git(workspace_root, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Ok(None);
+    }
+    let spec = format!("{git_ref}:{clean_path}");
+    match run_git(workspace_root, &["show", &spec]) {
+        Ok(content) => Ok(Some(content)),
+        Err(err) => {
+            let lower = err.to_lowercase();
+            if lower.contains("does not exist")
+                || lower.contains("exists on disk, but not in")
+                || lower.contains("invalid object name")
+                || lower.contains("not a valid object name")
+            {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Discards uncommitted working tree changes either for a single `rel_path` or the whole workspace.
+/// Preserves `.hub/branch-preview` worktree files. Returns the count of discarded files.
+pub fn discard_changes(workspace_root: &Path, rel_path: Option<&str>) -> Result<usize, String> {
+    let dirty = list_dirty_files(workspace_root)?;
+    if dirty.is_empty() {
+        return Ok(0);
+    }
+    if let Some(target_raw) = rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let target = validate_rel_path(target_raw)?;
+        let spec = format!("HEAD:{target}");
+        if run_git(workspace_root, &["cat-file", "-e", &spec]).is_ok() {
+            run_git(workspace_root, &["checkout", "HEAD", "--", &target])?;
+        } else {
+            let full = workspace_root.join(&target);
+            if full.exists() {
+                fs::remove_file(&full)
+                    .map_err(|e| format!("failed to remove untracked file '{target}': {e}"))?;
+            }
+        }
+        return Ok(1);
+    }
+
+    run_git(workspace_root, &["reset", "--hard", "HEAD"])?;
+    run_git(
+        workspace_root,
+        &["clean", "-fd", "-e", ".hub/branch-preview"],
+    )?;
+    Ok(dirty.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
